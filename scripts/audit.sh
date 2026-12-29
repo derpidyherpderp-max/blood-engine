@@ -5,12 +5,16 @@ export PATH="$HOME/.local/blood:$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SHOT_DEFERRED="/tmp/blood_m2_3d_deferred.png"
-SHOT_CLUSTERS="/tmp/blood_m2_3d_clusters.png"
-SHOT_2D="/tmp/blood_m2_2d.png"
-WIN_IR_PATH="/tmp/blood_m2_win_ir"
+SHOT_PHYS_3D="/tmp/blood_m3_physics_3d.png"
+SHOT_PHYS_2D="/tmp/blood_m3_physics_2d.png"
+SHOT_STUDIO_DSP="/tmp/blood_m3_studio_dsp.png"
+PLUGIN_SO="/tmp/libblood_plugin_sample.so"
+PLUGIN_SO_ABI="/tmp/libblood_plugin_sample.so.state-abi.json"
+PLUGIN_DYLIB="/tmp/blood_plugin_sample.dylib"
+PLUGIN_DYLIB_ABI="/tmp/blood_plugin_sample.dylib.state-abi.json"
+WIN_IR_PATH="/tmp/blood_m3_win_ir"
 
-echo "=== [1/7] blood check --all-errors (all 8 packages) ==="
+echo "=== [1/7] blood check --all-errors (all 12 packages) ==="
 blood check --all-errors
 
 echo "=== [2/7] blood lint ==="
@@ -25,18 +29,42 @@ blood test --seeds 256 --release --skip-tag vm
 echo "=== [4/7] Regenerate ABI headers (blood_abi_gen.main) ==="
 blood run blood_abi_gen.main
 
-echo "=== [5/7] Build Linux backend & strict C11/C++17 header checks ==="
+echo "=== [5/7] Build Linux backend, strict C11/C++17 header checks, and hot-reload plugin artifacts ==="
 ./native/build_linux.sh
 clang -std=c11 -Wall -Wextra -Werror -pedantic -x c -fsyntax-only native/blood_engine_abi.h
 clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -x c++ -fsyntax-only native/blood_engine_abi.h
 mkdir -p packages/editor/vendor/lib
 cp native/liblinux_backend.a packages/editor/vendor/lib/liblinux_backend.a
 
-echo "=== [6/7] Headless M2 screenshots (3D Deferred, 3D Clusters, 2D), pick test, smoke test & pixel checks ==="
-rm -f "$SHOT_DEFERRED" "$SHOT_CLUSTERS" "$SHOT_2D"
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_DEFERRED" --mode 3d --render-path deferred --shading lit --frames 3
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_CLUSTERS" --mode 3d --render-path forward --shading clusters --frames 3
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_2D" --mode 2d --frames 3
+rm -f "$PLUGIN_SO" "$PLUGIN_SO_ABI" "$PLUGIN_DYLIB" "$PLUGIN_DYLIB_ABI"
+blood build blood_plugin_sample --emit cdylib --state-type blood_plugin_sample.PluginState -o "$PLUGIN_SO"
+blood build blood_plugin_sample.hot_tick --dev --emit dylib --state-type blood_plugin_sample.PluginState -o "$PLUGIN_DYLIB"
+test -s "$PLUGIN_SO"
+test -s "$PLUGIN_SO_ABI"
+test -s "$PLUGIN_DYLIB"
+test -s "$PLUGIN_DYLIB_ABI"
+python3 - "$PLUGIN_SO_ABI" "$PLUGIN_DYLIB_ABI" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    so_abi = json.load(f)
+with open(sys.argv[2], "r", encoding="utf-8") as f:
+    dy_abi = json.load(f)
+
+expected_schema = "blood.hot_state_abi.v3"
+if so_abi.get("schema") != expected_schema or dy_abi.get("schema") != expected_schema:
+    raise SystemExit(f"FAIL: unexpected state-abi schema: so={so_abi} dylib={dy_abi}")
+if not so_abi.get("hash") or so_abi.get("hash") != dy_abi.get("hash"):
+    raise SystemExit(f"FAIL: state-abi hash mismatch: so={so_abi} dylib={dy_abi}")
+print(f"STATE_ABI_OK schema={so_abi['schema']} hash={so_abi['hash']}")
+PY
+
+echo "=== [6/7] Headless M3 screenshots, pick/smoke/audio-qa/plugin-test & pixel checks ==="
+rm -f "$SHOT_PHYS_3D" "$SHOT_PHYS_2D" "$SHOT_STUDIO_DSP"
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_PHYS_3D" --mode 3d --render-path deferred --shading lit --physics-steps 45 --frames 3
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_PHYS_2D" --mode 2d --physics-steps 30 --frames 3
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_STUDIO_DSP" --mode 3d --render-path deferred --shading lit --physics-steps 45 --hud-overlay --frames 3
 
 PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
 echo "$PICK_OUT"
@@ -46,7 +74,15 @@ SMOKE_OUT="$(blood run blood_editor.main --release -- --smoke-test)"
 echo "$SMOKE_OUT"
 echo "$SMOKE_OUT" | grep -q '^SMOKE_OK$'
 
-python3 - "$SHOT_DEFERRED" "$SHOT_CLUSTERS" "$SHOT_2D" <<'PY'
+AUDIO_OUT="$(blood run blood_editor.main --release -- --audio-qa)"
+echo "$AUDIO_OUT"
+echo "$AUDIO_OUT" | grep -q '^AUDIO_QA_OK '
+
+PLUGIN_OUT="$(blood run blood_editor.main --release -- --plugin-test "$PLUGIN_SO" "$PLUGIN_SO_ABI")"
+echo "$PLUGIN_OUT"
+echo "$PLUGIN_OUT" | grep -q '^PLUGIN_OK '
+
+python3 - "$SHOT_PHYS_3D" "$SHOT_PHYS_2D" "$SHOT_STUDIO_DSP" <<'PY'
 import math
 import struct
 import sys
@@ -146,8 +182,8 @@ def check_png(path: str, min_mean: float, min_stddev: float, min_unique: int) ->
         )
 
 check_png(sys.argv[1], 5.0, 10.0, 64)
-check_png(sys.argv[2], 5.0, 5.0, 32)
-check_png(sys.argv[3], 100.0, 10.0, 64)
+check_png(sys.argv[2], 100.0, 10.0, 64)
+check_png(sys.argv[3], 5.0, 10.0, 64)
 PY
 
 echo "=== [7/7] Windows 11 target IR emission check ==="
@@ -157,4 +193,4 @@ test -s "$WIN_IR_PATH/MANIFEST.txt"
 ls -lh "$WIN_IR_PATH/MANIFEST.txt"
 ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows IR files:", $1}'
 
-echo "=== ALL 7 MILESTONE 2 AUDIT GATES PASSED ==="
+echo "=== ALL 7 MILESTONE 3 AUDIT GATES PASSED ==="

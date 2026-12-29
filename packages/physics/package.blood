@@ -1,0 +1,14 @@
+/// Pure-Blood zero-allocation SoA+SIMD 3D & 2D rigid-body physics engine (Milestone 3).
+Package {
+    name: "blood_physics"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "blood_ecs" }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

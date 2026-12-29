@@ -1,0 +1,167 @@
+/// 3D and 2D spatial audio attenuation, Doppler pitch shift, and equal-power stereo panning.
+namespace blood_audio
+
+pub const SPEED_OF_SOUND: f32 = 343.0
+pub const MIN_DOPPLER_PITCH: f32 = 0.5
+pub const MAX_DOPPLER_PITCH: f32 = 2.0
+priv const INV_SQRT2: f32 = 0.70710678
+
+@derive(Copy)
+pub struct AudioListener {
+    pub pos: math.Vec3,
+    pub forward: math.Vec3,
+    pub up: math.Vec3,
+    pub vel: math.Vec3,
+}
+
+pub fn AudioListener.default() -> AudioListener {
+    AudioListener {
+        pos: math.Vec3.ZERO,
+        forward: math.Vec3.new(0.0, 0.0, -1.0),
+        up: math.Vec3.new(0.0, 1.0, 0.0),
+        vel: math.Vec3.ZERO,
+    }
+}
+
+pub fn AudioListener.new(
+    pos: math.Vec3,
+    forward: math.Vec3,
+    up: math.Vec3,
+    vel: math.Vec3,
+) -> AudioListener {
+    AudioListener {
+        pos: sanitize_vec3(pos, math.Vec3.ZERO),
+        forward: sanitize_vec3(forward, math.Vec3.new(0.0, 0.0, -1.0)),
+        up: sanitize_vec3(up, math.Vec3.new(0.0, 1.0, 0.0)),
+        vel: sanitize_vec3(vel, math.Vec3.ZERO),
+    }
+}
+
+@derive(Copy)
+pub struct SpatialParams {
+    pub gain: f32,
+    pub pan: f32,
+    pub pitch_mul: f32,
+    pub left_gain: f32,
+    pub right_gain: f32,
+}
+
+/// Unit-energy equal-power stereo pan gains `(L, R)` wrapping `audio.equal_power_pan`
+/// so `L^2 + R^2 == 1.0` (`(0.7071, 0.7071)` at center, `(1.0, 0.0)` hard left, `(0.0, 1.0)` hard right).
+pub fn equal_power_pan_unit(pan: f32) -> (f32, f32) {
+    let (pl, pr) = audio.equal_power_pan(pan)
+    (pl * INV_SQRT2, pr * INV_SQRT2)
+}
+
+priv fn sanitize_vec3(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+priv fn safe_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) {
+        x
+    } else {
+        fallback
+    }
+}
+
+/// Computes OpenAL-style clamped inverse-distance attenuation, unit-energy equal-power stereo pan,
+/// and clamped Doppler pitch multiplier for a 3D sound source relative to `listener`.
+pub fn compute_spatial_3d(
+    listener: AudioListener,
+    source_pos: math.Vec3,
+    source_vel: math.Vec3,
+    ref_dist: f32,
+    max_dist: f32,
+    rolloff: f32,
+    doppler_scale: f32,
+) -> SpatialParams {
+    let l_pos = sanitize_vec3(listener.pos, math.Vec3.ZERO)
+    let s_pos = sanitize_vec3(source_pos, l_pos)
+    let l_vel = sanitize_vec3(listener.vel, math.Vec3.ZERO)
+    let s_vel = sanitize_vec3(source_vel, math.Vec3.ZERO)
+
+    let rd = std.f32.max(safe_f32(ref_dist, 1.0), 0.01)
+    let md = std.f32.max(safe_f32(max_dist, 50.0), rd)
+    let ro = audio.clamp_f32(safe_f32(rolloff, 1.0), 0.0, 16.0)
+    let ds = audio.clamp_f32(safe_f32(doppler_scale, 1.0), 0.0, 2.0)
+
+    let delta = s_pos.sub(l_pos)
+    let dist_raw = delta.length()
+    let dist = if std.f32.is_finite(dist_raw) && dist_raw >= 0.0 {
+        dist_raw
+    } else {
+        md
+    }
+    let clamped_d = audio.clamp_f32(dist, rd, md)
+    let denom = rd + ro * (clamped_d - rd)
+    let gain = if denom > 1.0e-6 {
+        audio.clamp_f32(rd / denom, 0.0, 1.0)
+    } else {
+        1.0
+    }
+
+    let fwd = sanitize_vec3(listener.forward, math.Vec3.new(0.0, 0.0, -1.0))
+        .try_normalize()
+        .unwrap_or(math.Vec3.new(0.0, 0.0, -1.0))
+    let up = sanitize_vec3(listener.up, math.Vec3.new(0.0, 1.0, 0.0))
+        .try_normalize()
+        .unwrap_or(math.Vec3.new(0.0, 1.0, 0.0))
+    let right = fwd.cross(up)
+        .try_normalize()
+        .unwrap_or(math.Vec3.new(1.0, 0.0, 0.0))
+
+    let dir = if dist > 1.0e-4 {
+        delta.try_normalize().unwrap_or(fwd)
+    } else {
+        fwd
+    }
+    let pan = audio.clamp_f32(safe_f32(dir.dot(right), 0.0), -1.0, 1.0)
+    let (pan_l, pan_r) = equal_power_pan_unit(pan)
+
+    let pitch_mul = if dist > 1.0e-4 && ds > 0.0 {
+        let max_v = SPEED_OF_SOUND * 0.45
+        let vl = audio.clamp_f32(safe_f32(l_vel.dot(dir), 0.0) * ds, -max_v, max_v)
+        let vs = audio.clamp_f32(safe_f32(s_vel.dot(dir), 0.0) * ds, -max_v, max_v)
+        audio.clamp_f32((SPEED_OF_SOUND + vl) / (SPEED_OF_SOUND + vs), MIN_DOPPLER_PITCH, MAX_DOPPLER_PITCH)
+    } else {
+        1.0
+    }
+
+    SpatialParams {
+        gain: gain,
+        pan: pan,
+        pitch_mul: pitch_mul,
+        left_gain: audio.clamp_f32(pan_l * gain, 0.0, 1.0),
+        right_gain: audio.clamp_f32(pan_r * gain, 0.0, 1.0),
+    }
+}
+
+/// Computes 2D spatial attenuation and equal-power stereo panning with +X as listener right.
+pub fn compute_spatial_2d(
+    listener_pos: math.Vec2,
+    source_pos: math.Vec2,
+    ref_dist: f32,
+    max_dist: f32,
+    rolloff: f32,
+) -> SpatialParams {
+    let listener = AudioListener.new(
+        listener_pos.extend(0.0),
+        math.Vec3.new(0.0, 0.0, -1.0),
+        math.Vec3.new(0.0, 1.0, 0.0),
+        math.Vec3.ZERO,
+    )
+    compute_spatial_3d(
+        listener,
+        source_pos.extend(0.0),
+        math.Vec3.ZERO,
+        ref_dist,
+        max_dist,
+        rolloff,
+        0.0,
+    )
+}

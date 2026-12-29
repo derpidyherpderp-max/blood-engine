@@ -1,0 +1,639 @@
+/// Flat pre-allocated dynamic BVH with fattened AABBs, AVL balancing,
+/// incremental insert/update/refit/remove, and zero-allocation broadphase/ray queries.
+namespace blood_physics
+
+/// Sentinel node or body index denoting an empty BVH link.
+pub const BVH_NULL: u32 = 0xFFFF_FFFFu32
+
+/// Canonical unordered broadphase candidate pair (`a < b`).
+@derive(Copy, Eq)
+pub struct BroadphasePair {
+    pub a: u32
+    pub b: u32
+}
+
+/// Single flat node stored inside [[BvhTree]].
+///
+/// Leaves satisfy `left == BVH_NULL` and `height == 0` and hold a valid `body_index`.
+@derive(Copy)
+pub struct BvhNode {
+    pub aabb: Aabb3D
+    pub parent: u32
+    pub left: u32
+    pub right: u32
+    pub body_index: u32
+    pub height: i32
+}
+
+priv fn empty_bvh_node() -> BvhNode {
+    BvhNode {
+        aabb: Aabb3D.empty()
+        parent: BVH_NULL
+        left: BVH_NULL
+        right: BVH_NULL
+        body_index: BVH_NULL
+        height: -1
+    }
+}
+
+/// Flat dynamic AABB tree for O(N log N) broadphase pair detection and BVH-accelerated queries.
+pub struct BvhTree {
+    pub nodes: Vec<BvhNode>
+    pub root: u32
+    pub free_list: Vec<u32>
+    pub leaf_of_body: Vec<u32>
+    pub fat_margin: f32
+    priv active_leaves: u64
+}
+
+/// Creates an empty [[BvhTree]] with default `0.1` fattening margin.
+pub fn BvhTree.new() -> BvhTree {
+    BvhTree {
+        nodes: Vec.new()
+        root: BVH_NULL
+        free_list: Vec.new()
+        leaf_of_body: Vec.new()
+        fat_margin: 0.1
+        active_leaves: 0u64
+    }
+}
+
+/// Creates a [[BvhTree]] pre-reserved for `cap` bodies (up to `2 * cap` nodes).
+pub fn BvhTree.with_capacity(cap: u64) -> BvhTree {
+    let t = BvhTree.new()
+    t.reserve(cap)
+    t
+}
+
+/// Pre-allocates node, free-list, and body-to-leaf mapping capacity for `cap` bodies.
+pub fn BvhTree.reserve(mut t: BvhTree, cap: u64) {
+    let node_cap = cap * 2u64 + 8u64
+    if t.nodes.len() < node_cap {
+        t.nodes.reserve(node_cap - t.nodes.len())
+    }
+    if t.free_list.len() < node_cap {
+        t.free_list.reserve(node_cap - t.free_list.len())
+    }
+    if t.leaf_of_body.len() < cap {
+        t.leaf_of_body.reserve(cap - t.leaf_of_body.len())
+    }
+}
+
+/// Empties all nodes while retaining allocated backing storage.
+pub fn BvhTree.clear(mut t: BvhTree) {
+    t.nodes.clear()
+    t.free_list.clear()
+    t.leaf_of_body.clear()
+    t.root = BVH_NULL
+    t.active_leaves = 0u64
+}
+
+/// Returns total allocated node slots (active plus free).
+@inline
+pub fn BvhTree.node_count(t: BvhTree) -> u64 {
+    t.nodes.len()
+}
+
+/// Returns the number of live leaf bodies currently indexed in the tree.
+@inline
+pub fn BvhTree.active_leaf_count(t: BvhTree) -> u64 {
+    t.active_leaves
+}
+
+/// Returns the BVH leaf node index for `body_index`, or [[BVH_NULL]] if absent.
+@inline
+pub fn BvhTree.leaf_node(t: BvhTree, body_index: u32) -> u32 {
+    let idx = body_index.to_u64()
+    if idx < t.leaf_of_body.len() {
+        t.leaf_of_body[idx]
+    } else {
+        BVH_NULL
+    }
+}
+
+priv fn alloc_node(mut t: BvhTree) -> u32 {
+    let flen = t.free_list.len()
+    if flen > 0u64 {
+        let last = flen - 1u64
+        let id = t.free_list[last]
+        t.free_list.truncate(last)
+        t.nodes[id.to_u64()] = empty_bvh_node()
+        id
+    } else {
+        let id = t.nodes.len().to_u32()
+        t.nodes.push(empty_bvh_node())
+        id
+    }
+}
+
+priv fn free_node(mut t: BvhTree, id: u32) {
+    t.nodes[id.to_u64()] = empty_bvh_node()
+    t.free_list.push(id)
+}
+
+priv fn ensure_body_slot(mut t: BvhTree, body_index: u32) {
+    let need = body_index.to_u64() + 1u64
+    if t.leaf_of_body.len() < need {
+        t.leaf_of_body.reserve(need - t.leaf_of_body.len())
+        while t.leaf_of_body.len() < need {
+            t.leaf_of_body.push(BVH_NULL)
+        }
+    }
+}
+
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn balance_node(mut t: BvhTree, i_a: u32) -> u32 {
+    let na = t.nodes[i_a.to_u64()]
+    if na.left == BVH_NULL || na.height < 2 {
+        return i_a
+    }
+    let i_b = na.left
+    let i_c = na.right
+    let nb = t.nodes[i_b.to_u64()]
+    let nc = t.nodes[i_c.to_u64()]
+    let balance = nc.height - nb.height
+
+    if balance > 1 {
+        let i_f = nc.left
+        let i_g = nc.right
+        let nf = t.nodes[i_f.to_u64()]
+        let ng = t.nodes[i_g.to_u64()]
+
+        // Rotate C up above A.
+        t.nodes[i_c.to_u64()].left = i_a
+        t.nodes[i_c.to_u64()].parent = na.parent
+        t.nodes[i_a.to_u64()].parent = i_c
+
+        let c_par = t.nodes[i_c.to_u64()].parent
+        if c_par != BVH_NULL {
+            if t.nodes[c_par.to_u64()].left == i_a {
+                t.nodes[c_par.to_u64()].left = i_c
+            } else {
+                t.nodes[c_par.to_u64()].right = i_c
+            }
+        } else {
+            t.root = i_c
+        }
+
+        if nf.height > ng.height {
+            t.nodes[i_c.to_u64()].right = i_f
+            t.nodes[i_a.to_u64()].right = i_g
+            t.nodes[i_g.to_u64()].parent = i_a
+            t.nodes[i_a.to_u64()].aabb = Aabb3D.union(nb.aabb, ng.aabb)
+            t.nodes[i_c.to_u64()].aabb = Aabb3D.union(t.nodes[i_a.to_u64()].aabb, nf.aabb)
+            t.nodes[i_a.to_u64()].height = 1 + max_i32(nb.height, ng.height)
+            t.nodes[i_c.to_u64()].height = 1 + max_i32(t.nodes[i_a.to_u64()].height, nf.height)
+        } else {
+            t.nodes[i_c.to_u64()].right = i_g
+            t.nodes[i_a.to_u64()].right = i_f
+            t.nodes[i_f.to_u64()].parent = i_a
+            t.nodes[i_a.to_u64()].aabb = Aabb3D.union(nb.aabb, nf.aabb)
+            t.nodes[i_c.to_u64()].aabb = Aabb3D.union(t.nodes[i_a.to_u64()].aabb, ng.aabb)
+            t.nodes[i_a.to_u64()].height = 1 + max_i32(nb.height, nf.height)
+            t.nodes[i_c.to_u64()].height = 1 + max_i32(t.nodes[i_a.to_u64()].height, ng.height)
+        }
+        return i_c
+    }
+
+    if balance < -1 {
+        let i_d = nb.left
+        let i_e = nb.right
+        let nd = t.nodes[i_d.to_u64()]
+        let ne = t.nodes[i_e.to_u64()]
+
+        // Rotate B up above A.
+        t.nodes[i_b.to_u64()].left = i_a
+        t.nodes[i_b.to_u64()].parent = na.parent
+        t.nodes[i_a.to_u64()].parent = i_b
+
+        let b_par = t.nodes[i_b.to_u64()].parent
+        if b_par != BVH_NULL {
+            if t.nodes[b_par.to_u64()].left == i_a {
+                t.nodes[b_par.to_u64()].left = i_b
+            } else {
+                t.nodes[b_par.to_u64()].right = i_b
+            }
+        } else {
+            t.root = i_b
+        }
+
+        if nd.height > ne.height {
+            t.nodes[i_b.to_u64()].right = i_d
+            t.nodes[i_a.to_u64()].left = i_e
+            t.nodes[i_e.to_u64()].parent = i_a
+            t.nodes[i_a.to_u64()].aabb = Aabb3D.union(nc.aabb, ne.aabb)
+            t.nodes[i_b.to_u64()].aabb = Aabb3D.union(t.nodes[i_a.to_u64()].aabb, nd.aabb)
+            t.nodes[i_a.to_u64()].height = 1 + max_i32(nc.height, ne.height)
+            t.nodes[i_b.to_u64()].height = 1 + max_i32(t.nodes[i_a.to_u64()].height, nd.height)
+        } else {
+            t.nodes[i_b.to_u64()].right = i_e
+            t.nodes[i_a.to_u64()].left = i_d
+            t.nodes[i_d.to_u64()].parent = i_a
+            t.nodes[i_a.to_u64()].aabb = Aabb3D.union(nc.aabb, nd.aabb)
+            t.nodes[i_b.to_u64()].aabb = Aabb3D.union(t.nodes[i_a.to_u64()].aabb, ne.aabb)
+            t.nodes[i_a.to_u64()].height = 1 + max_i32(nc.height, nd.height)
+            t.nodes[i_b.to_u64()].height = 1 + max_i32(t.nodes[i_a.to_u64()].height, ne.height)
+        }
+        return i_b
+    }
+
+    i_a
+}
+
+/// Refits AABBs and subtree heights upward from `node_index` to the root with AVL rebalancing.
+pub fn BvhTree.refit(mut t: BvhTree, node_index: u32) {
+    let idx = node_index
+    while idx != BVH_NULL {
+        idx = balance_node(mut t, idx)
+        let left = t.nodes[idx.to_u64()].left
+        let right = t.nodes[idx.to_u64()].right
+        if left != BVH_NULL && right != BVH_NULL {
+            let nl = t.nodes[left.to_u64()]
+            let nr = t.nodes[right.to_u64()]
+            t.nodes[idx.to_u64()].height = 1 + max_i32(nl.height, nr.height)
+            t.nodes[idx.to_u64()].aabb = Aabb3D.union(nl.aabb, nr.aabb)
+        }
+        idx = t.nodes[idx.to_u64()].parent
+    }
+}
+
+priv fn insert_leaf_node(mut t: BvhTree, leaf: u32) {
+    if t.root == BVH_NULL {
+        t.root = leaf
+        t.nodes[leaf.to_u64()].parent = BVH_NULL
+        return
+    }
+
+    let leaf_aabb = t.nodes[leaf.to_u64()].aabb
+    let leaf_area = leaf_aabb.surface_area()
+    let sibling = t.root
+
+    // Descend greedily choosing the child with minimum incremental SAH surface-area cost.
+    while t.nodes[sibling.to_u64()].left != BVH_NULL {
+        let cur = t.nodes[sibling.to_u64()]
+        let cur_area = cur.aabb.surface_area()
+        let combined_area = Aabb3D.union(cur.aabb, leaf_aabb).surface_area()
+        let cost = 2.0 * combined_area
+        let inheritance_cost = 2.0 * (combined_area - cur_area)
+
+        let nl = t.nodes[cur.left.to_u64()]
+        let l_union = Aabb3D.union(leaf_aabb, nl.aabb).surface_area()
+        let cost_left = if nl.left == BVH_NULL {
+            l_union + inheritance_cost
+        } else {
+            (l_union - nl.aabb.surface_area()) + inheritance_cost
+        }
+
+        let nr = t.nodes[cur.right.to_u64()]
+        let r_union = Aabb3D.union(leaf_aabb, nr.aabb).surface_area()
+        let cost_right = if nr.left == BVH_NULL {
+            r_union + inheritance_cost
+        } else {
+            (r_union - nr.aabb.surface_area()) + inheritance_cost
+        }
+
+        if cost < cost_left && cost < cost_right && leaf_area >= 0.0 {
+            break
+        }
+        sibling = if cost_left < cost_right { cur.left } else { cur.right }
+    }
+
+    let old_parent = t.nodes[sibling.to_u64()].parent
+    let new_parent = alloc_node(mut t)
+    t.nodes[new_parent.to_u64()].parent = old_parent
+    t.nodes[new_parent.to_u64()].aabb = Aabb3D.union(leaf_aabb, t.nodes[sibling.to_u64()].aabb)
+    t.nodes[new_parent.to_u64()].height = t.nodes[sibling.to_u64()].height + 1
+    t.nodes[new_parent.to_u64()].left = sibling
+    t.nodes[new_parent.to_u64()].right = leaf
+    t.nodes[new_parent.to_u64()].body_index = BVH_NULL
+
+    t.nodes[sibling.to_u64()].parent = new_parent
+    t.nodes[leaf.to_u64()].parent = new_parent
+
+    if old_parent != BVH_NULL {
+        if t.nodes[old_parent.to_u64()].left == sibling {
+            t.nodes[old_parent.to_u64()].left = new_parent
+        } else {
+            t.nodes[old_parent.to_u64()].right = new_parent
+        }
+    } else {
+        t.root = new_parent
+    }
+
+    t.refit(new_parent)
+}
+
+priv fn remove_leaf_node(mut t: BvhTree, leaf: u32) {
+    if leaf == t.root {
+        t.root = BVH_NULL
+        return
+    }
+    let parent = t.nodes[leaf.to_u64()].parent
+    let grand_parent = t.nodes[parent.to_u64()].parent
+    let sibling = if t.nodes[parent.to_u64()].left == leaf {
+        t.nodes[parent.to_u64()].right
+    } else {
+        t.nodes[parent.to_u64()].left
+    }
+
+    if grand_parent != BVH_NULL {
+        if t.nodes[grand_parent.to_u64()].left == parent {
+            t.nodes[grand_parent.to_u64()].left = sibling
+        } else {
+            t.nodes[grand_parent.to_u64()].right = sibling
+        }
+        t.nodes[sibling.to_u64()].parent = grand_parent
+        free_node(mut t, parent)
+        t.refit(grand_parent)
+    } else {
+        t.root = sibling
+        t.nodes[sibling.to_u64()].parent = BVH_NULL
+        free_node(mut t, parent)
+    }
+}
+
+/// Inserts `body_index` with a fattened copy of `tight_aabb`, replacing any existing leaf for it.
+pub fn BvhTree.insert(mut t: BvhTree, body_index: u32, tight_aabb: Aabb3D) -> u32 {
+    ensure_body_slot(mut t, body_index)
+    let existing = t.leaf_of_body[body_index.to_u64()]
+    if existing != BVH_NULL {
+        let _r = t.remove(body_index)
+    }
+    let leaf = alloc_node(mut t)
+    t.nodes[leaf.to_u64()] = BvhNode {
+        aabb: tight_aabb.fatten(t.fat_margin)
+        parent: BVH_NULL
+        left: BVH_NULL
+        right: BVH_NULL
+        body_index
+        height: 0
+    }
+    insert_leaf_node(mut t, leaf)
+    t.leaf_of_body[body_index.to_u64()] = leaf
+    t.active_leaves = t.active_leaves + 1u64
+    leaf
+}
+
+/// Removes `body_index` from the tree, returning `false` when it was not present.
+pub fn BvhTree.remove(mut t: BvhTree, body_index: u32) -> bool {
+    let idx = body_index.to_u64()
+    if idx >= t.leaf_of_body.len() {
+        return false
+    }
+    let leaf = t.leaf_of_body[idx]
+    if leaf == BVH_NULL {
+        return false
+    }
+    remove_leaf_node(mut t, leaf)
+    free_node(mut t, leaf)
+    t.leaf_of_body[idx] = BVH_NULL
+    if t.active_leaves > 0u64 {
+        t.active_leaves = t.active_leaves - 1u64
+    }
+    true
+}
+
+/// Updates `body_index`'s bounds; returns `false` when the fattened AABB still encloses `tight_aabb`.
+pub fn BvhTree.update(
+    mut t: BvhTree,
+    body_index: u32,
+    tight_aabb: Aabb3D,
+    displacement: math.Vec3,
+) -> bool {
+    let leaf = t.leaf_node(body_index)
+    if leaf == BVH_NULL {
+        let _l = t.insert(body_index, tight_aabb)
+        return true
+    }
+    if Aabb3D.contains_aabb(t.nodes[leaf.to_u64()].aabb, tight_aabb) {
+        return false
+    }
+
+    remove_leaf_node(mut t, leaf)
+
+    let fat = tight_aabb.fatten(t.fat_margin)
+    let dx = displacement.x * 2.0
+    let dy = displacement.y * 2.0
+    let dz = displacement.z * 2.0
+    let min_x = if dx < 0.0 { fat.min.x + dx } else { fat.min.x }
+    let max_x = if dx > 0.0 { fat.max.x + dx } else { fat.max.x }
+    let min_y = if dy < 0.0 { fat.min.y + dy } else { fat.min.y }
+    let max_y = if dy > 0.0 { fat.max.y + dy } else { fat.max.y }
+    let min_z = if dz < 0.0 { fat.min.z + dz } else { fat.min.z }
+    let max_z = if dz > 0.0 { fat.max.z + dz } else { fat.max.z }
+
+    t.nodes[leaf.to_u64()].aabb = Aabb3D {
+        min: math.Vec3.new(min_x, min_y, min_z)
+        max: math.Vec3.new(max_x, max_y, max_z)
+    }
+    t.nodes[leaf.to_u64()].parent = BVH_NULL
+    t.nodes[leaf.to_u64()].left = BVH_NULL
+    t.nodes[leaf.to_u64()].right = BVH_NULL
+    t.nodes[leaf.to_u64()].height = 0
+    insert_leaf_node(mut t, leaf)
+    true
+}
+
+/// Zero-allocation AABB overlap query appending matching body indices into `out_bodies`.
+pub fn BvhTree.query_aabb(
+    t: BvhTree,
+    query_box: Aabb3D,
+    mut out_bodies: Vec<u32>,
+    mut stack: Vec<u32>,
+) {
+    stack.clear()
+    if t.root == BVH_NULL {
+        return
+    }
+    stack.push(t.root)
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let node_id = stack[top]
+        stack.truncate(top)
+        let node = t.nodes[node_id.to_u64()]
+        if !Aabb3D.intersects(node.aabb, query_box) {
+            continue
+        }
+        if node.left == BVH_NULL {
+            out_bodies.push(node.body_index)
+        } else {
+            stack.push(node.left)
+            stack.push(node.right)
+        }
+    }
+}
+
+/// Zero-allocation broadphase pair query emitting canonical `(a, b)` pairs with `a < b`.
+pub fn BvhTree.query_pairs(
+    t: BvhTree,
+    mut out_pairs: Vec<BroadphasePair>,
+    mut stack: Vec<u32>,
+) {
+    out_pairs.clear()
+    if t.root == BVH_NULL {
+        return
+    }
+    let body_len = t.leaf_of_body.len()
+    for body_u64 in 0..body_len {
+        let leaf_a = t.leaf_of_body[body_u64]
+        if leaf_a == BVH_NULL {
+            continue
+        }
+        let body_a = body_u64.to_u32()
+        let box_a = t.nodes[leaf_a.to_u64()].aabb
+        stack.clear()
+        stack.push(t.root)
+        while stack.len() > 0u64 {
+            let top = stack.len() - 1u64
+            let node_id = stack[top]
+            stack.truncate(top)
+            let node = t.nodes[node_id.to_u64()]
+            if !Aabb3D.intersects(node.aabb, box_a) {
+                continue
+            }
+            if node.left == BVH_NULL {
+                if node.body_index > body_a {
+                    out_pairs.push(BroadphasePair { a: body_a, b: node.body_index })
+                }
+            } else {
+                stack.push(node.left)
+                stack.push(node.right)
+            }
+        }
+    }
+}
+
+priv fn ray_intersects_aabb(origin: math.Vec3, inv_dir: math.Vec3, dir: math.Vec3, box_q: Aabb3D, max_t: f32) -> bool {
+    let tmin = 0.0
+    let tmax = max_t
+
+    // X slab
+    if std.f32.abs(dir.x) < 1.0e-8 {
+        if origin.x < box_q.min.x || origin.x > box_q.max.x {
+            return false
+        }
+    } else {
+        let tx0 = (box_q.min.x - origin.x) * inv_dir.x
+        let tx1 = (box_q.max.x - origin.x) * inv_dir.x
+        let t0 = std.f32.min(tx0, tx1)
+        let t1 = std.f32.max(tx0, tx1)
+        if t0 > tmin { tmin = t0 }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return false }
+    }
+
+    // Y slab
+    if std.f32.abs(dir.y) < 1.0e-8 {
+        if origin.y < box_q.min.y || origin.y > box_q.max.y {
+            return false
+        }
+    } else {
+        let ty0 = (box_q.min.y - origin.y) * inv_dir.y
+        let ty1 = (box_q.max.y - origin.y) * inv_dir.y
+        let t0 = std.f32.min(ty0, ty1)
+        let t1 = std.f32.max(ty0, ty1)
+        if t0 > tmin { tmin = t0 }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return false }
+    }
+
+    // Z slab
+    if std.f32.abs(dir.z) < 1.0e-8 {
+        if origin.z < box_q.min.z || origin.z > box_q.max.z {
+            return false
+        }
+    } else {
+        let tz0 = (box_q.min.z - origin.z) * inv_dir.z
+        let tz1 = (box_q.max.z - origin.z) * inv_dir.z
+        let t0 = std.f32.min(tz0, tz1)
+        let t1 = std.f32.max(tz0, tz1)
+        if t0 > tmin { tmin = t0 }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return false }
+    }
+
+    true
+}
+
+/// Zero-allocation ray-AABB traversal returning candidate body indices within `[0, max_t]`.
+pub fn BvhTree.query_ray(
+    t: BvhTree,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    mut out_bodies: Vec<u32>,
+    mut stack: Vec<u32>,
+) {
+    out_bodies.clear()
+    stack.clear()
+    if t.root == BVH_NULL || max_t <= 0.0 || !vec3_is_finite(origin) || !vec3_is_finite(dir) {
+        return
+    }
+    let inv_dir = math.Vec3.new(
+        if std.f32.abs(dir.x) >= 1.0e-8 { 1.0 / dir.x } else { 0.0 },
+        if std.f32.abs(dir.y) >= 1.0e-8 { 1.0 / dir.y } else { 0.0 },
+        if std.f32.abs(dir.z) >= 1.0e-8 { 1.0 / dir.z } else { 0.0 },
+    )
+    stack.push(t.root)
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let node_id = stack[top]
+        stack.truncate(top)
+        let node = t.nodes[node_id.to_u64()]
+        if !ray_intersects_aabb(origin, inv_dir, dir, node.aabb, max_t) {
+            continue
+        }
+        if node.left == BVH_NULL {
+            out_bodies.push(node.body_index)
+        } else {
+            stack.push(node.left)
+            stack.push(node.right)
+        }
+    }
+}
+
+/// Verifies tree invariants (parent/child symmetry, containment, and heights).
+pub fn BvhTree.validate(t: BvhTree) -> bool {
+    if t.root == BVH_NULL {
+        return t.active_leaves == 0u64
+    }
+    if t.nodes[t.root.to_u64()].parent != BVH_NULL {
+        return false
+    }
+    let stack: Vec<u32> = Vec.with_capacity(t.nodes.len() + 4u64)
+    stack.push(t.root)
+    let seen_leaves = 0u64
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let nid = stack[top]
+        stack.truncate(top)
+        let node = t.nodes[nid.to_u64()]
+        if node.left == BVH_NULL {
+            if node.height != 0 || node.right != BVH_NULL || node.body_index == BVH_NULL {
+                return false
+            }
+            if t.leaf_node(node.body_index) != nid {
+                return false
+            }
+            seen_leaves = seen_leaves + 1u64
+        } else {
+            let l = t.nodes[node.left.to_u64()]
+            let r = t.nodes[node.right.to_u64()]
+            if l.parent != nid || r.parent != nid {
+                return false
+            }
+            if node.height != 1 + max_i32(l.height, r.height) {
+                return false
+            }
+            if !Aabb3D.contains_aabb(node.aabb, l.aabb) || !Aabb3D.contains_aabb(node.aabb, r.aabb) {
+                return false
+            }
+            stack.push(node.left)
+            stack.push(node.right)
+        }
+    }
+    seen_leaves == t.active_leaves
+}

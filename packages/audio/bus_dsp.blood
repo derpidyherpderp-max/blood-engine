@@ -1,0 +1,353 @@
+/// Pure-Blood stereo 4-bus DSP rack wrapping `pkg/audio` CytomicSvf, LadderFilter,
+/// HouseholderFdnReverb, and GlueCompressor with zero-allocation processing.
+namespace blood_audio
+
+pub const BUS_MASTER: u32 = 0u32
+pub const BUS_SFX: u32 = 1u32
+pub const BUS_MUSIC: u32 = 2u32
+pub const BUS_UI: u32 = 3u32
+pub const BUS_COUNT: u64 = 4u64
+
+pub const PRESET_STUDIO_FLAT: u8 = 0u8
+pub const PRESET_CATHEDRAL_HALL: u8 = 1u8
+pub const PRESET_RADIO_LOFI: u8 = 2u8
+pub const PRESET_UNDERWATER_MUFFLED: u8 = 3u8
+
+@derive(Copy)
+pub enum AudioErrorKind {
+    InvalidParam,
+    CodecFailed,
+    FormatMismatch,
+    BufferTooSmall,
+}
+
+pub struct AudioError {
+    pub kind: AudioErrorKind,
+    pub msg: str,
+}
+
+pub fn AudioError.new(move kind: AudioErrorKind, msg: str) -> AudioError {
+    AudioError { kind: kind, msg: msg.clone() }
+}
+
+@derive(Copy)
+pub struct BusDspParams {
+    pub eq_low_db: f32 = 0.0,
+    pub eq_mid_db: f32 = 0.0,
+    pub eq_high_db: f32 = 0.0,
+    pub lpf_cutoff_hz: f32 = 18000.0,
+    pub lpf_resonance: f32 = 0.10,
+    pub use_ladder_lpf: bool = false,
+    pub reverb_wet: f32 = 0.05,
+    pub reverb_decay_s: f32 = 0.9,
+    pub preset: u8 = PRESET_STUDIO_FLAT,
+}
+
+pub fn BusDspParams.default() -> BusDspParams {
+    BusDspParams.for_preset(PRESET_STUDIO_FLAT)
+}
+
+pub fn BusDspParams.for_preset(preset: u8) -> BusDspParams {
+    if preset == PRESET_CATHEDRAL_HALL {
+        BusDspParams {
+            eq_low_db: 1.5,
+            eq_mid_db: -1.0,
+            eq_high_db: 2.0,
+            lpf_cutoff_hz: 12000.0,
+            lpf_resonance: 0.18,
+            use_ladder_lpf: false,
+            reverb_wet: 0.42,
+            reverb_decay_s: 3.8,
+            preset: PRESET_CATHEDRAL_HALL,
+        }
+    } else if preset == PRESET_RADIO_LOFI {
+        BusDspParams {
+            eq_low_db: -10.0,
+            eq_mid_db: 5.5,
+            eq_high_db: -8.0,
+            lpf_cutoff_hz: 3400.0,
+            lpf_resonance: 0.42,
+            use_ladder_lpf: true,
+            reverb_wet: 0.10,
+            reverb_decay_s: 0.6,
+            preset: PRESET_RADIO_LOFI,
+        }
+    } else if preset == PRESET_UNDERWATER_MUFFLED {
+        BusDspParams {
+            eq_low_db: 4.0,
+            eq_mid_db: -6.0,
+            eq_high_db: -14.0,
+            lpf_cutoff_hz: 720.0,
+            lpf_resonance: 0.35,
+            use_ladder_lpf: true,
+            reverb_wet: 0.32,
+            reverb_decay_s: 1.9,
+            preset: PRESET_UNDERWATER_MUFFLED,
+        }
+    } else {
+        BusDspParams {
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            lpf_cutoff_hz: 18000.0,
+            lpf_resonance: 0.10,
+            use_ladder_lpf: false,
+            reverb_wet: 0.05,
+            reverb_decay_s: 0.9,
+            preset: PRESET_STUDIO_FLAT,
+        }
+    }
+}
+
+priv fn finite_or_zero(x: f32) -> f32 {
+    if std.f32.is_finite(x) {
+        x
+    } else {
+        0.0
+    }
+}
+
+priv fn sanitize_sr(sample_rate: f32) -> f32 {
+    let sr = finite_or_zero(sample_rate)
+    if sr < 8000.0 {
+        audio.SR_F32
+    } else if sr > 192000.0 {
+        192000.0
+    } else {
+        sr
+    }
+}
+
+priv fn sanitize_params(p: BusDspParams, sr: f32) -> BusDspParams {
+    let max_cut = std.f32.min(20000.0, sr * 0.45)
+    let min_cut = 80.0
+    let cut_hi = if max_cut < min_cut { min_cut } else { max_cut }
+    let preset = if p.preset > PRESET_UNDERWATER_MUFFLED {
+        PRESET_STUDIO_FLAT
+    } else {
+        p.preset
+    }
+    BusDspParams {
+        eq_low_db: audio.clamp_f32(finite_or_zero(p.eq_low_db), -18.0, 12.0),
+        eq_mid_db: audio.clamp_f32(finite_or_zero(p.eq_mid_db), -18.0, 12.0),
+        eq_high_db: audio.clamp_f32(finite_or_zero(p.eq_high_db), -18.0, 12.0),
+        lpf_cutoff_hz: audio.clamp_f32(finite_or_zero(p.lpf_cutoff_hz), min_cut, cut_hi),
+        lpf_resonance: audio.clamp_f32(finite_or_zero(p.lpf_resonance), 0.0, 0.90),
+        use_ladder_lpf: p.use_ladder_lpf,
+        reverb_wet: audio.clamp_f32(finite_or_zero(p.reverb_wet), 0.0, 1.0),
+        reverb_decay_s: audio.clamp_f32(finite_or_zero(p.reverb_decay_s), 0.15, 8.0),
+        preset: preset,
+    }
+}
+
+priv fn eq_db_to_delta(db: f32) -> f32 {
+    let lin = audio.db_to_lin(audio.clamp_f32(db, -18.0, 12.0))
+    audio.clamp_f32(lin - 1.0, -0.88, 2.0)
+}
+
+priv fn soft_ceiling(x: f32) -> f32 {
+    let v = finite_or_zero(x)
+    if v > 0.78 {
+        let excess = (v - 0.78) / 0.22
+        audio.clamp_f32(0.78 + 0.205 * audio.tanh7(excess), -0.99, 0.99)
+    } else if v < -0.78 {
+        let excess = (v + 0.78) / 0.22
+        audio.clamp_f32(-0.78 + 0.205 * audio.tanh7(excess), -0.99, 0.99)
+    } else {
+        v
+    }
+}
+
+pub struct BusDspRack {
+    pub sample_rate: f32,
+    pub params: BusDspParams,
+    priv eq_low_l: audio.CytomicSvf,
+    priv eq_low_r: audio.CytomicSvf,
+    priv eq_mid_l: audio.CytomicSvf,
+    priv eq_mid_r: audio.CytomicSvf,
+    priv eq_high_l: audio.CytomicSvf,
+    priv eq_high_r: audio.CytomicSvf,
+    priv svf_lpf_l: audio.CytomicSvf,
+    priv svf_lpf_r: audio.CytomicSvf,
+    priv ladder_lpf_l: audio.LadderFilter,
+    priv ladder_lpf_r: audio.LadderFilter,
+    priv reverb: audio.HouseholderFdnReverb,
+    priv comp: audio.GlueCompressor,
+    priv eq_low_delta: f32,
+    priv eq_mid_delta: f32,
+    priv eq_high_delta: f32,
+    priv dry_gain: f32,
+    priv wet_gain: f32,
+    priv denorm_tick: u32,
+}
+
+pub fn BusDspRack.new(sample_rate: f32) -> BusDspRack {
+    let sr = sanitize_sr(sample_rate)
+    let params = sanitize_params(BusDspParams.for_preset(PRESET_STUDIO_FLAT), sr)
+    let q_shelf: f32 = 0.7071
+    let q_mid: f32 = 0.78
+    let svf_q = 0.7071 + params.lpf_resonance * 2.4
+    let lpf_cut = params.lpf_cutoff_hz
+    let lpf_res = params.lpf_resonance
+    let rev_decay = params.reverb_decay_s
+    let rev_wet = params.reverb_wet
+    let low_d = eq_db_to_delta(params.eq_low_db)
+    let mid_d = eq_db_to_delta(params.eq_mid_db)
+    let high_d = eq_db_to_delta(params.eq_high_db)
+    let rack = BusDspRack {
+        sample_rate: sr,
+        params: params,
+        eq_low_l: audio.CytomicSvf.new_at_sr(240.0, q_shelf, sr),
+        eq_low_r: audio.CytomicSvf.new_at_sr(240.0, q_shelf, sr),
+        eq_mid_l: audio.CytomicSvf.new_at_sr(1100.0, q_mid, sr),
+        eq_mid_r: audio.CytomicSvf.new_at_sr(1100.0, q_mid, sr),
+        eq_high_l: audio.CytomicSvf.new_at_sr(3200.0, q_shelf, sr),
+        eq_high_r: audio.CytomicSvf.new_at_sr(3200.0, q_shelf, sr),
+        svf_lpf_l: audio.CytomicSvf.new_at_sr(lpf_cut, svf_q, sr),
+        svf_lpf_r: audio.CytomicSvf.new_at_sr(lpf_cut, svf_q, sr),
+        ladder_lpf_l: audio.LadderFilter.new_at_sr(lpf_cut, lpf_res, 1.05, sr),
+        ladder_lpf_r: audio.LadderFilter.new_at_sr(lpf_cut, lpf_res, 1.05, sr),
+        reverb: audio.HouseholderFdnReverb.new(rev_decay, 14.0, 0.35),
+        comp: audio.GlueCompressor.new(-10.0, 3.0, 0.5, 0.45),
+        eq_low_delta: low_d,
+        eq_mid_delta: mid_d,
+        eq_high_delta: high_d,
+        dry_gain: 1.0 - rev_wet * 0.35,
+        wet_gain: rev_wet,
+        denorm_tick: 0u32,
+    }
+    rack.reverb.set_size(0.75)
+    rack.reverb.set_early_level(0.35)
+    rack
+}
+
+pub fn BusDspRack.set_params(mut rack: BusDspRack, params: BusDspParams) {
+    let clean = sanitize_params(params, rack.sample_rate)
+    let low_d = eq_db_to_delta(clean.eq_low_db)
+    let mid_d = eq_db_to_delta(clean.eq_mid_db)
+    let high_d = eq_db_to_delta(clean.eq_high_db)
+    let lpf_cut = clean.lpf_cutoff_hz
+    let lpf_res = clean.lpf_resonance
+    let preset = clean.preset
+    let rev_decay = clean.reverb_decay_s
+    let rev_wet = clean.reverb_wet
+    rack.params = clean
+    rack.eq_low_delta = low_d
+    rack.eq_mid_delta = mid_d
+    rack.eq_high_delta = high_d
+
+    let svf_q = 0.7071 + lpf_res * 2.4
+    rack.svf_lpf_l.set_params_at_sr(lpf_cut, svf_q, rack.sample_rate)
+    rack.svf_lpf_r.set_params_at_sr(lpf_cut, svf_q, rack.sample_rate)
+    let lad_drive = if preset == PRESET_RADIO_LOFI { 1.35 } else { 1.05 }
+    rack.ladder_lpf_l.set_params_at_sr(lpf_cut, lpf_res, lad_drive, rack.sample_rate)
+    rack.ladder_lpf_r.set_params_at_sr(lpf_cut, lpf_res, lad_drive, rack.sample_rate)
+
+    let predelay = if preset == PRESET_CATHEDRAL_HALL {
+        28.0
+    } else if preset == PRESET_UNDERWATER_MUFFLED {
+        18.0
+    } else {
+        12.0
+    }
+    let damp = if preset == PRESET_UNDERWATER_MUFFLED {
+        0.72
+    } else if preset == PRESET_CATHEDRAL_HALL {
+        0.26
+    } else {
+        0.42
+    }
+    let size = if preset == PRESET_CATHEDRAL_HALL {
+        1.15
+    } else if preset == PRESET_UNDERWATER_MUFFLED {
+        0.90
+    } else {
+        0.72
+    }
+    rack.reverb.set_params(rev_decay, predelay, damp)
+    rack.reverb.set_size(size)
+    rack.wet_gain = rev_wet
+    rack.dry_gain = 1.0 - rev_wet * 0.35
+}
+
+pub fn BusDspRack.apply_preset(mut rack: BusDspRack, preset: u8) {
+    rack.set_params(BusDspParams.for_preset(preset))
+}
+
+pub fn BusDspRack.reset(mut rack: BusDspRack) {
+    rack.eq_low_l.flush_denorm()
+    rack.eq_low_r.flush_denorm()
+    rack.eq_mid_l.flush_denorm()
+    rack.eq_mid_r.flush_denorm()
+    rack.eq_high_l.flush_denorm()
+    rack.eq_high_r.flush_denorm()
+    rack.svf_lpf_l.flush_denorm()
+    rack.svf_lpf_r.flush_denorm()
+    rack.ladder_lpf_l.flush_denorm()
+    rack.ladder_lpf_r.flush_denorm()
+    rack.reverb.reset()
+    rack.denorm_tick = 0u32
+}
+
+pub fn BusDspRack.current_preset(rack: BusDspRack) -> u8 {
+    rack.params.preset
+}
+
+pub fn BusDspRack.gain_reduction_lin(rack: BusDspRack) -> f32 {
+    finite_or_zero(rack.comp.gain_lin())
+}
+
+/// Processes a stereo sample pair through 3-band EQ, switchable LPF (SVF or Ladder),
+/// orthogonal FDN reverb, GlueCompressor, and soft ceiling limiter with zero allocations.
+pub fn BusDspRack.process_stereo(mut rack: BusDspRack, in_l: f32, in_r: f32) -> (f32, f32) {
+    let x_l = audio.denorm_guard(finite_or_zero(in_l))
+    let x_r = audio.denorm_guard(finite_or_zero(in_r))
+
+    // 1. 3-band Cytomic SVF parallel EQ (exact unity dry pass-through at 0 dB).
+    let lo_l = rack.eq_low_l.step(audio.SvfMode.LowPass, x_l)
+    let lo_r = rack.eq_low_r.step(audio.SvfMode.LowPass, x_r)
+    let mid_l = rack.eq_mid_l.step(audio.SvfMode.BandPass, x_l)
+    let mid_r = rack.eq_mid_r.step(audio.SvfMode.BandPass, x_r)
+    let hi_l = rack.eq_high_l.step(audio.SvfMode.HighPass, x_l)
+    let hi_r = rack.eq_high_r.step(audio.SvfMode.HighPass, x_r)
+    let eq_l = x_l + rack.eq_low_delta * lo_l + rack.eq_mid_delta * mid_l + rack.eq_high_delta * hi_l
+    let eq_r = x_r + rack.eq_low_delta * lo_r + rack.eq_mid_delta * mid_r + rack.eq_high_delta * hi_r
+
+    // 2. Switchable Low-Pass filter (4-pole Ladder or 2-pole Cytomic SVF).
+    let filt_l = if rack.params.use_ladder_lpf {
+        rack.ladder_lpf_l.step(eq_l)
+    } else {
+        rack.svf_lpf_l.step(audio.SvfMode.LowPass, eq_l)
+    }
+    let filt_r = if rack.params.use_ladder_lpf {
+        rack.ladder_lpf_r.step(eq_r)
+    } else {
+        rack.svf_lpf_r.step(audio.SvfMode.LowPass, eq_r)
+    }
+
+    // 3. Householder FDN reverb send/return mix.
+    let (rev_l, rev_r) = rack.reverb.step(filt_l, filt_r, false)
+    let mx_l = filt_l * rack.dry_gain + finite_or_zero(rev_l) * rack.wet_gain
+    let mx_r = filt_r * rack.dry_gain + finite_or_zero(rev_r) * rack.wet_gain
+
+    // 4. Master bus GlueCompressor + soft ceiling limiter.
+    let (gl_l, gl_r) = rack.comp.step(mx_l, mx_r)
+    let out_l = audio.denorm_guard(soft_ceiling(gl_l))
+    let out_r = audio.denorm_guard(soft_ceiling(gl_r))
+
+    rack.denorm_tick = rack.denorm_tick + 1u32
+    if (rack.denorm_tick & 1023u32) == 0u32 {
+        rack.eq_low_l.flush_denorm()
+        rack.eq_low_r.flush_denorm()
+        rack.eq_mid_l.flush_denorm()
+        rack.eq_mid_r.flush_denorm()
+        rack.eq_high_l.flush_denorm()
+        rack.eq_high_r.flush_denorm()
+        rack.svf_lpf_l.flush_denorm()
+        rack.svf_lpf_r.flush_denorm()
+        rack.ladder_lpf_l.flush_denorm()
+        rack.ladder_lpf_r.flush_denorm()
+    }
+
+    (out_l, out_r)
+}

@@ -1,0 +1,660 @@
+/// Zero-allocation 32-voice, 4-bus studio mixer with live spatialization, DSP rack,
+/// peak/RMS metering, and BS.1770-4 LUFS / QA telemetry.
+namespace blood_audio
+
+pub const MAX_VOICES: u64 = 32u64
+pub const DEFAULT_BLOCK_FRAMES: u64 = 512u64
+
+pub const SPATIAL_MODE_UI: u8 = 0u8
+pub const SPATIAL_MODE_2D: u8 = 1u8
+pub const SPATIAL_MODE_3D: u8 = 2u8
+
+pub struct VoiceSlot {
+    pub active: bool = false,
+    pub looping: bool = false,
+    pub spatial_mode: u8 = SPATIAL_MODE_UI,
+    pub bus: u32 = BUS_SFX,
+    pub sfx_id: u32 = 0u32,
+    pub playhead: f64 = 0.0,
+    pub base_gain: f32 = 1.0,
+    pub left_gain: f32 = 0.7071,
+    pub right_gain: f32 = 0.7071,
+    pub pitch_mul: f32 = 1.0,
+    pub pos_3d: math.Vec3 = math.Vec3.ZERO,
+    pub vel_3d: math.Vec3 = math.Vec3.ZERO,
+    pub ref_dist: f32 = 1.0,
+    pub max_dist: f32 = 50.0,
+    pub rolloff: f32 = 1.0,
+    pub doppler_scale: f32 = 1.0,
+    pub birth_seq: u64 = 0u64,
+}
+
+pub fn VoiceSlot.inactive() -> VoiceSlot {
+    VoiceSlot {}
+}
+
+@derive(Copy)
+pub struct AudioQaSummary {
+    pub integrated_lufs: f32,
+    pub true_peak_dbtp: f32,
+    pub click_count: u64,
+    pub clipped_samples: u64,
+    pub all_finite: bool,
+    pub passed: bool,
+}
+
+/// Evaluates BS.1770-4 integrated LUFS, true peak (dBTP), clicks, clipping, and finiteness
+/// using `audio.analyze_qa` and `audio.measure_lufs`.
+pub fn analyze_mix_qa(
+    buf: audio.Buffer,
+    target_lufs: f32,
+    lufs_tol: f32,
+    max_dbtp: f32,
+) -> AudioQaSummary {
+    let finite = buf.all_finite()
+    let rep = audio.analyze_qa(buf, target_lufs, lufs_tol, max_dbtp)
+    let lufs = audio.measure_lufs(buf.samples.view_of(), buf.sample_rate)
+    let passed = finite && rep.passed && lufs.clipped_samples == 0u64
+    AudioQaSummary {
+        integrated_lufs: lufs.integrated_lufs,
+        true_peak_dbtp: lufs.true_peak_dbtp,
+        click_count: rep.click_count,
+        clipped_samples: lufs.clipped_samples,
+        all_finite: finite,
+        passed: passed,
+    }
+}
+
+pub struct AudioEngine {
+    pub sample_rate: u32,
+    pub max_block_frames: u64,
+    pub voices: Vec<VoiceSlot>,
+    pub bus_gain: [f32; 4],
+    pub bus_mute_mask: u8,
+    pub bus_solo_mask: u8,
+    pub bus_peak: [f32; 4],
+    pub bus_rms: [f32; 4],
+    pub listener: AudioListener,
+    pub dsp: BusDspRack,
+    pub sfx_clips: Vec<audio.Buffer>,
+    pub last_lufs: f32,
+    pub last_dbtp: f32,
+    priv bus_scratch_l: Vec<f32>,
+    priv bus_scratch_r: Vec<f32>,
+    priv telemetry_ring: Vec<f32>,
+    priv telemetry_frames: u64,
+    priv telemetry_head: u64,
+    priv telemetry_filled: u64,
+    priv next_birth: u64,
+}
+
+priv fn make_zero_vec(len: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        v.push(0.0)
+    }
+    v
+}
+
+priv fn clamp_bus_id(bus: u32) -> u32 {
+    if bus >= BUS_COUNT.to_u32() {
+        BUS_SFX
+    } else {
+        bus
+    }
+}
+
+priv fn sanitize_gain(g: f32) -> f32 {
+    if std.f32.is_finite(g) {
+        audio.clamp_f32(g, 0.0, 4.0)
+    } else {
+        0.0
+    }
+}
+
+priv fn alloc_voice_slot(voices: [VoiceSlot]) -> u64 {
+    let oldest_idx: u64 = 0u64
+    let oldest_seq: u64 = std.u64.MAX
+    for i in 0..voices.len() {
+        if !voices[i].active {
+            return i
+        }
+        if voices[i].birth_seq < oldest_seq {
+            oldest_seq = voices[i].birth_seq
+            oldest_idx = i
+        }
+    }
+    oldest_idx
+}
+
+priv fn mix_voice_into_bus(
+    mut v: VoiceSlot,
+    listener: AudioListener,
+    clip_samples: [f32],
+    clip_sr: u32,
+    engine_sr: u32,
+    frames: u64,
+    bus_base: u64,
+    mut bus_l: [f32],
+    mut bus_r: [f32],
+) {
+    let src_frames = clip_samples.len() / 2u64
+    if src_frames == 0u64 || engine_sr == 0u32 {
+        v.active = false
+        return
+    }
+
+    if v.spatial_mode == SPATIAL_MODE_3D {
+        let sp = compute_spatial_3d(
+            listener,
+            v.pos_3d,
+            v.vel_3d,
+            v.ref_dist,
+            v.max_dist,
+            v.rolloff,
+            v.doppler_scale,
+        )
+        v.left_gain = sp.left_gain
+        v.right_gain = sp.right_gain
+        v.pitch_mul = sp.pitch_mul
+    } else if v.spatial_mode == SPATIAL_MODE_2D {
+        let sp = compute_spatial_2d(
+            listener.pos.truncate(),
+            v.pos_3d.truncate(),
+            v.ref_dist,
+            v.max_dist,
+            v.rolloff,
+        )
+        v.left_gain = sp.left_gain
+        v.right_gain = sp.right_gain
+        v.pitch_mul = 1.0
+    }
+
+    let gain_l = v.base_gain * v.left_gain
+    let gain_r = v.base_gain * v.right_gain
+    let sr_ratio = clip_sr.to_f64() / engine_sr.to_f64()
+    let step = sr_ratio * audio.clamp_f32(v.pitch_mul, MIN_DOPPLER_PITCH, MAX_DOPPLER_PITCH).to_f64()
+    let src_frames_f = src_frames.to_f64()
+    let pos = v.playhead
+
+    for f in 0..frames {
+        if pos >= src_frames_f {
+            if v.looping {
+                let wraps = std.f64.floor(pos / src_frames_f)
+                pos = pos - wraps * src_frames_f
+                if pos < 0.0 || pos >= src_frames_f {
+                    pos = 0.0
+                }
+            } else {
+                v.active = false
+                v.playhead = 0.0
+                return
+            }
+        }
+        let i0_f = std.f64.floor(pos)
+        let frac = (pos - i0_f).to_f32()
+        let i0 = i0_f.to_u64()
+        let idx0 = if i0 >= src_frames { src_frames - 1u64 } else { i0 }
+        let idx1 = if idx0 + 1u64 >= src_frames {
+            if v.looping { 0u64 } else { idx0 }
+        } else {
+            idx0 + 1u64
+        }
+        let o0 = idx0 * 2u64
+        let o1 = idx1 * 2u64
+        let s0_l = clip_samples[o0]
+        let s0_r = clip_samples[o0 + 1u64]
+        let s1_l = clip_samples[o1]
+        let s1_r = clip_samples[o1 + 1u64]
+        let smp_l = s0_l + (s1_l - s0_l) * frac
+        let smp_r = s0_r + (s1_r - s0_r) * frac
+        let dst = bus_base + f
+        bus_l[dst] = bus_l[dst] + smp_l * gain_l
+        bus_r[dst] = bus_r[dst] + smp_r * gain_r
+        pos = pos + step
+    }
+
+    if v.looping && pos >= src_frames_f {
+        let wraps = std.f64.floor(pos / src_frames_f)
+        pos = pos - wraps * src_frames_f
+    } else if !v.looping && pos >= src_frames_f {
+        v.active = false
+        pos = 0.0
+    }
+    v.playhead = pos
+}
+
+pub fn AudioEngine.new_with_clips(
+    sample_rate: u32,
+    max_block_frames: u64,
+    move clips: Vec<audio.Buffer>,
+) -> AudioEngine {
+    let sr = if sample_rate < 8000u32 { audio.SR } else { sample_rate }
+    let blk = if max_block_frames == 0u64 {
+        DEFAULT_BLOCK_FRAMES
+    } else if max_block_frames > 4096u64 {
+        4096u64
+    } else {
+        max_block_frames
+    }
+    let voices: Vec<VoiceSlot> = Vec.with_capacity(MAX_VOICES)
+    for _ in 0..MAX_VOICES {
+        voices.push(VoiceSlot.inactive())
+    }
+    let scratch_len = BUS_COUNT * blk
+    let half_sec = (sr / 2u32).to_u64()
+    let tel_frames = if half_sec < 2048u64 { 2048u64 } else { half_sec }
+    AudioEngine {
+        sample_rate: sr,
+        max_block_frames: blk,
+        voices: voices,
+        bus_gain: [1.0, 1.0, 1.0, 1.0],
+        bus_mute_mask: 0u8,
+        bus_solo_mask: 0u8,
+        bus_peak: [0.0, 0.0, 0.0, 0.0],
+        bus_rms: [0.0, 0.0, 0.0, 0.0],
+        listener: AudioListener.default(),
+        dsp: BusDspRack.new(sr.to_f32()),
+        sfx_clips: clips,
+        last_lufs: -70.0,
+        last_dbtp: -70.0,
+        bus_scratch_l: make_zero_vec(scratch_len),
+        bus_scratch_r: make_zero_vec(scratch_len),
+        telemetry_ring: make_zero_vec(tel_frames * 2u64),
+        telemetry_frames: tel_frames,
+        telemetry_head: 0u64,
+        telemetry_filled: 0u64,
+        next_birth: 1u64,
+    }
+}
+
+pub fn AudioEngine.new(sample_rate: u32, max_block_frames: u64) -> AudioEngine {
+    let sr = if sample_rate < 8000u32 { audio.SR } else { sample_rate }
+    let clips = bake_default_sfx_bank(sr)
+    AudioEngine.new_with_clips(sr, max_block_frames, move clips)
+}
+
+pub fn AudioEngine.set_listener(mut eng: AudioEngine, listener: AudioListener) {
+    eng.listener = AudioListener {
+        pos: listener.pos,
+        forward: listener.forward,
+        up: listener.up,
+        vel: listener.vel,
+    }
+}
+
+pub fn AudioEngine.set_bus_gain(mut eng: AudioEngine, bus: u32, gain: f32) {
+    let b = clamp_bus_id(bus).to_u64()
+    eng.bus_gain[b] = sanitize_gain(gain)
+}
+
+pub fn AudioEngine.set_bus_mute(mut eng: AudioEngine, bus: u32, muted: bool) {
+    let bit = (1u32 << clamp_bus_id(bus)).to_u8()
+    if muted {
+        eng.bus_mute_mask = eng.bus_mute_mask | bit
+    } else {
+        eng.bus_mute_mask = eng.bus_mute_mask & (0xFFu8 ^ bit)
+    }
+}
+
+pub fn AudioEngine.set_bus_solo(mut eng: AudioEngine, bus: u32, soloed: bool) {
+    let bit = (1u32 << clamp_bus_id(bus)).to_u8()
+    if soloed {
+        eng.bus_solo_mask = eng.bus_solo_mask | bit
+    } else {
+        eng.bus_solo_mask = eng.bus_solo_mask & (0xFFu8 ^ bit)
+    }
+}
+
+pub fn AudioEngine.set_dsp_preset(mut eng: AudioEngine, preset: u8) {
+    eng.dsp.apply_preset(preset)
+}
+
+pub fn AudioEngine.set_dsp_params(mut eng: AudioEngine, params: BusDspParams) {
+    eng.dsp.set_params(params)
+}
+
+pub fn AudioEngine.play_sfx_ui(
+    mut eng: AudioEngine,
+    sfx_id: u32,
+    gain: f32,
+    looping: bool,
+) -> Option<u32> {
+    if sfx_id.to_u64() >= eng.sfx_clips.len() {
+        return Option.None
+    }
+    let idx = alloc_voice_slot(eng.voices.view_of())
+    let seq = eng.next_birth
+    eng.next_birth = seq + 1u64
+    let (pan_l, pan_r) = equal_power_pan_unit(0.0)
+    eng.voices[idx] = VoiceSlot {
+        active: true,
+        looping: looping,
+        spatial_mode: SPATIAL_MODE_UI,
+        bus: BUS_UI,
+        sfx_id: sfx_id,
+        playhead: 0.0,
+        base_gain: sanitize_gain(gain),
+        left_gain: pan_l,
+        right_gain: pan_r,
+        pitch_mul: 1.0,
+        pos_3d: math.Vec3.ZERO,
+        vel_3d: math.Vec3.ZERO,
+        ref_dist: 1.0,
+        max_dist: 50.0,
+        rolloff: 0.0,
+        doppler_scale: 0.0,
+        birth_seq: seq,
+    }
+    Option.Some(idx.to_u32())
+}
+
+pub fn AudioEngine.play_sfx_2d(
+    mut eng: AudioEngine,
+    sfx_id: u32,
+    bus: u32,
+    pos: math.Vec2,
+    gain: f32,
+    ref_dist: f32,
+    max_dist: f32,
+    rolloff: f32,
+    looping: bool,
+) -> Option<u32> {
+    if sfx_id.to_u64() >= eng.sfx_clips.len() {
+        return Option.None
+    }
+    let idx = alloc_voice_slot(eng.voices.view_of())
+    let seq = eng.next_birth
+    eng.next_birth = seq + 1u64
+    let sp = compute_spatial_2d(eng.listener.pos.truncate(), pos, ref_dist, max_dist, rolloff)
+    eng.voices[idx] = VoiceSlot {
+        active: true,
+        looping: looping,
+        spatial_mode: SPATIAL_MODE_2D,
+        bus: clamp_bus_id(bus),
+        sfx_id: sfx_id,
+        playhead: 0.0,
+        base_gain: sanitize_gain(gain),
+        left_gain: sp.left_gain,
+        right_gain: sp.right_gain,
+        pitch_mul: 1.0,
+        pos_3d: pos.extend(0.0),
+        vel_3d: math.Vec3.ZERO,
+        ref_dist: ref_dist,
+        max_dist: max_dist,
+        rolloff: rolloff,
+        doppler_scale: 0.0,
+        birth_seq: seq,
+    }
+    Option.Some(idx.to_u32())
+}
+
+pub fn AudioEngine.play_sfx_3d(
+    mut eng: AudioEngine,
+    sfx_id: u32,
+    bus: u32,
+    pos: math.Vec3,
+    vel: math.Vec3,
+    gain: f32,
+    ref_dist: f32,
+    max_dist: f32,
+    rolloff: f32,
+    doppler_scale: f32,
+    looping: bool,
+) -> Option<u32> {
+    if sfx_id.to_u64() >= eng.sfx_clips.len() {
+        return Option.None
+    }
+    let idx = alloc_voice_slot(eng.voices.view_of())
+    let seq = eng.next_birth
+    eng.next_birth = seq + 1u64
+    let sp = compute_spatial_3d(eng.listener, pos, vel, ref_dist, max_dist, rolloff, doppler_scale)
+    eng.voices[idx] = VoiceSlot {
+        active: true,
+        looping: looping,
+        spatial_mode: SPATIAL_MODE_3D,
+        bus: clamp_bus_id(bus),
+        sfx_id: sfx_id,
+        playhead: 0.0,
+        base_gain: sanitize_gain(gain),
+        left_gain: sp.left_gain,
+        right_gain: sp.right_gain,
+        pitch_mul: sp.pitch_mul,
+        pos_3d: pos,
+        vel_3d: vel,
+        ref_dist: ref_dist,
+        max_dist: max_dist,
+        rolloff: rolloff,
+        doppler_scale: doppler_scale,
+        birth_seq: seq,
+    }
+    Option.Some(idx.to_u32())
+}
+
+pub fn AudioEngine.active_voice_count(eng: AudioEngine) -> u32 {
+    let count: u32 = 0u32
+    for i in 0..eng.voices.len() {
+        if eng.voices[i].active {
+            count = count + 1u32
+        }
+    }
+    count
+}
+
+pub fn AudioEngine.stop_all(mut eng: AudioEngine) {
+    for i in 0..eng.voices.len() {
+        eng.voices[i].active = false
+        eng.voices[i].playhead = 0.0
+    }
+    for b in 0..BUS_COUNT {
+        eng.bus_peak[b] = 0.0
+        eng.bus_rms[b] = 0.0
+    }
+    eng.dsp.reset()
+}
+
+/// Mixes up to `max_block_frames` interleaved stereo samples into `out_stereo`
+/// with strictly zero heap allocations.
+pub fn AudioEngine.mix_block(mut eng: AudioEngine, mut out_stereo: [f32]) {
+    let out_frames = out_stereo.len() / 2u64
+    let frames = if out_frames < eng.max_block_frames {
+        out_frames
+    } else {
+        eng.max_block_frames
+    }
+    if frames == 0u64 {
+        return
+    }
+
+    let stride = eng.max_block_frames
+    for b in 0..BUS_COUNT {
+        let base = b * stride
+        for f in 0..frames {
+            eng.bus_scratch_l[base + f] = 0.0
+            eng.bus_scratch_r[base + f] = 0.0
+        }
+        eng.bus_peak[b] = 0.0
+        eng.bus_rms[b] = 0.0
+    }
+
+    // 1. Render all active voices into their assigned bus scratch buffers.
+    for vi in 0..eng.voices.len() {
+        if eng.voices[vi].active {
+            let clip_idx = eng.voices[vi].sfx_id.to_u64()
+            let bus_idx = clamp_bus_id(eng.voices[vi].bus).to_u64()
+            match eng.sfx_clips.get_view(clip_idx) {
+                Option.Some(clip) => {
+                    let clip_samples = clip.samples.view_of()
+                    let clip_sr = clip.sample_rate
+                    let scratch_l_mut = eng.bus_scratch_l.view_of_mut()
+                    let scratch_r_mut = eng.bus_scratch_r.view_of_mut()
+                    mix_voice_into_bus(
+                        mut eng.voices[vi],
+                        eng.listener,
+                        clip_samples,
+                        clip_sr,
+                        eng.sample_rate,
+                        frames,
+                        bus_idx * stride,
+                        mut scratch_l_mut,
+                        mut scratch_r_mut,
+                    )
+                },
+                Option.None => {
+                    eng.voices[vi].active = false
+                },
+            }
+        }
+    }
+
+    // 2. Apply sub-bus mute/solo, gain, peak/RMS metering, and sum into BUS_MASTER (index 0).
+    let sub_solo_mask = eng.bus_solo_mask & 0b0000_1110u8
+    let any_sub_solo = sub_solo_mask != 0u8
+    let inv_frames_2 = 1.0 / (frames.to_f64() * 2.0)
+
+    for b in 1..BUS_COUNT {
+        let bit = (1u32 << b.to_u32()).to_u8()
+        let muted = (eng.bus_mute_mask & bit) != 0u8
+        let soloed = (eng.bus_solo_mask & bit) != 0u8
+        let audible = !muted && (!any_sub_solo || soloed)
+        if !audible {
+            eng.bus_peak[b] = 0.0
+            eng.bus_rms[b] = 0.0
+        } else {
+            let gain = eng.bus_gain[b]
+            let base = b * stride
+            let peak: f32 = 0.0
+            let sum_sq: f64 = 0.0
+            for f in 0..frames {
+                let l = eng.bus_scratch_l[base + f] * gain
+                let r = eng.bus_scratch_r[base + f] * gain
+                eng.bus_scratch_l[f] = eng.bus_scratch_l[f] + l
+                eng.bus_scratch_r[f] = eng.bus_scratch_r[f] + r
+                let al = std.f32.abs(l)
+                let ar = std.f32.abs(r)
+                if al > peak {
+                    peak = al
+                }
+                if ar > peak {
+                    peak = ar
+                }
+                let ld = l.to_f64()
+                let rd = r.to_f64()
+                sum_sq = sum_sq + ld * ld + rd * rd
+            }
+            eng.bus_peak[b] = peak
+            eng.bus_rms[b] = std.f64.sqrt(sum_sq * inv_frames_2).to_f32()
+        }
+    }
+
+    // 3. Process master bus through BusDspRack, meter, write output and telemetry ring.
+    let master_muted = (eng.bus_mute_mask & 1u8) != 0u8
+    let master_gain = eng.bus_gain[BUS_MASTER.to_u64()]
+    let m_peak: f32 = 0.0
+    let m_sum_sq: f64 = 0.0
+    let ring_len = eng.telemetry_frames
+    let head = eng.telemetry_head
+
+    for f in 0..frames {
+        let out_l: f32 = 0.0
+        let out_r: f32 = 0.0
+        if !master_muted {
+            let in_l = eng.bus_scratch_l[f] * master_gain
+            let in_r = eng.bus_scratch_r[f] * master_gain
+            let (pl, pr) = eng.dsp.process_stereo(in_l, in_r)
+            out_l = pl
+            out_r = pr
+        }
+        let o = f * 2u64
+        out_stereo[o] = out_l
+        out_stereo[o + 1u64] = out_r
+
+        let al = std.f32.abs(out_l)
+        let ar = std.f32.abs(out_r)
+        if al > m_peak {
+            m_peak = al
+        }
+        if ar > m_peak {
+            m_peak = ar
+        }
+        let ld = out_l.to_f64()
+        let rd = out_r.to_f64()
+        m_sum_sq = m_sum_sq + ld * ld + rd * rd
+
+        let ro = head * 2u64
+        eng.telemetry_ring[ro] = out_l
+        eng.telemetry_ring[ro + 1u64] = out_r
+        head = head + 1u64
+        if head >= ring_len {
+            head = 0u64
+        }
+        if eng.telemetry_filled < ring_len {
+            eng.telemetry_filled = eng.telemetry_filled + 1u64
+        }
+    }
+
+    eng.telemetry_head = head
+    eng.bus_peak[BUS_MASTER.to_u64()] = m_peak
+    eng.bus_rms[BUS_MASTER.to_u64()] = std.f64.sqrt(m_sum_sq * inv_frames_2).to_f32()
+}
+
+/// Offline helper rendering `frames` stereo frames in blocks of `max_block_frames` into an `audio.Buffer`.
+pub fn AudioEngine.mix_to_buffer(mut eng: AudioEngine, frames: u64) -> audio.Buffer {
+    let out: Vec<f32> = make_zero_vec(frames * 2u64)
+    let blk = eng.max_block_frames
+    let chunk: Vec<f32> = make_zero_vec(blk * 2u64)
+    let pos: u64 = 0u64
+    while pos < frames {
+        let rem = frames - pos
+        let take = if rem < blk { rem } else { blk }
+        let take_s = take * 2u64
+        if take == blk {
+            let out_view = chunk.view_of_mut()
+            eng.mix_block(mut out_view)
+            let dst_base = pos * 2u64
+            for i in 0..take_s {
+                out[dst_base + i] = chunk[i]
+            }
+        } else {
+            let tail: Vec<f32> = make_zero_vec(take_s)
+            let tail_view = tail.view_of_mut()
+            eng.mix_block(mut tail_view)
+            let dst_base = pos * 2u64
+            for i in 0..take_s {
+                out[dst_base + i] = tail[i]
+            }
+        }
+        pos = pos + take
+    }
+    audio.Buffer { sample_rate: eng.sample_rate, samples: out }
+}
+
+/// Measures BS.1770-4 integrated LUFS and true peak (dBTP) over the most recent mixed audio ring
+/// and updates `last_lufs` / `last_dbtp`. (Allocates; call from telemetry/UI, not `mix_block`.)
+pub fn AudioEngine.measure_recent_lufs(mut eng: AudioEngine) -> audio.LufsStats {
+    let filled = eng.telemetry_filled
+    if filled == 0u64 {
+        eng.last_lufs = -70.0
+        eng.last_dbtp = -70.0
+        return audio.LufsStats {
+            integrated_lufs: -70.0,
+            max_momentary_lufs: -70.0,
+            lra_lu: 0.0,
+            true_peak_dbtp: -70.0,
+            clipped_samples: 0u64,
+        }
+    }
+    let lin: Vec<f32> = Vec.with_capacity(filled * 2u64)
+    let ring_len = eng.telemetry_frames
+    let start = if filled < ring_len { 0u64 } else { eng.telemetry_head }
+    for f in 0..filled {
+        let idx = (start + f) % ring_len
+        let o = idx * 2u64
+        lin.push(eng.telemetry_ring[o])
+        lin.push(eng.telemetry_ring[o + 1u64])
+    }
+    let stats = audio.measure_lufs(lin.view_of(), eng.sample_rate)
+    eng.last_lufs = stats.integrated_lufs
+    eng.last_dbtp = stats.true_peak_dbtp
+    stats
+}

@@ -55,7 +55,7 @@ typedef struct RenderInstance {
     uint32_t tex_id;
     uint32_t material_id;
     uint32_t flags;
-    uint32_t pad0;
+    float uv_scale;
 } RenderInstance;
 _Static_assert(sizeof(RenderInstance) == 112, "RenderInstance: size");
 _Static_assert(_Alignof(RenderInstance) == 4, "RenderInstance: align");
@@ -74,7 +74,7 @@ _Static_assert(offsetof(RenderInstance, entity_id) == 92, "RenderInstance.entity
 _Static_assert(offsetof(RenderInstance, tex_id) == 96, "RenderInstance.tex_id: offset");
 _Static_assert(offsetof(RenderInstance, material_id) == 100, "RenderInstance.material_id: offset");
 _Static_assert(offsetof(RenderInstance, flags) == 104, "RenderInstance.flags: offset");
-_Static_assert(offsetof(RenderInstance, pad0) == 108, "RenderInstance.pad0: offset");
+_Static_assert(offsetof(RenderInstance, uv_scale) == 108, "RenderInstance.uv_scale: offset");
 
 typedef struct CameraFrame {
     float view_proj[16];
@@ -468,6 +468,90 @@ _Static_assert(offsetof(ConsoleEntry, pad1) == 2, "ConsoleEntry.pad1: offset");
 _Static_assert(offsetof(ConsoleEntry, pad2) == 3, "ConsoleEntry.pad2: offset");
 _Static_assert(offsetof(ConsoleEntry, text) == 4, "ConsoleEntry.text: offset");
 
+typedef struct AudioMixerState {
+    float bus_gain[4];
+    float bus_peak[4];
+    float bus_rms[4];
+    float eq_low_db;
+    float eq_mid_db;
+    float eq_high_db;
+    float lpf_cutoff_hz;
+    float lpf_resonance;
+    float reverb_wet;
+    float reverb_decay_s;
+    float integrated_lufs;
+    float true_peak_dbtp;
+    uint8_t bus_mute_mask;
+    uint8_t bus_solo_mask;
+    uint8_t dsp_preset;
+    uint8_t act_trigger_sfx;
+    uint32_t active_voices;
+    uint32_t captured_frames;
+} AudioMixerState;
+_Static_assert(sizeof(AudioMixerState) == 96, "AudioMixerState: size");
+_Static_assert(_Alignof(AudioMixerState) == 4, "AudioMixerState: align");
+_Static_assert(offsetof(AudioMixerState, bus_gain) == 0, "AudioMixerState.bus_gain: offset");
+_Static_assert(offsetof(AudioMixerState, bus_peak) == 16, "AudioMixerState.bus_peak: offset");
+_Static_assert(offsetof(AudioMixerState, bus_rms) == 32, "AudioMixerState.bus_rms: offset");
+_Static_assert(offsetof(AudioMixerState, eq_low_db) == 48, "AudioMixerState.eq_low_db: offset");
+_Static_assert(offsetof(AudioMixerState, eq_mid_db) == 52, "AudioMixerState.eq_mid_db: offset");
+_Static_assert(offsetof(AudioMixerState, eq_high_db) == 56, "AudioMixerState.eq_high_db: offset");
+_Static_assert(offsetof(AudioMixerState, lpf_cutoff_hz) == 60, "AudioMixerState.lpf_cutoff_hz: offset");
+_Static_assert(offsetof(AudioMixerState, lpf_resonance) == 64, "AudioMixerState.lpf_resonance: offset");
+_Static_assert(offsetof(AudioMixerState, reverb_wet) == 68, "AudioMixerState.reverb_wet: offset");
+_Static_assert(offsetof(AudioMixerState, reverb_decay_s) == 72, "AudioMixerState.reverb_decay_s: offset");
+_Static_assert(offsetof(AudioMixerState, integrated_lufs) == 76, "AudioMixerState.integrated_lufs: offset");
+_Static_assert(offsetof(AudioMixerState, true_peak_dbtp) == 80, "AudioMixerState.true_peak_dbtp: offset");
+_Static_assert(offsetof(AudioMixerState, bus_mute_mask) == 84, "AudioMixerState.bus_mute_mask: offset");
+_Static_assert(offsetof(AudioMixerState, bus_solo_mask) == 85, "AudioMixerState.bus_solo_mask: offset");
+_Static_assert(offsetof(AudioMixerState, dsp_preset) == 86, "AudioMixerState.dsp_preset: offset");
+_Static_assert(offsetof(AudioMixerState, act_trigger_sfx) == 87, "AudioMixerState.act_trigger_sfx: offset");
+_Static_assert(offsetof(AudioMixerState, active_voices) == 88, "AudioMixerState.active_voices: offset");
+_Static_assert(offsetof(AudioMixerState, captured_frames) == 92, "AudioMixerState.captured_frames: offset");
+
+typedef struct ScriptStudioState {
+    uint32_t bp_node_count;
+    uint32_t bp_op_count;
+    uint32_t bp_last_steps;
+    uint32_t bp_step_budget;
+    uint32_t lua_script_count;
+    uint32_t lua_last_steps;
+    uint32_t lua_reload_count;
+    uint32_t lua_error_count;
+    uint32_t plugin_loaded;
+    uint32_t plugin_abi_version;
+    uint32_t plugin_reload_count;
+    uint32_t plugin_snapshot_bytes;
+    uint32_t physics_body_count;
+    uint32_t physics_contact_count;
+    uint32_t physics_2d_body_count;
+    uint8_t act_bp_run;
+    uint8_t act_lua_reload;
+    uint8_t act_plugin_reload;
+    uint8_t hud_overlay_mode;
+} ScriptStudioState;
+_Static_assert(sizeof(ScriptStudioState) == 64, "ScriptStudioState: size");
+_Static_assert(_Alignof(ScriptStudioState) == 4, "ScriptStudioState: align");
+_Static_assert(offsetof(ScriptStudioState, bp_node_count) == 0, "ScriptStudioState.bp_node_count: offset");
+_Static_assert(offsetof(ScriptStudioState, bp_op_count) == 4, "ScriptStudioState.bp_op_count: offset");
+_Static_assert(offsetof(ScriptStudioState, bp_last_steps) == 8, "ScriptStudioState.bp_last_steps: offset");
+_Static_assert(offsetof(ScriptStudioState, bp_step_budget) == 12, "ScriptStudioState.bp_step_budget: offset");
+_Static_assert(offsetof(ScriptStudioState, lua_script_count) == 16, "ScriptStudioState.lua_script_count: offset");
+_Static_assert(offsetof(ScriptStudioState, lua_last_steps) == 20, "ScriptStudioState.lua_last_steps: offset");
+_Static_assert(offsetof(ScriptStudioState, lua_reload_count) == 24, "ScriptStudioState.lua_reload_count: offset");
+_Static_assert(offsetof(ScriptStudioState, lua_error_count) == 28, "ScriptStudioState.lua_error_count: offset");
+_Static_assert(offsetof(ScriptStudioState, plugin_loaded) == 32, "ScriptStudioState.plugin_loaded: offset");
+_Static_assert(offsetof(ScriptStudioState, plugin_abi_version) == 36, "ScriptStudioState.plugin_abi_version: offset");
+_Static_assert(offsetof(ScriptStudioState, plugin_reload_count) == 40, "ScriptStudioState.plugin_reload_count: offset");
+_Static_assert(offsetof(ScriptStudioState, plugin_snapshot_bytes) == 44, "ScriptStudioState.plugin_snapshot_bytes: offset");
+_Static_assert(offsetof(ScriptStudioState, physics_body_count) == 48, "ScriptStudioState.physics_body_count: offset");
+_Static_assert(offsetof(ScriptStudioState, physics_contact_count) == 52, "ScriptStudioState.physics_contact_count: offset");
+_Static_assert(offsetof(ScriptStudioState, physics_2d_body_count) == 56, "ScriptStudioState.physics_2d_body_count: offset");
+_Static_assert(offsetof(ScriptStudioState, act_bp_run) == 60, "ScriptStudioState.act_bp_run: offset");
+_Static_assert(offsetof(ScriptStudioState, act_lua_reload) == 61, "ScriptStudioState.act_lua_reload: offset");
+_Static_assert(offsetof(ScriptStudioState, act_plugin_reload) == 62, "ScriptStudioState.act_plugin_reload: offset");
+_Static_assert(offsetof(ScriptStudioState, hud_overlay_mode) == 63, "ScriptStudioState.hud_overlay_mode: offset");
+
 // Native backend entry points implemented by d3d12_backend.cpp and linux_backend.cpp.
 #ifdef __cplusplus
 extern "C" {
@@ -477,10 +561,19 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height);
 int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);
 int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len);
 void gfx_poll_input(InputSnapshot* out);
-void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post, const GpuLight* lights, size_t light_count, const RenderInstance* instances, size_t inst_count, const Sprite2DInstance* sprites, size_t sprite_count, const Light2DInstance* lights2d, size_t light2d_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);
+void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post, const GpuLight* lights, size_t light_count, const RenderInstance* instances, size_t inst_count, const Sprite2DInstance* sprites, size_t sprite_count, const Light2DInstance* lights2d, size_t light2d_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui, AudioMixerState* audio_ui, ScriptStudioState* script_ui);
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y);
 int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int32_t height);
 void gfx_shutdown(void);
+int32_t audio_init(uint32_t sample_rate, uint32_t block_frames);
+int32_t audio_submit_pcm(const float* stereo_interleaved, size_t sample_count);
+int32_t audio_read_captured_pcm(float* out_stereo, size_t sample_count);
+void audio_shutdown(void);
+int32_t plugin_load(const char* path);
+int32_t plugin_step(int32_t handle, float dt, uint32_t entity_count, float* out_impulse_y);
+int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written);
+int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len);
+void plugin_unload(int32_t handle);
 
 #ifdef __cplusplus
 }

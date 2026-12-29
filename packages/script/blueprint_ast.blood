@@ -1,0 +1,230 @@
+/// Blueprint AST types, engine script command queue items, and showcase bobbing graph builder.
+namespace blood_script
+
+/// Categories of errors emitted by Blueprint compilation/execution, Lua sandboxing, and plugin ABI checks.
+@derive(Copy, Eq, Show)
+pub enum ScriptErrorKind {
+    InvalidGraph,
+    CycleDetected,
+    TypeMismatch,
+    InvalidWire,
+    StepBudgetExceeded,
+    LuaError,
+    SnapshotError,
+    SidecarError,
+}
+
+/// Typed scripting subsystem error.
+@derive(Eq, Show)
+pub struct ScriptError {
+    pub kind: ScriptErrorKind,
+    pub msg: str,
+}
+
+/// Constructs a `ScriptError` with owned error message.
+pub fn ScriptError.new(kind: ScriptErrorKind, move msg: str) -> ScriptError {
+    ScriptError { kind, msg }
+}
+
+/// Engine-side action emitted deterministically by either a Blueprint VM or a sandboxed Lua script.
+@derive(Copy)
+pub enum ScriptCommand {
+    SetPosY { entity_id: u32, y: f32 },
+    ApplyImpulse { entity_id: u32, ix: f32, iy: f32, iz: f32 },
+    PlaySfx { sfx_id: u32, gain: f32 },
+    EmitSignal { signal_id: u32, value: f32 },
+    LogValue { code: u32, value: f32 },
+}
+
+/// Returns true when every floating-point field on `cmd` is finite.
+pub fn ScriptCommand.is_finite(cmd: ScriptCommand) -> bool {
+    match cmd {
+        .SetPosY { entity_id: _, y } => std.f32.is_finite(y),
+        .ApplyImpulse { entity_id: _, ix, iy, iz } =>
+            std.f32.is_finite(ix) && std.f32.is_finite(iy) && std.f32.is_finite(iz),
+        .PlaySfx { sfx_id: _, gain } => std.f32.is_finite(gain),
+        .EmitSignal { signal_id: _, value } => std.f32.is_finite(value),
+        .LogValue { code: _, value } => std.f32.is_finite(value),
+    }
+}
+
+/// Typed scalar value used in Blueprint constants and inspection.
+@derive(Copy)
+pub enum BpValue {
+    Float(f32),
+    Int(i64),
+    Bool(bool),
+}
+
+/// Converts a `BpValue` into the VM register float representation.
+pub fn BpValue.to_f32(v: BpValue) -> f32 {
+    match v {
+        .Float(x) => if std.f32.is_finite(x) { x } else { 0.0 },
+        .Int(n) => n.to_f32(),
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+    }
+}
+
+/// Pin value type used by the Blueprint compiler to enforce wire compatibility.
+@derive(Copy, Eq, Show)
+pub enum BpPinType {
+    Float,
+    Int,
+    Bool,
+    Void,
+}
+
+/// Lifecycle event kinds supported by Blueprint entry nodes.
+@derive(Copy, Eq, Show)
+pub enum BpEventKind {
+    OnStart,
+    OnTick,
+    OnCollision,
+}
+
+/// Node operation categories inside a `BlueprintGraph`.
+@derive(Copy)
+pub enum BpNodeKind {
+    OnStart,
+    OnTick,
+    OnCollision,
+    ConstFloat { value: f32 },
+    ConstInt { value: i64 },
+    ConstBool { value: bool },
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sin,
+    Cos,
+    Lerp,
+    Clamp,
+    CompareGt,
+    CompareLt,
+    Branch,
+    GetVar { slot: u32 },
+    SetVar { slot: u32 },
+    SetPosY,
+    ApplyImpulse,
+    PlaySfx { sfx_id: u32 },
+    EmitSignal { signal_id: u32 },
+    LogValue { code: u32 },
+}
+
+/// Returns the event kind when `kind` is an event entry node.
+pub fn BpNodeKind.event_kind(kind: BpNodeKind) -> Option<BpEventKind> {
+    match kind {
+        .OnStart => .Some(.OnStart),
+        .OnTick => .Some(.OnTick),
+        .OnCollision => .Some(.OnCollision),
+        _ => .None,
+    }
+}
+
+/// Node entry stored inside a `BlueprintGraph`.
+@derive(Copy)
+pub struct BpNode {
+    pub id: u32,
+    pub kind: BpNodeKind,
+}
+
+/// Directed data/gate edge connecting `(from_node, from_pin)` to `(to_node, to_pin)`.
+@derive(Copy)
+pub struct BpWire {
+    pub from_node: u32,
+    pub from_pin: u8,
+    pub to_node: u32,
+    pub to_pin: u8,
+}
+
+/// Declarative Blueprint DAG ready for validation and bytecode compilation.
+pub struct BlueprintGraph {
+    pub name: str,
+    pub nodes: Vec<BpNode>,
+    pub wires: Vec<BpWire>,
+    pub var_count: u32,
+}
+
+/// Creates an empty named `BlueprintGraph`.
+pub fn BlueprintGraph.new(move name: str, var_count: u32) -> BlueprintGraph {
+    BlueprintGraph {
+        name,
+        nodes: Vec.new(),
+        wires: Vec.new(),
+        var_count,
+    }
+}
+
+/// Appends a node to `graph`.
+pub fn BlueprintGraph.add_node(mut graph: BlueprintGraph, id: u32, kind: BpNodeKind) {
+    graph.nodes.push(BpNode { id, kind })
+}
+
+/// Appends a directed wire to `graph`.
+pub fn BlueprintGraph.add_wire(
+    mut graph: BlueprintGraph,
+    from_node: u32,
+    from_pin: u8,
+    to_node: u32,
+    to_pin: u8,
+) {
+    graph.wires.push(BpWire {
+        from_node,
+        from_pin,
+        to_node,
+        to_pin,
+    })
+}
+
+/// Builds a showcase bobbing Blueprint parameterized by amplitude, frequency, base height, and SFX threshold.
+///
+/// Pin contract:
+/// - `OnTick` pin 0 emits `elapsed` seconds, pin 1 emits `dt` seconds.
+/// - Emits `SetPosY(base_y + sin(elapsed * freq) * amp)` every tick.
+/// - Conditionally emits `PlaySfx(sfx_id: 1, gain: 0.8)` when `y > sfx_threshold`.
+pub fn build_bob_blueprint(
+    move name: str,
+    base_y: f32,
+    amp: f32,
+    freq: f32,
+    sfx_threshold: f32,
+) -> BlueprintGraph {
+    let g = BlueprintGraph.new(move name, 1u32)
+    g.add_node(0u32, .OnTick)
+    g.add_node(1u32, .ConstFloat { value: freq })
+    g.add_node(2u32, .Mul)
+    g.add_node(3u32, .Sin)
+    g.add_node(4u32, .ConstFloat { value: amp })
+    g.add_node(5u32, .Mul)
+    g.add_node(6u32, .ConstFloat { value: base_y })
+    g.add_node(7u32, .Add)
+    g.add_node(8u32, .SetPosY)
+    g.add_node(9u32, .ConstFloat { value: sfx_threshold })
+    g.add_node(10u32, .CompareGt)
+    g.add_node(11u32, .Branch)
+    g.add_node(12u32, .ConstFloat { value: 0.8 })
+    g.add_node(13u32, .PlaySfx { sfx_id: 1u32 })
+
+    // y = base_y + sin(elapsed * freq) * amp
+    g.add_wire(0u32, 0u8, 2u32, 0u8)
+    g.add_wire(1u32, 0u8, 2u32, 1u8)
+    g.add_wire(2u32, 0u8, 3u32, 0u8)
+    g.add_wire(3u32, 0u8, 5u32, 0u8)
+    g.add_wire(4u32, 0u8, 5u32, 1u8)
+    g.add_wire(6u32, 0u8, 7u32, 0u8)
+    g.add_wire(5u32, 0u8, 7u32, 1u8)
+    g.add_wire(7u32, 0u8, 8u32, 0u8)
+
+    // if y > sfx_threshold { PlaySfx(1, 0.8) }
+    g.add_wire(7u32, 0u8, 10u32, 0u8)
+    g.add_wire(9u32, 0u8, 10u32, 1u8)
+    g.add_wire(10u32, 0u8, 11u32, 0u8)
+    g.add_wire(12u32, 0u8, 13u32, 0u8)
+    g.add_wire(11u32, 0u8, 13u32, 1u8)
+    g
+}
+
+/// Builds the default showcase bobbing Blueprint (`base_y = 1.5`, `amp = 0.75`, `freq = 2.5`, `threshold = 2.0`).
+pub fn build_showcase_bob_blueprint() -> BlueprintGraph {
+    build_bob_blueprint("showcase_bob", 1.5, 0.75, 2.5, 2.0)
+}

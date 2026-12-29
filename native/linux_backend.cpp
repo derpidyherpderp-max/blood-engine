@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 12 M2 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 14 M3 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -23,6 +25,8 @@ static_assert(sizeof(EditorUiState) == 144 && alignof(EditorUiState) == 8, "Edit
 static_assert(sizeof(HierarchyItem) == 48 && alignof(HierarchyItem) == 4, "HierarchyItem ABI mismatch");
 static_assert(sizeof(AssetEntry) == 80 && alignof(AssetEntry) == 4, "AssetEntry ABI mismatch");
 static_assert(sizeof(ConsoleEntry) == 132 && alignof(ConsoleEntry) == 1, "ConsoleEntry ABI mismatch");
+static_assert(sizeof(AudioMixerState) == 96 && alignof(AudioMixerState) == 4, "AudioMixerState ABI mismatch");
+static_assert(sizeof(ScriptStudioState) == 64 && alignof(ScriptStudioState) == 4, "ScriptStudioState ABI mismatch");
 
 namespace {
 
@@ -152,6 +156,7 @@ struct MaterialParams {
     float metallic;
     float roughness;
     float emissive;
+    float uv_scale;
     uint32_t entity_id;
     uint32_t tex_id;
     bool is_selected;
@@ -774,8 +779,9 @@ void RasterizeTriangle3D(const ScreenVertex& v0_in, const ScreenVertex& v1_in, c
                 if (mat.texture != nullptr) {
                     const float u = (b0 * v0.u_w + b1 * v1.u_w + b2 * v2.u_w) * w;
                     const float v = (b0 * v0.v_w + b1 * v1.v_w + b2 * v2.v_w) * w;
+                    const float uv_s = (mat.uv_scale > 0.0f) ? mat.uv_scale : 1.0f;
                     float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
-                    SampleTextureBilinear(*mat.texture, u, v, tr, tg, tb, ta);
+                    SampleTextureBilinear(*mat.texture, u * uv_s, v * uv_s, tr, tg, tb, ta);
                     albedo = Vec3{
                         albedo.x * SrgbToLinear(tr),
                         albedo.y * SrgbToLinear(tg),
@@ -1346,7 +1352,7 @@ struct Glyph5x7 {
     uint8_t rows[7];
 };
 
-const std::array<Glyph5x7, 49> kFont = {{
+const std::array<Glyph5x7, 54> kFont = {{
     {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
@@ -1396,6 +1402,11 @@ const std::array<Glyph5x7, 49> kFont = {{
     {',', {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08}},
     {'=', {0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00}},
     {'?', {0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04}},
+    {'%', {0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13}},
+    {'#', {0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A}},
+    {'[', {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E}},
+    {']', {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}},
+    {'*', {0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00}},
 }};
 
 const uint8_t* LookupGlyph(char c) {
@@ -1489,7 +1500,7 @@ void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t dr
     else if (shading_mode == 3u) shade_label = "CLUST";
 
     char left_buf[96];
-    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.2 | M2 | %s | %s", path_label, shade_label);
+    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.3 | M3 | %s | %s", path_label, shade_label);
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               214u, 56u, 82u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y, left_buf, scale, 224u, 232u, 245u);
@@ -1555,7 +1566,7 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               56u, 189u, 248u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
-             "BLOOD STUDIO V0.2 | M2 | 2D MODE", scale, 224u, 232u, 245u);
+             "BLOOD STUDIO V0.3 | M3 | 2D MODE", scale, 224u, 232u, 245u);
 
     char right_buf[48];
     std::snprintf(right_buf, sizeof(right_buf), "%llu ALLOC/F",
@@ -1583,6 +1594,261 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
                       static_cast<unsigned long long>(frame_heap_allocs));
     }
     DrawText(text_pad_x, bot_text_y, status_buf, scale, 168u, 182u, 206u);
+}
+
+void DrawRectBorder(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                    uint8_t r, uint8_t g, uint8_t b, float alpha) {
+    BlendRect(x0, y0, x1, y0 + 1, r, g, b, alpha);
+    BlendRect(x0, y1 - 1, x1, y1, r, g, b, alpha);
+    BlendRect(x0, y0 + 1, x0 + 1, y1 - 1, r, g, b, alpha);
+    BlendRect(x1 - 1, y0 + 1, x1, y1 - 1, r, g, b, alpha);
+}
+
+void DrawMeterBar(int32_t x0, int32_t y0, int32_t w, int32_t h, float peak_in, float rms_in) {
+    if (w <= 4 || h <= 2) return;
+    const float peak = std::isfinite(peak_in) ? std::clamp(peak_in, 0.0f, 1.0f) : 0.0f;
+    const float rms = std::isfinite(rms_in) ? std::clamp(rms_in, 0.0f, peak) : 0.0f;
+    const int32_t inner_x = x0 + 1;
+    const int32_t inner_y = y0 + 1;
+    const int32_t inner_w = w - 2;
+    const int32_t inner_h = h - 2;
+    BlendRect(x0, y0, x0 + w, y0 + h, 20u, 26u, 38u, 0.96f);
+    DrawRectBorder(x0, y0, x0 + w, y0 + h, 52u, 66u, 90u, 0.85f);
+
+    const int32_t peak_px = static_cast<int32_t>(std::round(peak * static_cast<float>(inner_w)));
+    const int32_t rms_px = static_cast<int32_t>(std::round(rms * static_cast<float>(inner_w)));
+
+    for (int32_t dx = 0; dx < peak_px; ++dx) {
+        const float t = (inner_w > 1) ? (static_cast<float>(dx) / static_cast<float>(inner_w - 1)) : 0.0f;
+        uint8_t cr = 46u, cg = 214u, cb = 132u;
+        if (t >= 0.84f) {
+            cr = 238u; cg = 72u; cb = 86u;
+        } else if (t >= 0.58f) {
+            cr = 246u; cg = 186u; cb = 48u;
+        }
+        const float alpha = (dx < rms_px) ? 0.96f : 0.45f;
+        BlendRect(inner_x + dx, inner_y, inner_x + dx + 1, inner_y + inner_h, cr, cg, cb, alpha);
+    }
+
+    if (peak_px > 1) {
+        const int32_t marker_x = inner_x + std::min(peak_px - 1, inner_w - 2);
+        BlendRect(marker_x, inner_y, marker_x + 2, inner_y + inner_h, 240u, 245u, 255u, 0.90f);
+    }
+}
+
+void DrawM3TelemetryOverlay(const AudioMixerState& audio, const ScriptStudioState& script) {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    const int32_t x1 = g_width - 12;
+    const int32_t x0 = std::max(12, g_width - 320);
+    const int32_t card_w = x1 - x0;
+    const int32_t y0 = top_h + 10;
+    const int32_t y1_limit = g_height - bot_h - 10;
+    const int32_t desired_h = 380;
+    const int32_t y1 = std::min(y0 + desired_h, y1_limit);
+    if (y1 - y0 < 120 || card_w < 180) return;
+
+    // Dark-slate translucent card background + crisp 1px border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.88f);
+    DrawRectBorder(x0, y0, x1, y1, 66u, 88u, 124u, 0.94f);
+
+    // Header band.
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 25, 22u, 31u, 48u, 0.96f);
+    BlendRect(x0 + 1, y0 + 1, x0 + 5, y0 + 25, 56u, 189u, 248u, 1.0f);
+    DrawText(x0 + 12, y0 + 9, "M3 STUDIO TELEMETRY", 1, 232u, 238u, 250u);
+    DrawText(x1 - 58, y0 + 9, "DSP RACK", 1, 118u, 214u, 248u);
+    BlendRect(x0 + 1, y0 + 25, x1 - 1, y0 + 26, 54u, 72u, 102u, 0.90f);
+
+    const int32_t lx = x0 + 12;
+    const int32_t rx = x1 - 12;
+    int32_t cy = y0 + 34;
+    char buf[96];
+
+    auto draw_divider = [&]() {
+        if (cy + 4 < y1) {
+            BlendRect(lx, cy, rx, cy + 1, 46u, 60u, 84u, 0.85f);
+            cy += 8;
+        }
+    };
+
+    auto preset_name = [](uint8_t preset) -> const char* {
+        switch (preset) {
+            case 1u: return "HALL";
+            case 2u: return "LOFI";
+            case 3u: return "UWTR";
+            default: return "FLAT";
+        }
+    };
+
+    // 1. AUDIO MIXER + DSP RACK
+    DrawText(lx, cy, "AUDIO MIXER", 1, 96u, 214u, 248u);
+    const char* pstr = preset_name(audio.dsp_preset);
+    BlendRect(rx - 40, cy - 2, rx, cy + 9, 24u, 52u, 74u, 0.95f);
+    DrawRectBorder(rx - 40, cy - 2, rx, cy + 9, 64u, 152u, 198u, 0.90f);
+    DrawText(rx - 32, cy, pstr, 1, 176u, 236u, 255u);
+    cy += 15;
+
+    const float lufs = std::isfinite(audio.integrated_lufs) ? audio.integrated_lufs : -99.9f;
+    const float dbtp = std::isfinite(audio.true_peak_dbtp) ? audio.true_peak_dbtp : -99.9f;
+    std::snprintf(buf, sizeof(buf), "VOICES:%-2u   LUFS:%5.1f  DBTP:%5.1f",
+                  audio.active_voices, static_cast<double>(lufs), static_cast<double>(dbtp));
+    DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+    cy += 15;
+
+    static const char* kBusNames[4] = { "MST", "SFX", "MUS", "UI " };
+    const int32_t bar_x = lx + 44;
+    const int32_t bar_w = std::max(80, rx - bar_x - 42);
+    for (uint32_t bi = 0u; bi < 4u && cy + 12 < y1; ++bi) {
+        const bool muted = ((audio.bus_mute_mask & (1u << bi)) != 0u);
+        const bool solo = ((audio.bus_solo_mask & (1u << bi)) != 0u);
+        const float pk = std::isfinite(audio.bus_peak[bi]) ? std::clamp(audio.bus_peak[bi], 0.0f, 1.0f) : 0.0f;
+        const float rm = std::isfinite(audio.bus_rms[bi]) ? std::clamp(audio.bus_rms[bi], 0.0f, pk) : 0.0f;
+
+        DrawText(lx, cy + 1, kBusNames[bi], 1, muted ? 128u : 210u, muted ? 136u : 220u, muted ? 152u : 238u);
+        if (muted) {
+            DrawText(lx + 24, cy + 1, "M", 1, 240u, 92u, 98u);
+        } else if (solo) {
+            DrawText(lx + 24, cy + 1, "S", 1, 248u, 198u, 64u);
+        }
+        DrawMeterBar(bar_x, cy, bar_w, 10, pk, rm);
+        std::snprintf(buf, sizeof(buf), "%3.0f%%", static_cast<double>(pk * 100.0f));
+        DrawText(bar_x + bar_w + 8, cy + 1, buf, 1, 178u, 192u, 214u);
+        cy += 15;
+    }
+
+    cy += 3;
+    const float eq_l = std::isfinite(audio.eq_low_db) ? audio.eq_low_db : 0.0f;
+    const float eq_m = std::isfinite(audio.eq_mid_db) ? audio.eq_mid_db : 0.0f;
+    const float eq_h = std::isfinite(audio.eq_high_db) ? audio.eq_high_db : 0.0f;
+    std::snprintf(buf, sizeof(buf), "EQ  L:%+4.1f  M:%+4.1f  H:%+4.1f DB",
+                  static_cast<double>(eq_l), static_cast<double>(eq_m), static_cast<double>(eq_h));
+    DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    cy += 14;
+
+    const float lpf_hz = std::isfinite(audio.lpf_cutoff_hz) ? audio.lpf_cutoff_hz : 20000.0f;
+    const float rev_pct = std::isfinite(audio.reverb_wet) ? (std::clamp(audio.reverb_wet, 0.0f, 1.0f) * 100.0f) : 0.0f;
+    std::snprintf(buf, sizeof(buf), "LPF:%5.0f HZ   REV:%3.0f%%   CAP:%u",
+                  static_cast<double>(lpf_hz), static_cast<double>(rev_pct), audio.captured_frames);
+    DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    cy += 14;
+    draw_divider();
+
+    // 2. BLUEPRINTS
+    if (cy + 42 < y1) {
+        DrawText(lx, cy, "BLUEPRINTS", 1, 148u, 212u, 134u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "NODES:%-4u  OPS:%-4u",
+                      script.bp_node_count, script.bp_op_count);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "STEPS:%-5u / %-5u BUDGET",
+                      script.bp_last_steps, script.bp_step_budget);
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+        cy += 14;
+        const float bp_ratio = (script.bp_step_budget > 0u)
+            ? std::clamp(static_cast<float>(script.bp_last_steps) / static_cast<float>(script.bp_step_budget), 0.0f, 1.0f)
+            : 0.0f;
+        DrawMeterBar(lx, cy, rx - lx, 8, bp_ratio, bp_ratio);
+        cy += 14;
+        draw_divider();
+    }
+
+    // 3. LUA 5.1
+    if (cy + 40 < y1) {
+        DrawText(lx, cy, "LUA 5.1", 1, 196u, 152u, 248u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "SCRIPTS:%-3u  STEPS:%u",
+                      script.lua_script_count, script.lua_last_steps);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "RELOADS:%-3u  ERRS:%u",
+                      script.lua_reload_count, script.lua_error_count);
+        const bool lua_ok = (script.lua_error_count == 0u);
+        DrawText(lx, cy, buf, 1, lua_ok ? 98u : 244u, lua_ok ? 222u : 92u, lua_ok ? 156u : 98u);
+        cy += 14;
+        draw_divider();
+    }
+
+    // 4. PLUGIN
+    if (cy + 40 < y1) {
+        DrawText(lx, cy, "PLUGIN", 1, 248u, 186u, 78u);
+        char abi_buf[24];
+        std::snprintf(abi_buf, sizeof(abi_buf), "ABI V%u", script.plugin_abi_version);
+        DrawText(rx - static_cast<int32_t>(std::strlen(abi_buf)) * 6, cy, abi_buf, 1, 248u, 208u, 124u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "LOADED:%-3s   RELOADS:%u",
+                      (script.plugin_loaded != 0u) ? "YES" : "NO",
+                      script.plugin_reload_count);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "SNAP:%u BYTES", script.plugin_snapshot_bytes);
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+        cy += 14;
+        draw_divider();
+    }
+
+    // 5. PHYSICS
+    if (cy + 34 < y1) {
+        DrawText(lx, cy, "PHYSICS", 1, 86u, 224u, 196u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "3D BODIES:%-3u  CONTACTS:%u",
+                      script.physics_body_count, script.physics_contact_count);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "2D BODIES:%-3u", script.physics_2d_body_count);
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    }
+}
+
+// Deterministic 48 kHz stereo PCM capture ring buffer (131072 floats = 65536 stereo frames).
+constexpr size_t kAudioRingSamples = 131072u;
+std::mutex g_audio_mutex;
+std::vector<float> g_audio_ring;
+size_t g_audio_read_idx = 0u;
+size_t g_audio_write_idx = 0u;
+size_t g_audio_count = 0u;
+uint32_t g_audio_sample_rate = 0u;
+uint32_t g_audio_block_frames = 0u;
+bool g_audio_initialized = false;
+
+// Dynamic plugin loader (POSIX dlopen/dlsym/dlclose, 16 slots, ABI version 3).
+constexpr int32_t kMaxPluginSlots = 16;
+constexpr uint32_t kExpectedPluginAbi = 3u;
+
+using PluginAbiVersionFn = uint32_t (*)(void);
+using PluginInitFn = uint64_t (*)(void);
+using PluginStepFn = int32_t (*)(uint64_t hot_handle, float dt, uint32_t entity_count, float* out_impulse_y);
+using PluginSnapshotSaveFn = int32_t (*)(uint64_t hot_handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written);
+using PluginSnapshotLoadFn = int32_t (*)(uint64_t hot_handle, const uint8_t* in_buf, size_t in_len);
+using PluginShutdownFn = int32_t (*)(uint64_t hot_handle);
+
+struct PluginSlot {
+    bool active = false;
+    void* dl_handle = nullptr;
+    uint64_t hot_handle = 0u;
+    PluginAbiVersionFn fn_abi_version = nullptr;
+    PluginInitFn fn_init = nullptr;
+    PluginStepFn fn_step = nullptr;
+    PluginSnapshotSaveFn fn_snapshot_save = nullptr;
+    PluginSnapshotLoadFn fn_snapshot_load = nullptr;
+    PluginShutdownFn fn_shutdown = nullptr;
+};
+
+std::mutex g_plugin_mutex;
+std::array<PluginSlot, kMaxPluginSlots> g_plugin_slots = {};
+
+template <typename FnPtr>
+bool LoadSymbol(void* dl_handle, const char* name, FnPtr& out_fn) {
+    static_assert(sizeof(FnPtr) == sizeof(void*), "Function pointer size mismatch");
+    dlerror();
+    void* sym = dlsym(dl_handle, name);
+    if (sym == nullptr || dlerror() != nullptr) return false;
+    std::memcpy(&out_fn, &sym, sizeof(out_fn));
+    return out_fn != nullptr;
 }
 
 } // namespace
@@ -1685,7 +1951,9 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
                       const HierarchyItem* hierarchy, size_t hier_count,
                       const AssetEntry* assets, size_t asset_count,
                       const ConsoleEntry* logs, size_t log_count,
-                      EditorUiState* ui) {
+                      EditorUiState* ui,
+                      AudioMixerState* audio_ui,
+                      ScriptStudioState* script_ui) {
     (void)hierarchy;
     (void)hier_count;
     (void)assets;
@@ -1728,6 +1996,22 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         ui->act_toggle_seq = 0u;
     }
 
+    AudioMixerState audio_copy{};
+    if (audio_ui) {
+        audio_copy = *audio_ui;
+        audio_ui->act_trigger_sfx = 0u;
+    }
+
+    ScriptStudioState script_copy{};
+    bool draw_hud_overlay = false;
+    if (script_ui) {
+        script_copy = *script_ui;
+        draw_hud_overlay = (script_ui->hud_overlay_mode == 1u);
+        script_ui->act_bp_run = 0u;
+        script_ui->act_lua_reload = 0u;
+        script_ui->act_plugin_reload = 0u;
+    }
+
     if (!cam || g_width <= 0 || g_height <= 0 || g_framebuffer.empty()) return;
 
     PostProcessConfig cfg{};
@@ -1754,6 +2038,9 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         const uint32_t disp_sprites = static_cast<uint32_t>(std::min<size_t>(sprite_count, kMaxSprites));
         const uint32_t disp_l2d = static_cast<uint32_t>(std::min<size_t>(light2d_count, kMaxLights2D));
         DrawStudioChrome2D(disp_sprites, disp_l2d, frame_heap_allocs, fps, frame_ms);
+        if (draw_hud_overlay) {
+            DrawM3TelemetryOverlay(audio_copy, script_copy);
+        }
         return;
     }
 
@@ -1798,12 +2085,14 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
                 if (tit != g_textures.end()) tex = &tit->second;
             }
 
+            const float uv_s = (inst.uv_scale > 0.0f && std::isfinite(inst.uv_scale)) ? inst.uv_scale : 1.0f;
             const Mat3 normal_mat = ComputeNormalMatrix(inst);
             const MaterialParams mat{
                 Vec3{Clamp01(inst.r), Clamp01(inst.g), Clamp01(inst.b)},
                 inst.metallic,
                 inst.roughness,
                 inst.emissive,
+                uv_s,
                 inst.entity_id,
                 inst.tex_id,
                 (inst.entity_id != kNoEntityId) && (inst.entity_id == selected_id),
@@ -1891,6 +2180,9 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     DrawStudioChrome3D(display_entities, static_cast<uint32_t>(clamped_lights), draw_calls, tri_count,
                        frame_heap_allocs, deferred ? 1u : 0u, shading_mode,
                        gizmo_mode, is_playing, is_paused, fps, frame_ms);
+    if (draw_hud_overlay) {
+        DrawM3TelemetryOverlay(audio_copy, script_copy);
+    }
 }
 
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
@@ -1934,6 +2226,211 @@ void gfx_shutdown(void) {
     g_height = 0;
     g_bloom_w = 0;
     g_bloom_h = 0;
+}
+
+int32_t audio_init(uint32_t sample_rate, uint32_t block_frames) {
+    if (sample_rate < 8000u || sample_rate > 192000u || block_frames == 0u || block_frames > 16384u) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    g_audio_ring.assign(kAudioRingSamples, 0.0f);
+    g_audio_read_idx = 0u;
+    g_audio_write_idx = 0u;
+    g_audio_count = 0u;
+    g_audio_sample_rate = sample_rate;
+    g_audio_block_frames = block_frames;
+    g_audio_initialized = true;
+    return 0;
+}
+
+int32_t audio_submit_pcm(const float* stereo_interleaved, size_t sample_count) {
+    if (sample_count > 0u && !stereo_interleaved) return -1;
+    if ((sample_count % 2u) != 0u) return -1;
+
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    if (!g_audio_initialized || g_audio_ring.size() != kAudioRingSamples) return -1;
+    if (sample_count == 0u) return 0;
+
+    size_t start_offset = 0u;
+    size_t to_write = sample_count;
+    if (to_write >= kAudioRingSamples) {
+        // Keep the latest full ring capacity on stereo-frame boundaries.
+        start_offset = to_write - kAudioRingSamples;
+        to_write = kAudioRingSamples;
+        g_audio_read_idx = 0u;
+        g_audio_write_idx = 0u;
+        g_audio_count = 0u;
+    } else if (g_audio_count + to_write > kAudioRingSamples) {
+        const size_t drop = (g_audio_count + to_write) - kAudioRingSamples;
+        g_audio_read_idx = (g_audio_read_idx + drop) % kAudioRingSamples;
+        g_audio_count -= drop;
+    }
+
+    for (size_t i = 0u; i < to_write; ++i) {
+        const float raw = stereo_interleaved[start_offset + i];
+        const float clean = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
+        g_audio_ring[g_audio_write_idx] = clean;
+        g_audio_write_idx = (g_audio_write_idx + 1u) % kAudioRingSamples;
+    }
+    g_audio_count += to_write;
+    return 0;
+}
+
+int32_t audio_read_captured_pcm(float* out_stereo, size_t sample_count) {
+    if (sample_count > 0u && !out_stereo) return -1;
+
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    if (!g_audio_initialized || g_audio_ring.size() != kAudioRingSamples) return -1;
+    if (sample_count == 0u) return 0;
+
+    const size_t max_i32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    size_t to_read = std::min({sample_count, g_audio_count, max_i32});
+    to_read &= ~static_cast<size_t>(1u); // preserve L/R stereo alignment
+
+    for (size_t i = 0u; i < to_read; ++i) {
+        out_stereo[i] = g_audio_ring[g_audio_read_idx];
+        g_audio_read_idx = (g_audio_read_idx + 1u) % kAudioRingSamples;
+    }
+    g_audio_count -= to_read;
+    return static_cast<int32_t>(to_read);
+}
+
+void audio_shutdown(void) {
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    std::vector<float>().swap(g_audio_ring);
+    g_audio_read_idx = 0u;
+    g_audio_write_idx = 0u;
+    g_audio_count = 0u;
+    g_audio_sample_rate = 0u;
+    g_audio_block_frames = 0u;
+    g_audio_initialized = false;
+}
+
+int32_t plugin_load(const char* path) {
+    if (!path || path[0] == '\0') return -1;
+
+    int32_t slot_idx = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        for (int32_t i = 0; i < kMaxPluginSlots; ++i) {
+            if (!g_plugin_slots[static_cast<size_t>(i)].active) {
+                slot_idx = i;
+                g_plugin_slots[static_cast<size_t>(i)].active = true;
+                break;
+            }
+        }
+    }
+    if (slot_idx < 0) return -2;
+
+    auto release_slot = [slot_idx]() {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        g_plugin_slots[static_cast<size_t>(slot_idx)] = PluginSlot{};
+    };
+
+    void* dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        release_slot();
+        return -3;
+    }
+
+    PluginSlot loaded{};
+    loaded.active = true;
+    loaded.dl_handle = dl;
+    if (!LoadSymbol(dl, "plugin_abi_version", loaded.fn_abi_version) ||
+        !LoadSymbol(dl, "plugin_init", loaded.fn_init) ||
+        !LoadSymbol(dl, "plugin_step", loaded.fn_step) ||
+        !LoadSymbol(dl, "plugin_snapshot_save", loaded.fn_snapshot_save) ||
+        !LoadSymbol(dl, "plugin_snapshot_load", loaded.fn_snapshot_load) ||
+        !LoadSymbol(dl, "plugin_shutdown", loaded.fn_shutdown)) {
+        dlclose(dl);
+        release_slot();
+        return -4;
+    }
+
+    if (loaded.fn_abi_version() != kExpectedPluginAbi) {
+        dlclose(dl);
+        release_slot();
+        return -5;
+    }
+
+    const uint64_t hot_handle = loaded.fn_init();
+    if (hot_handle == 0u) {
+        dlclose(dl);
+        release_slot();
+        return -6;
+    }
+    loaded.hot_handle = hot_handle;
+
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        g_plugin_slots[static_cast<size_t>(slot_idx)] = loaded;
+    }
+    return slot_idx;
+}
+
+int32_t plugin_step(int32_t handle, float dt, uint32_t entity_count, float* out_impulse_y) {
+    if (handle < 0 || handle >= kMaxPluginSlots || !out_impulse_y) return -1;
+
+    PluginStepFn fn = nullptr;
+    uint64_t hot_handle = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        const PluginSlot& slot = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!slot.active || !slot.fn_step || slot.hot_handle == 0u) return -1;
+        fn = slot.fn_step;
+        hot_handle = slot.hot_handle;
+    }
+    return fn(hot_handle, dt, entity_count, out_impulse_y);
+}
+
+int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written) {
+    if (handle < 0 || handle >= kMaxPluginSlots || !out_written || (out_len > 0u && !out_buf)) return -1;
+
+    PluginSnapshotSaveFn fn = nullptr;
+    uint64_t hot_handle = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        const PluginSlot& slot = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!slot.active || !slot.fn_snapshot_save || slot.hot_handle == 0u) return -1;
+        fn = slot.fn_snapshot_save;
+        hot_handle = slot.hot_handle;
+    }
+    return fn(hot_handle, out_buf, out_len, out_written);
+}
+
+int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len) {
+    if (handle < 0 || handle >= kMaxPluginSlots || (in_len > 0u && !in_buf)) return -1;
+
+    PluginSnapshotLoadFn fn = nullptr;
+    uint64_t hot_handle = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        const PluginSlot& slot = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!slot.active || !slot.fn_snapshot_load || slot.hot_handle == 0u) return -1;
+        fn = slot.fn_snapshot_load;
+        hot_handle = slot.hot_handle;
+    }
+    return fn(hot_handle, in_buf, in_len);
+}
+
+void plugin_unload(int32_t handle) {
+    if (handle < 0 || handle >= kMaxPluginSlots) return;
+
+    PluginSlot slot{};
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        PluginSlot& ref = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!ref.active) return;
+        slot = ref;
+        ref = PluginSlot{};
+    }
+
+    if (slot.fn_shutdown && slot.hot_handle != 0u) {
+        (void)slot.fn_shutdown(slot.hot_handle);
+    }
+    if (slot.dl_handle) {
+        dlclose(slot.dl_handle);
+    }
 }
 
 } // extern "C"

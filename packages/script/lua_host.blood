@@ -1,0 +1,373 @@
+/// Sandboxed Lua 5.1 host built on `pkg/lua` with capability-scoped bindings and FNV-1a-64 hot-reload.
+namespace blood_script
+
+priv const DEFAULT_MAX_DEPTH: u64 = 64u64
+priv const DEFAULT_MAX_TABLES: u64 = 4096u64
+priv const DEFAULT_MAX_MEM_BYTES: u64 = 4_194_304u64
+priv const DEFAULT_MAX_COMMANDS: u64 = 256u64
+priv const DEFAULT_MAX_LOGS: u64 = 64u64
+
+/// Per-tick host context stored behind a thread-pinned `std.hot` opaque handle during Lua calls.
+pub struct LuaHostCtx {
+    pub entity_id: u32,
+    pub pos_y: f32,
+    pub time_s: f32,
+    pub max_commands: u64,
+    pub max_logs: u64,
+    pub host_calls: u32,
+    pub commands: Vec<ScriptCommand>,
+    pub logs: Vec<str>,
+}
+
+/// Manages a deterministic, step-budgeted Lua 5.1 VM with source-hash hot-reload and error retention.
+pub struct LuaScriptManager {
+    pub vm: lua.Vm,
+    pub chunk: Option<lua.Chunk>,
+    pub active_name: str,
+    pub source_hash: u64,
+    pub script_count: u32,
+    pub reload_count: u32,
+    pub error_count: u32,
+    pub last_steps: u64,
+    pub max_steps: u64,
+    pub max_depth: u64,
+    pub max_tables: u64,
+    pub max_mem_bytes: u64,
+    pub last_host_calls: u32,
+    pub last_error: str,
+    pub last_error_is_limit: bool,
+    pub logs: Vec<str>,
+}
+
+priv fn lua_sanitize_f32(x: f64) -> f32 {
+    let f = x.to_f32()
+    if std.f32.is_finite(f) { f } else { 0.0 }
+}
+
+priv fn lua_arg_f32(args: [lua.Value], idx: u64) -> f32 fails { lua.Error } {
+    if idx >= args.len() {
+        fail lua.Error.host("missing numeric argument")
+    }
+    match args[idx].as_num() {
+        .Some(n) => lua_sanitize_f32(n),
+        .None => fail lua.Error.host("expected number argument"),
+    }
+}
+
+priv fn lua_arg_u32(args: [lua.Value], idx: u64) -> u32 fails { lua.Error } {
+    if idx >= args.len() {
+        fail lua.Error.host("missing integer argument")
+    }
+    match args[idx].as_num() {
+        .Some(n) => {
+            if !std.f64.is_finite(n) || n < 0.0 {
+                0u32
+            } else {
+                n.to_u32()
+            }
+        },
+        .None => fail lua.Error.host("expected integer argument"),
+    }
+}
+
+priv fn lua_push_cmd(mut ctx: LuaHostCtx, cmd: ScriptCommand) {
+    if ctx.commands.len() < ctx.max_commands {
+        ctx.commands.push(cmd)
+    }
+}
+
+priv fn lua_push_log(mut ctx: LuaHostCtx, move line: str) {
+    if ctx.logs.len() < ctx.max_logs {
+        ctx.logs.push(line)
+    }
+}
+
+priv fn dispatch_lua_host_call(
+    mut ctx: LuaHostCtx,
+    name: str,
+    args: [lua.Value],
+) -> Result<Vec<lua.Value>, lua.Error> {
+    ctx.host_calls = ctx.host_calls + 1u32
+    let out: Vec<lua.Value> = Vec.new()
+    if name == "blood_get_pos_y" {
+        out.push(.Num(ctx.pos_y.to_f64()))
+        return .Ok(out)
+    }
+    if name == "blood_get_time" {
+        out.push(.Num(ctx.time_s.to_f64()))
+        return .Ok(out)
+    }
+    if name == "blood_set_pos_y" {
+        let y = match try lua_arg_f32(args, 0u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        ctx.pos_y = y
+        lua_push_cmd(mut ctx, .SetPosY { entity_id: ctx.entity_id, y })
+        return .Ok(out)
+    }
+    if name == "blood_apply_impulse" {
+        let ix = match try lua_arg_f32(args, 0u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let iy = match try lua_arg_f32(args, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let iz = match try lua_arg_f32(args, 2u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        lua_push_cmd(mut ctx, .ApplyImpulse { entity_id: ctx.entity_id, ix, iy, iz })
+        return .Ok(out)
+    }
+    if name == "blood_play_sfx" {
+        let sfx_id = match try lua_arg_u32(args, 0u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let gain = match try lua_arg_f32(args, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        lua_push_cmd(mut ctx, .PlaySfx { sfx_id, gain })
+        return .Ok(out)
+    }
+    if name == "blood_log" {
+        if args.len() >= 2u64 {
+            let code = match try lua_arg_u32(args, 0u64) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let value = match try lua_arg_f32(args, 1u64) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            lua_push_cmd(mut ctx, .LogValue { code, value })
+            lua_push_log(mut ctx, "log:$code=$value")
+            return .Ok(out)
+        }
+        if args.len() == 1u64 {
+            match args[0u64].to_str() {
+                .Some(s) => lua_push_log(mut ctx, s),
+                .None => {
+                    let v = match try lua_arg_f32(args, 0u64) {
+                        .Ok(n) => n,
+                        .Err(e) => return .Err(e),
+                    }
+                    lua_push_cmd(mut ctx, .LogValue { code: 0u32, value: v })
+                    lua_push_log(mut ctx, "log:0=$v")
+                },
+            }
+            return .Ok(out)
+        }
+        return .Err(lua.Error.host("blood_log expects 1 or 2 arguments"))
+    }
+    .Err(lua.Error.host("host function not permitted"))
+}
+
+/// Capability-scoped `lua.Host` layer dispatching calls into the active `std.hot` `LuaHostCtx`.
+pub layer ScriptLuaHost(handle: u64): lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        let maybe_res = std.hot.try_with_box_mut<LuaHostCtx, Result<Vec<lua.Value>, lua.Error>>(handle) { mut ctx =>
+            dispatch_lua_host_call(mut ctx, name, args)
+        }
+        let res: Result<Vec<lua.Value>, lua.Error> = match maybe_res {
+            .Some(r) => r,
+            .None => .Err(lua.Error.host("invalid lua host context handle")),
+        }
+        match res {
+            .Ok(vals) => vals,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn print(line: str) {
+        let _ = std.hot.try_with_box_mut<LuaHostCtx, ()>(handle) { mut ctx =>
+            lua_push_log(mut ctx, line.clone())
+        }
+    }
+}
+
+priv fn make_limits(max_steps: u64, max_depth: u64, max_tables: u64, max_mem_bytes: u64) -> lua.Limits {
+    lua.Limits {
+        max_steps,
+        max_depth,
+        max_tables,
+        max_mem_bytes,
+    }
+}
+
+priv fn is_limit_error(kind: lua.ErrorKind) -> bool {
+    match kind {
+        .Limit => true,
+        _ => false,
+    }
+}
+
+priv fn register_script_bindings(mut vm: lua.Vm) fails { ScriptError } {
+    try {
+        vm.register_fn("blood_get_pos_y")?
+        vm.register_fn("blood_set_pos_y")?
+        vm.register_fn("blood_apply_impulse")?
+        vm.register_fn("blood_play_sfx")?
+        vm.register_fn("blood_log")?
+        vm.register_fn("blood_get_time")?
+    } catch {
+        lua.Error { kind: _, message } => fail ScriptError.new(.LuaError, message),
+    }
+}
+
+/// Constructs a deterministic sandboxed `LuaScriptManager` seeded with `seed` (never random SipHash).
+pub fn LuaScriptManager.new(seed: u64, max_steps: u64) -> LuaScriptManager fails { ScriptError } {
+    let limits = make_limits(max_steps, DEFAULT_MAX_DEPTH, DEFAULT_MAX_TABLES, DEFAULT_MAX_MEM_BYTES)
+    let vm = try {
+        lua.Vm.with_limits(limits)?
+    } catch {
+        lua.Error { kind: _, message } => fail ScriptError.new(.LuaError, message),
+    }
+    vm.set_seed(seed)
+    register_script_bindings(mut vm)?
+    LuaScriptManager {
+        vm,
+        chunk: .None,
+        active_name: "",
+        source_hash: 0u64,
+        script_count: 0u32,
+        reload_count: 0u32,
+        error_count: 0u32,
+        last_steps: 0u64,
+        max_steps,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_tables: DEFAULT_MAX_TABLES,
+        max_mem_bytes: DEFAULT_MAX_MEM_BYTES,
+        last_host_calls: 0u32,
+        last_error: "",
+        last_error_is_limit: false,
+        logs: Vec.new(),
+    }
+}
+
+/// Compiles `src` only when the FNV-1a-64 digest or script name changes; retains previous chunk on error.
+pub fn LuaScriptManager.load_or_reload(
+    mut mgr: LuaScriptManager,
+    name: str,
+    src: str,
+) -> bool {
+    let bytes: [u8] = src
+    let digest = fnv1a_64(bytes)
+    if mgr.chunk.is_some() && mgr.source_hash == digest && mgr.active_name == name {
+        return true
+    }
+    let limits = make_limits(mgr.max_steps, mgr.max_depth, mgr.max_tables, mgr.max_mem_bytes)
+    match try lua.compile(bytes, limits) {
+        .Ok(compiled) => {
+            let had_chunk = mgr.chunk.is_some()
+            mgr.chunk = .Some(compiled)
+            mgr.active_name = name.clone()
+            mgr.source_hash = digest
+            if had_chunk {
+                mgr.reload_count = mgr.reload_count + 1u32
+            } else {
+                mgr.script_count = mgr.script_count + 1u32
+            }
+            mgr.last_error = ""
+            mgr.last_error_is_limit = false
+            true
+        },
+        .Err(err) => {
+            mgr.error_count = mgr.error_count + 1u32
+            mgr.last_error = err.message
+            mgr.last_error_is_limit = is_limit_error(err.kind)
+            false
+        },
+    }
+}
+
+/// Executes the currently loaded Lua chunk against a capability-scoped `LuaHostCtx`, appending emitted commands.
+pub fn LuaScriptManager.run_tick(
+    mut mgr: LuaScriptManager,
+    entity_id: u32,
+    pos_y: f32,
+    time_s: f32,
+    mut out_cmds: Vec<ScriptCommand>,
+) -> bool {
+    let chunk_ref = match mgr.chunk {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let ctx = LuaHostCtx {
+        entity_id,
+        pos_y: if std.f32.is_finite(pos_y) { pos_y } else { 0.0 },
+        time_s: if std.f32.is_finite(time_s) { time_s } else { 0.0 },
+        max_commands: DEFAULT_MAX_COMMANDS,
+        max_logs: DEFAULT_MAX_LOGS,
+        host_calls: 0u32,
+        commands: Vec.new(),
+        logs: Vec.new(),
+    }
+    let handle = match std.hot.try_box_new(move ctx) {
+        .Ok(h) => h,
+        .Err(_) => {
+            mgr.error_count = mgr.error_count + 1u32
+            mgr.last_error = "failed to allocate lua host context"
+            mgr.last_error_is_limit = false
+            return false
+        },
+    }
+
+    let ok = provide { ScriptLuaHost(handle) } {
+        try {
+            let _ = mgr.vm.run_with_host(chunk_ref)?
+            mgr.last_error = ""
+            mgr.last_error_is_limit = false
+            mgr.last_steps = 0u64
+            true
+        } catch {
+            lua.Error { kind, message } => {
+                mgr.error_count = mgr.error_count + 1u32
+                mgr.last_error = message
+                let hit_limit = is_limit_error(kind)
+                mgr.last_error_is_limit = hit_limit
+                mgr.last_steps = if hit_limit { mgr.max_steps } else { 0u64 }
+                false
+            },
+        }
+    }
+
+    match std.hot.try_box_into_inner<LuaHostCtx>(handle) {
+        .Some(finished) => {
+            mgr.last_host_calls = finished.host_calls
+            let clen = finished.commands.len()
+            for i in 0..clen {
+                out_cmds.push(finished.commands[i])
+            }
+            mgr.logs = finished.logs
+        },
+        .None => {
+            mgr.last_host_calls = 0u32
+            mgr.logs.clear()
+        },
+    }
+    ok
+}
+
+/// Evaluates an isolated Lua chunk inside the manager's sandbox (without host commands) for testing/inspection.
+pub fn LuaScriptManager.eval_value(
+    mut mgr: LuaScriptManager,
+    src: str,
+) -> lua.Value fails { ScriptError } {
+    let bytes: [u8] = src
+    try {
+        mgr.vm.eval(bytes)?
+    } catch {
+        lua.Error { kind, message } => {
+            mgr.error_count = mgr.error_count + 1u32
+            let hit_limit = is_limit_error(kind)
+            mgr.last_error_is_limit = hit_limit
+            mgr.last_steps = if hit_limit { mgr.max_steps } else { 0u64 }
+            fail ScriptError.new(.LuaError, message)
+        },
+    }
+}

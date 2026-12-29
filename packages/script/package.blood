@@ -1,0 +1,15 @@
+/// Pure-Blood dual scripting engine: Blueprints bytecode VM, sandboxed Lua 5.1, and plugin ABI snapshot verifier (Milestone 3).
+Package {
+    name: "blood_script"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "blood_ecs" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "lua", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

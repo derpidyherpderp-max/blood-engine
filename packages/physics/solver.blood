@@ -1,0 +1,761 @@
+/// Sequential-impulse PGS constraint solver with warm-starting, Baumgarte
+/// positional correction + slop, restitution threshold, Coulomb friction,
+/// and zero-allocation `CollisionEvent` emission for 3D and 2D worlds.
+namespace blood_physics
+
+/// Tuning parameters shared by the 3D and 2D sequential-impulse PGS solvers.
+@derive(Copy)
+pub struct SolverConfig {
+    pub velocity_iterations: u32
+    pub baumgarte_beta: f32
+    pub penetration_slop: f32
+    pub restitution_velocity_threshold: f32
+    pub warm_start_factor: f32
+    pub max_position_correction: f32
+    pub max_linear_speed: f32
+    pub max_angular_speed: f32
+}
+
+/// Returns default balanced solver parameters suitable for rigid-body stacking and bounces.
+pub fn SolverConfig.default() -> SolverConfig {
+    SolverConfig {
+        velocity_iterations: 8u32
+        baumgarte_beta: 0.25
+        penetration_slop: 0.005
+        restitution_velocity_threshold: 1.0
+        warm_start_factor: 0.85
+        max_position_correction: 0.25
+        max_linear_speed: 200.0
+        max_angular_speed: 50.0
+    }
+}
+
+/// Cached 3D impulse record keyed by `(body_a, body_b, feature_id)`.
+@derive(Copy)
+pub struct WarmStartEntry {
+    pub key_a: u32
+    pub key_b: u32
+    pub feature_id: u32
+    pub normal_impulse: f32
+    pub t1_impulse: f32
+    pub t2_impulse: f32
+    pub age: u8
+    pub occupied: u8
+}
+
+priv fn empty_warm_3d() -> WarmStartEntry {
+    WarmStartEntry {
+        key_a: 0u32
+        key_b: 0u32
+        feature_id: 0u32
+        normal_impulse: 0.0
+        t1_impulse: 0.0
+        t2_impulse: 0.0
+        age: 0u8
+        occupied: 0u8
+    }
+}
+
+/// Pre-allocated open-addressed flat cache for 3D warm-started contact impulses.
+pub struct WarmStartCache {
+    pub entries: Vec<WarmStartEntry>
+    pub mask: u64
+}
+
+/// Allocates a [[WarmStartCache]] rounded up to a power-of-two slot count (minimum 64).
+pub fn WarmStartCache.new(min_slots: u64) -> WarmStartCache {
+    let cap = 64u64
+    while cap < min_slots && cap < 65536u64 {
+        cap = cap * 2u64
+    }
+    let entries: Vec<WarmStartEntry> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        entries.push(empty_warm_3d())
+    }
+    WarmStartCache { entries, mask: cap - 1u64 }
+}
+
+/// Clears all stored warm-start impulses while retaining allocated memory.
+pub fn WarmStartCache.clear(mut c: WarmStartCache) {
+    for i in 0..c.entries.len() {
+        c.entries[i].occupied = 0u8
+    }
+}
+
+/// Advances entry ages at the start of a step and evicts stale contacts older than 4 frames.
+pub fn WarmStartCache.begin_step(mut c: WarmStartCache) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].occupied != 0u8 {
+            let next_age = c.entries[i].age + 1u8
+            if next_age > 4u8 {
+                c.entries[i].occupied = 0u8
+            } else {
+                c.entries[i].age = next_age
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix_key_3d(a: u32, b: u32, feat: u32) -> u64 {
+    let h = a.to_u64() * 2654435761u64
+    h = h ^ (b.to_u64() * 2246822519u64)
+    h = h ^ (feat.to_u64() * 3266489917u64)
+    h ^ (h >> 16u64)
+}
+
+/// Looks up a previously stored 3D impulse tuple for `(key_a, key_b, feature_id)`.
+pub fn WarmStartCache.lookup(c: WarmStartCache, key_a: u32, key_b: u32, feature_id: u32) -> Option<WarmStartEntry> {
+    if c.entries.len() == 0u64 {
+        return .None
+    }
+    let start = mix_key_3d(key_a, key_b, feature_id) & c.mask
+    for probe in 0u64..8u64 {
+        let idx = (start + probe) & c.mask
+        let e = c.entries[idx]
+        if e.occupied != 0u8 && e.key_a == key_a && e.key_b == key_b && e.feature_id == feature_id {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Stores or refreshes a 3D impulse tuple in-place with zero heap allocation.
+pub fn WarmStartCache.store(
+    mut c: WarmStartCache,
+    key_a: u32,
+    key_b: u32,
+    feature_id: u32,
+    normal_impulse: f32,
+    t1_impulse: f32,
+    t2_impulse: f32,
+) {
+    if c.entries.len() == 0u64 {
+        return
+    }
+    let start = mix_key_3d(key_a, key_b, feature_id) & c.mask
+    let free_idx = 0xFFFF_FFFFu64
+    for probe in 0u64..8u64 {
+        let idx = (start + probe) & c.mask
+        let e = c.entries[idx]
+        if e.occupied != 0u8 && e.key_a == key_a && e.key_b == key_b && e.feature_id == feature_id {
+            c.entries[idx] = WarmStartEntry {
+                key_a, key_b, feature_id,
+                normal_impulse, t1_impulse, t2_impulse,
+                age: 0u8, occupied: 1u8,
+            }
+            return
+        }
+        if e.occupied == 0u8 && free_idx == 0xFFFF_FFFFu64 {
+            free_idx = idx
+        }
+    }
+    let dst = if free_idx != 0xFFFF_FFFFu64 { free_idx } else { start }
+    c.entries[dst] = WarmStartEntry {
+        key_a, key_b, feature_id,
+        normal_impulse, t1_impulse, t2_impulse,
+        age: 0u8, occupied: 1u8,
+    }
+}
+
+/// Cached 2D impulse record keyed by `(body_a, body_b)`.
+@derive(Copy)
+pub struct WarmStartEntry2D {
+    pub key_a: u32
+    pub key_b: u32
+    pub normal_impulse: f32
+    pub tangent_impulse: f32
+    pub age: u8
+    pub occupied: u8
+}
+
+priv fn empty_warm_2d() -> WarmStartEntry2D {
+    WarmStartEntry2D {
+        key_a: 0u32
+        key_b: 0u32
+        normal_impulse: 0.0
+        tangent_impulse: 0.0
+        age: 0u8
+        occupied: 0u8
+    }
+}
+
+/// Pre-allocated open-addressed flat cache for 2D warm-started contact impulses.
+pub struct WarmStartCache2D {
+    pub entries: Vec<WarmStartEntry2D>
+    pub mask: u64
+}
+
+/// Allocates a [[WarmStartCache2D]] rounded up to a power-of-two slot count (minimum 64).
+pub fn WarmStartCache2D.new(min_slots: u64) -> WarmStartCache2D {
+    let cap = 64u64
+    while cap < min_slots && cap < 65536u64 {
+        cap = cap * 2u64
+    }
+    let entries: Vec<WarmStartEntry2D> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        entries.push(empty_warm_2d())
+    }
+    WarmStartCache2D { entries, mask: cap - 1u64 }
+}
+
+/// Clears all cached 2D impulses while preserving capacity.
+pub fn WarmStartCache2D.clear(mut c: WarmStartCache2D) {
+    for i in 0..c.entries.len() {
+        c.entries[i].occupied = 0u8
+    }
+}
+
+/// Advances entry ages and evicts stale 2D impulses older than 4 frames.
+pub fn WarmStartCache2D.begin_step(mut c: WarmStartCache2D) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].occupied != 0u8 {
+            let next_age = c.entries[i].age + 1u8
+            if next_age > 4u8 {
+                c.entries[i].occupied = 0u8
+            } else {
+                c.entries[i].age = next_age
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix_key_2d(a: u32, b: u32) -> u64 {
+    let h = a.to_u64() * 2654435761u64 ^ b.to_u64() * 2246822519u64
+    h ^ (h >> 16u64)
+}
+
+/// Looks up a previously stored 2D impulse pair for `(key_a, key_b)`.
+pub fn WarmStartCache2D.lookup(c: WarmStartCache2D, key_a: u32, key_b: u32) -> Option<WarmStartEntry2D> {
+    if c.entries.len() == 0u64 {
+        return .None
+    }
+    let start = mix_key_2d(key_a, key_b) & c.mask
+    for probe in 0u64..8u64 {
+        let idx = (start + probe) & c.mask
+        let e = c.entries[idx]
+        if e.occupied != 0u8 && e.key_a == key_a && e.key_b == key_b {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Stores or refreshes a 2D impulse pair in-place with zero heap allocation.
+pub fn WarmStartCache2D.store(
+    mut c: WarmStartCache2D,
+    key_a: u32,
+    key_b: u32,
+    normal_impulse: f32,
+    tangent_impulse: f32,
+) {
+    if c.entries.len() == 0u64 {
+        return
+    }
+    let start = mix_key_2d(key_a, key_b) & c.mask
+    let free_idx = 0xFFFF_FFFFu64
+    for probe in 0u64..8u64 {
+        let idx = (start + probe) & c.mask
+        let e = c.entries[idx]
+        if e.occupied != 0u8 && e.key_a == key_a && e.key_b == key_b {
+            c.entries[idx] = WarmStartEntry2D {
+                key_a, key_b, normal_impulse, tangent_impulse, age: 0u8, occupied: 1u8,
+            }
+            return
+        }
+        if e.occupied == 0u8 && free_idx == 0xFFFF_FFFFu64 {
+            free_idx = idx
+        }
+    }
+    let dst = if free_idx != 0xFFFF_FFFFu64 { free_idx } else { start }
+    c.entries[dst] = WarmStartEntry2D {
+        key_a, key_b, normal_impulse, tangent_impulse, age: 0u8, occupied: 1u8,
+    }
+}
+
+priv fn body_pos_3d(b: RigidBody3D.SoA, i: u64) -> math.Vec3 {
+    math.Vec3.new(b.px[i], b.py[i], b.pz[i])
+}
+
+priv fn body_vel_3d(b: RigidBody3D.SoA, i: u64) -> math.Vec3 {
+    math.Vec3.new(b.vx[i], b.vy[i], b.vz[i])
+}
+
+priv fn body_rot_3d(b: RigidBody3D.SoA, i: u64) -> math.Quat {
+    math.Quat.from_xyzw(b.rx[i], b.ry[i], b.rz[i], b.rw[i]).normalize_or_identity()
+}
+
+priv fn body_ang_3d(b: RigidBody3D.SoA, i: u64) -> math.Vec3 {
+    math.Vec3.new(b.wx[i], b.wy[i], b.wz[i])
+}
+
+priv fn body_inv_i_3d(b: RigidBody3D.SoA, i: u64) -> math.Vec3 {
+    math.Vec3.new(b.inv_ix[i], b.inv_iy[i], b.inv_iz[i])
+}
+
+priv fn apply_impulse_pair_3d(
+    mut b: RigidBody3D.SoA,
+    ia: u64,
+    ib: u64,
+    ra: math.Vec3,
+    rb: math.Vec3,
+    rot_a: math.Quat,
+    rot_b: math.Quat,
+    impulse: math.Vec3,
+) {
+    let ima = b.inv_mass[ia]
+    let imb = b.inv_mass[ib]
+    if ima > 0.0 {
+        b.vx[ia] = b.vx[ia] - impulse.x * ima
+        b.vy[ia] = b.vy[ia] - impulse.y * ima
+        b.vz[ia] = b.vz[ia] - impulse.z * ima
+        let dw_a = apply_inv_inertia_world(rot_a, body_inv_i_3d(b, ia), math.Vec3.cross(ra, impulse))
+        b.wx[ia] = b.wx[ia] - dw_a.x
+        b.wy[ia] = b.wy[ia] - dw_a.y
+        b.wz[ia] = b.wz[ia] - dw_a.z
+    }
+    if imb > 0.0 {
+        b.vx[ib] = b.vx[ib] + impulse.x * imb
+        b.vy[ib] = b.vy[ib] + impulse.y * imb
+        b.vz[ib] = b.vz[ib] + impulse.z * imb
+        let dw_b = apply_inv_inertia_world(rot_b, body_inv_i_3d(b, ib), math.Vec3.cross(rb, impulse))
+        b.wx[ib] = b.wx[ib] + dw_b.x
+        b.wy[ib] = b.wy[ib] + dw_b.y
+        b.wz[ib] = b.wz[ib] + dw_b.z
+    }
+}
+
+priv fn effective_mass_3d(
+    ima: f32,
+    imb: f32,
+    rot_a: math.Quat,
+    rot_b: math.Quat,
+    inv_ia: math.Vec3,
+    inv_ib: math.Vec3,
+    ra: math.Vec3,
+    rb: math.Vec3,
+    axis: math.Vec3,
+) -> f32 {
+    let rn_a = math.Vec3.cross(ra, axis)
+    let rn_b = math.Vec3.cross(rb, axis)
+    let ang_a = if ima > 0.0 {
+        math.Vec3.dot(math.Vec3.cross(apply_inv_inertia_world(rot_a, inv_ia, rn_a), ra), axis)
+    } else {
+        0.0
+    }
+    let ang_b = if imb > 0.0 {
+        math.Vec3.dot(math.Vec3.cross(apply_inv_inertia_world(rot_b, inv_ib, rn_b), rb), axis)
+    } else {
+        0.0
+    }
+    let denom = ima + imb + ang_a + ang_b
+    if denom > 1.0e-8 { 1.0 / denom } else { 0.0 }
+}
+
+/// Runs the 3D sequential-impulse PGS solver with warm-starting, restitution,
+/// Coulomb friction, Baumgarte positional correction, and zero-alloc event emission.
+pub fn solve_manifolds_3d(
+    mut bodies: RigidBody3D.SoA,
+    mut manifolds: Vec<ContactManifold3D>,
+    cfg: SolverConfig,
+    mut cache: WarmStartCache,
+    dt: f32,
+    mut events: Vec<CollisionEvent>,
+    event_cap: u64,
+) {
+    let m_count = manifolds.len()
+    if m_count == 0u64 || dt <= 0.0 {
+        return
+    }
+
+    // 1. Capture pre-solve restitution bias and warm-start resting contacts.
+    for mi in 0..m_count {
+        let m = manifolds[mi]
+        let ia = m.body_a.to_u64()
+        let ib = m.body_b.to_u64()
+        let pa = body_pos_3d(bodies, ia)
+        let pb = body_pos_3d(bodies, ib)
+        let rot_a = body_rot_3d(bodies, ia)
+        let rot_b = body_rot_3d(bodies, ib)
+        let e = std.f32.max(bodies.restitution[ia], bodies.restitution[ib])
+        let basis = orthonormal_basis(m.normal)
+        let t1 = basis.0
+        let t2 = basis.1
+
+        for pi in 0u32..m.point_count {
+            let p_idx = pi.to_u64()
+            let pt = m.points[p_idx]
+            let ra = math.Vec3.sub(pt.point, pa)
+            let rb = math.Vec3.sub(pt.point, pb)
+            let va_pre = math.Vec3.add(body_vel_3d(bodies, ia), math.Vec3.cross(body_ang_3d(bodies, ia), ra))
+            let vb_pre = math.Vec3.add(body_vel_3d(bodies, ib), math.Vec3.cross(body_ang_3d(bodies, ib), rb))
+            let vn_pre = math.Vec3.dot(math.Vec3.sub(vb_pre, va_pre), m.normal)
+            let rest_bias = if vn_pre < -cfg.restitution_velocity_threshold {
+                -e * vn_pre
+            } else {
+                0.0
+            }
+            manifolds[mi].points[p_idx].rest_bias = rest_bias
+
+            // Only warm-start persistent resting/approaching low-speed contacts (never separating or fresh bounces).
+            if rest_bias == 0.0 && vn_pre <= 0.0 && cache.lookup(m.body_a, m.body_b, pt.feature_id) is .Some(cached) {
+                let jn = cached.normal_impulse * cfg.warm_start_factor
+                let jt1 = cached.t1_impulse * cfg.warm_start_factor
+                let jt2 = cached.t2_impulse * cfg.warm_start_factor
+                if std.f32.is_finite(jn) && std.f32.is_finite(jt1) && std.f32.is_finite(jt2) {
+                    manifolds[mi].points[p_idx].normal_impulse = jn
+                    manifolds[mi].points[p_idx].tangent_impulse_1 = jt1
+                    manifolds[mi].points[p_idx].tangent_impulse_2 = jt2
+                    let imp = math.Vec3.add(
+                        math.Vec3.scale(m.normal, jn),
+                        math.Vec3.add(math.Vec3.scale(t1, jt1), math.Vec3.scale(t2, jt2)),
+                    )
+                    apply_impulse_pair_3d(mut bodies, ia, ib, ra, rb, rot_a, rot_b, imp)
+                }
+            }
+        }
+    }
+
+    // 2. Projected Gauss-Seidel velocity iterations with constant pre-solve restitution target.
+    let iters = if cfg.velocity_iterations > 0u32 { cfg.velocity_iterations } else { 1u32 }
+    for _ in 0u32..iters {
+        for mi in 0..m_count {
+            let m = manifolds[mi]
+            let ia = m.body_a.to_u64()
+            let ib = m.body_b.to_u64()
+            let ima = bodies.inv_mass[ia]
+            let imb = bodies.inv_mass[ib]
+            if ima + imb <= 1.0e-12 {
+                continue
+            }
+            let pa = body_pos_3d(bodies, ia)
+            let pb = body_pos_3d(bodies, ib)
+            let rot_a = body_rot_3d(bodies, ia)
+            let rot_b = body_rot_3d(bodies, ib)
+            let inv_ia = body_inv_i_3d(bodies, ia)
+            let inv_ib = body_inv_i_3d(bodies, ib)
+            let basis = orthonormal_basis(m.normal)
+            let t1 = basis.0
+            let t2 = basis.1
+            let mu = std.f32.sqrt(std.f32.max(bodies.friction[ia] * bodies.friction[ib], 0.0))
+
+            for pi in 0u32..m.point_count {
+                let p_idx = pi.to_u64()
+                let pt = manifolds[mi].points[p_idx]
+                let ra = math.Vec3.sub(pt.point, pa)
+                let rb = math.Vec3.sub(pt.point, pb)
+
+                // Normal impulse.
+                let va = math.Vec3.add(body_vel_3d(bodies, ia), math.Vec3.cross(body_ang_3d(bodies, ia), ra))
+                let vb = math.Vec3.add(body_vel_3d(bodies, ib), math.Vec3.cross(body_ang_3d(bodies, ib), rb))
+                let rv = math.Vec3.sub(vb, va)
+                let vn = math.Vec3.dot(rv, m.normal)
+                let eff_n = effective_mass_3d(ima, imb, rot_a, rot_b, inv_ia, inv_ib, ra, rb, m.normal)
+                let dj_n = -(vn - pt.rest_bias) * eff_n
+                let old_n = pt.normal_impulse
+                let new_n = std.f32.max(old_n + dj_n, 0.0)
+                let delta_n = new_n - old_n
+                manifolds[mi].points[p_idx].normal_impulse = new_n
+                apply_impulse_pair_3d(mut bodies, ia, ib, ra, rb, rot_a, rot_b, math.Vec3.scale(m.normal, delta_n))
+
+                // Coulomb tangential friction along t1 and t2 (always unwind stale impulse when new_n drops to 0).
+                let old_t1 = manifolds[mi].points[p_idx].tangent_impulse_1
+                let old_t2 = manifolds[mi].points[p_idx].tangent_impulse_2
+                if (mu > 0.0 && new_n > 0.0) || old_t1 != 0.0 || old_t2 != 0.0 {
+                    let va2 = math.Vec3.add(body_vel_3d(bodies, ia), math.Vec3.cross(body_ang_3d(bodies, ia), ra))
+                    let vb2 = math.Vec3.add(body_vel_3d(bodies, ib), math.Vec3.cross(body_ang_3d(bodies, ib), rb))
+                    let rv2 = math.Vec3.sub(vb2, va2)
+                    let eff_t1 = effective_mass_3d(ima, imb, rot_a, rot_b, inv_ia, inv_ib, ra, rb, t1)
+                    let eff_t2 = effective_mass_3d(ima, imb, rot_a, rot_b, inv_ia, inv_ib, ra, rb, t2)
+                    let max_f = mu * new_n
+
+                    let cand_t1 = old_t1 - math.Vec3.dot(rv2, t1) * eff_t1
+                    let cand_t2 = old_t2 - math.Vec3.dot(rv2, t2) * eff_t2
+
+                    let t_len = std.f32.sqrt(cand_t1 * cand_t1 + cand_t2 * cand_t2)
+                    let clamped_t1 = if max_f == 0.0 {
+                        0.0
+                    } else if t_len > max_f && t_len > 1.0e-8 {
+                        cand_t1 * (max_f / t_len)
+                    } else {
+                        cand_t1
+                    }
+                    let clamped_t2 = if max_f == 0.0 {
+                        0.0
+                    } else if t_len > max_f && t_len > 1.0e-8 {
+                        cand_t2 * (max_f / t_len)
+                    } else {
+                        cand_t2
+                    }
+
+                    let dt1 = clamped_t1 - old_t1
+                    let dt2 = clamped_t2 - old_t2
+                    manifolds[mi].points[p_idx].tangent_impulse_1 = clamped_t1
+                    manifolds[mi].points[p_idx].tangent_impulse_2 = clamped_t2
+
+                    let f_imp = math.Vec3.add(math.Vec3.scale(t1, dt1), math.Vec3.scale(t2, dt2))
+                    apply_impulse_pair_3d(mut bodies, ia, ib, ra, rb, rot_a, rot_b, f_imp)
+                }
+            }
+        }
+    }
+
+    // 3. Baumgarte positional correction with slop, store warm-start cache, emit events.
+    for mi in 0..m_count {
+        let m = manifolds[mi]
+        let ia = m.body_a.to_u64()
+        let ib = m.body_b.to_u64()
+        let ima = bodies.inv_mass[ia]
+        let imb = bodies.inv_mass[ib]
+        let inv_sum = ima + imb
+
+        if inv_sum > 1.0e-12 && m.penetration > cfg.penetration_slop {
+            let mag = std.f32.min(
+                (m.penetration - cfg.penetration_slop) * cfg.baumgarte_beta / inv_sum,
+                cfg.max_position_correction / inv_sum,
+            )
+            let corr = math.Vec3.scale(m.normal, mag)
+            if ima > 0.0 {
+                bodies.px[ia] = bodies.px[ia] - corr.x * ima
+                bodies.py[ia] = bodies.py[ia] - corr.y * ima
+                bodies.pz[ia] = bodies.pz[ia] - corr.z * ima
+            }
+            if imb > 0.0 {
+                bodies.px[ib] = bodies.px[ib] + corr.x * imb
+                bodies.py[ib] = bodies.py[ib] + corr.y * imb
+                bodies.pz[ib] = bodies.pz[ib] + corr.z * imb
+            }
+        }
+
+        let max_imp = 0.0
+        for pi in 0u32..m.point_count {
+            let pt = m.points[pi.to_u64()]
+            if pt.rest_bias == 0.0 {
+                cache.store(m.body_a, m.body_b, pt.feature_id, pt.normal_impulse, pt.tangent_impulse_1, pt.tangent_impulse_2)
+            }
+            if pt.normal_impulse > max_imp {
+                max_imp = pt.normal_impulse
+            }
+        }
+
+        if events.len() < event_cap {
+            events.push(CollisionEvent {
+                body_a: m.body_a
+                body_b: m.body_b
+                entity_a: bodies.entity_id[ia]
+                entity_b: bodies.entity_id[ib]
+                normal: m.normal
+                penetration: m.penetration
+                impulse: max_imp
+            })
+        }
+    }
+
+    // 4. Finite speed guard across all dynamic bodies.
+    for i in 0..bodies.len() {
+        if bodies.inv_mass[i] > 0.0 {
+            let v = clamp_vec3_length(body_vel_3d(bodies, i), cfg.max_linear_speed)
+            bodies.vx[i] = v.x
+            bodies.vy[i] = v.y
+            bodies.vz[i] = v.z
+            let w = clamp_vec3_length(body_ang_3d(bodies, i), cfg.max_angular_speed)
+            bodies.wx[i] = w.x
+            bodies.wy[i] = w.y
+            bodies.wz[i] = w.z
+        }
+    }
+}
+
+priv fn cross2_sv(s: f32, v: math.Vec2) -> math.Vec2 {
+    math.Vec2.new(-s * v.y, s * v.x)
+}
+
+priv fn cross2_vv(a: math.Vec2, b: math.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+/// Runs the 2D sequential-impulse PGS solver with warm-starting, restitution,
+/// Coulomb friction, Baumgarte positional correction, and zero-alloc event emission.
+pub fn solve_contacts_2d(
+    mut bodies: RigidBody2D.SoA,
+    mut contacts: Vec<Contact2D>,
+    cfg: SolverConfig,
+    mut cache: WarmStartCache2D,
+    dt: f32,
+    mut events: Vec<CollisionEvent>,
+    event_cap: u64,
+) {
+    let c_count = contacts.len()
+    if c_count == 0u64 || dt <= 0.0 {
+        return
+    }
+
+    // 1. Capture pre-solve restitution bias and warm-start resting contacts.
+    for ci in 0..c_count {
+        let c = contacts[ci]
+        let ia = c.body_a.to_u64()
+        let ib = c.body_b.to_u64()
+        let ra = math.Vec2.sub(c.point, math.Vec2.new(bodies.px[ia], bodies.py[ia]))
+        let rb = math.Vec2.sub(c.point, math.Vec2.new(bodies.px[ib], bodies.py[ib]))
+        let va_pre = math.Vec2.add(math.Vec2.new(bodies.vx[ia], bodies.vy[ia]), cross2_sv(bodies.ang_vel[ia], ra))
+        let vb_pre = math.Vec2.add(math.Vec2.new(bodies.vx[ib], bodies.vy[ib]), cross2_sv(bodies.ang_vel[ib], rb))
+        let vn_pre = math.Vec2.dot(math.Vec2.sub(vb_pre, va_pre), c.normal)
+        let e = std.f32.max(bodies.restitution[ia], bodies.restitution[ib])
+        let rest_bias = if vn_pre < -cfg.restitution_velocity_threshold {
+            -e * vn_pre
+        } else {
+            0.0
+        }
+        contacts[ci].rest_bias = rest_bias
+
+        if rest_bias == 0.0 && vn_pre <= 0.0 && cache.lookup(c.body_a, c.body_b) is .Some(cached) {
+            let jn = cached.normal_impulse * cfg.warm_start_factor
+            let jt = cached.tangent_impulse * cfg.warm_start_factor
+            if std.f32.is_finite(jn) && std.f32.is_finite(jt) {
+                contacts[ci].normal_impulse = jn
+                contacts[ci].tangent_impulse = jt
+                let t = math.Vec2.new(-c.normal.y, c.normal.x)
+                let imp = math.Vec2.add(math.Vec2.scale(c.normal, jn), math.Vec2.scale(t, jt))
+                let ima = bodies.inv_mass[ia]
+                let imb = bodies.inv_mass[ib]
+                if ima > 0.0 {
+                    bodies.vx[ia] = bodies.vx[ia] - imp.x * ima
+                    bodies.vy[ia] = bodies.vy[ia] - imp.y * ima
+                    bodies.ang_vel[ia] = bodies.ang_vel[ia] - cross2_vv(ra, imp) * bodies.inv_inertia[ia]
+                }
+                if imb > 0.0 {
+                    bodies.vx[ib] = bodies.vx[ib] + imp.x * imb
+                    bodies.vy[ib] = bodies.vy[ib] + imp.y * imb
+                    bodies.ang_vel[ib] = bodies.ang_vel[ib] + cross2_vv(rb, imp) * bodies.inv_inertia[ib]
+                }
+            }
+        }
+    }
+
+    // 2. PGS velocity iterations.
+    let iters = if cfg.velocity_iterations > 0u32 { cfg.velocity_iterations } else { 1u32 }
+    for _ in 0u32..iters {
+        for ci in 0..c_count {
+            let c = contacts[ci]
+            let ia = c.body_a.to_u64()
+            let ib = c.body_b.to_u64()
+            let ima = bodies.inv_mass[ia]
+            let imb = bodies.inv_mass[ib]
+            if ima + imb <= 1.0e-12 {
+                continue
+            }
+            let ra = math.Vec2.sub(c.point, math.Vec2.new(bodies.px[ia], bodies.py[ia]))
+            let rb = math.Vec2.sub(c.point, math.Vec2.new(bodies.px[ib], bodies.py[ib]))
+            let iia = bodies.inv_inertia[ia]
+            let iib = bodies.inv_inertia[ib]
+            let n = c.normal
+            let t = math.Vec2.new(-n.y, n.x)
+            let mu = std.f32.sqrt(std.f32.max(bodies.friction[ia] * bodies.friction[ib], 0.0))
+
+            let va = math.Vec2.add(math.Vec2.new(bodies.vx[ia], bodies.vy[ia]), cross2_sv(bodies.ang_vel[ia], ra))
+            let vb = math.Vec2.add(math.Vec2.new(bodies.vx[ib], bodies.vy[ib]), cross2_sv(bodies.ang_vel[ib], rb))
+            let rv = math.Vec2.sub(vb, va)
+            let vn = math.Vec2.dot(rv, n)
+
+            let rna = cross2_vv(ra, n)
+            let rnb = cross2_vv(rb, n)
+            let denom_n = ima + imb + rna * rna * iia + rnb * rnb * iib
+            let eff_n = if denom_n > 1.0e-8 { 1.0 / denom_n } else { 0.0 }
+            let old_n = contacts[ci].normal_impulse
+            let new_n = std.f32.max(old_n - (vn - c.rest_bias) * eff_n, 0.0)
+            let dn = new_n - old_n
+            contacts[ci].normal_impulse = new_n
+            let imp_n = math.Vec2.scale(n, dn)
+            if ima > 0.0 {
+                bodies.vx[ia] = bodies.vx[ia] - imp_n.x * ima
+                bodies.vy[ia] = bodies.vy[ia] - imp_n.y * ima
+                bodies.ang_vel[ia] = bodies.ang_vel[ia] - cross2_vv(ra, imp_n) * iia
+            }
+            if imb > 0.0 {
+                bodies.vx[ib] = bodies.vx[ib] + imp_n.x * imb
+                bodies.vy[ib] = bodies.vy[ib] + imp_n.y * imb
+                bodies.ang_vel[ib] = bodies.ang_vel[ib] + cross2_vv(rb, imp_n) * iib
+            }
+
+            let old_t = contacts[ci].tangent_impulse
+            if (mu > 0.0 && new_n > 0.0) || old_t != 0.0 {
+                let va2 = math.Vec2.add(math.Vec2.new(bodies.vx[ia], bodies.vy[ia]), cross2_sv(bodies.ang_vel[ia], ra))
+                let vb2 = math.Vec2.add(math.Vec2.new(bodies.vx[ib], bodies.vy[ib]), cross2_sv(bodies.ang_vel[ib], rb))
+                let rv2 = math.Vec2.sub(vb2, va2)
+                let rta = cross2_vv(ra, t)
+                let rtb = cross2_vv(rb, t)
+                let denom_t = ima + imb + rta * rta * iia + rtb * rtb * iib
+                let eff_t = if denom_t > 1.0e-8 { 1.0 / denom_t } else { 0.0 }
+                let max_f = mu * new_n
+                let new_t = if max_f == 0.0 {
+                    0.0
+                } else {
+                    clamp_f32(old_t - math.Vec2.dot(rv2, t) * eff_t, -max_f, max_f)
+                }
+                let dt_imp = new_t - old_t
+                contacts[ci].tangent_impulse = new_t
+                let imp_t = math.Vec2.scale(t, dt_imp)
+                if ima > 0.0 {
+                    bodies.vx[ia] = bodies.vx[ia] - imp_t.x * ima
+                    bodies.vy[ia] = bodies.vy[ia] - imp_t.y * ima
+                    bodies.ang_vel[ia] = bodies.ang_vel[ia] - cross2_vv(ra, imp_t) * iia
+                }
+                if imb > 0.0 {
+                    bodies.vx[ib] = bodies.vx[ib] + imp_t.x * imb
+                    bodies.vy[ib] = bodies.vy[ib] + imp_t.y * imb
+                    bodies.ang_vel[ib] = bodies.ang_vel[ib] + cross2_vv(rb, imp_t) * iib
+                }
+            }
+        }
+    }
+
+    // 3. Baumgarte positional correction, warm-start store, and event emission.
+    for ci in 0..c_count {
+        let c = contacts[ci]
+        let ia = c.body_a.to_u64()
+        let ib = c.body_b.to_u64()
+        let ima = bodies.inv_mass[ia]
+        let imb = bodies.inv_mass[ib]
+        let inv_sum = ima + imb
+        if inv_sum > 1.0e-12 && c.penetration > cfg.penetration_slop {
+            let mag = std.f32.min(
+                (c.penetration - cfg.penetration_slop) * cfg.baumgarte_beta / inv_sum,
+                cfg.max_position_correction / inv_sum,
+            )
+            let corr = math.Vec2.scale(c.normal, mag)
+            if ima > 0.0 {
+                bodies.px[ia] = bodies.px[ia] - corr.x * ima
+                bodies.py[ia] = bodies.py[ia] - corr.y * ima
+            }
+            if imb > 0.0 {
+                bodies.px[ib] = bodies.px[ib] + corr.x * imb
+                bodies.py[ib] = bodies.py[ib] + corr.y * imb
+            }
+        }
+        if c.rest_bias == 0.0 {
+            cache.store(c.body_a, c.body_b, c.normal_impulse, c.tangent_impulse)
+        }
+        if events.len() < event_cap {
+            events.push(CollisionEvent {
+                body_a: c.body_a
+                body_b: c.body_b
+                entity_a: bodies.entity_id[ia]
+                entity_b: bodies.entity_id[ib]
+                normal: math.Vec3.new(c.normal.x, c.normal.y, 0.0)
+                penetration: c.penetration
+                impulse: c.normal_impulse
+            })
+        }
+    }
+
+    // 4. Finite speed guard across all dynamic bodies.
+    for i in 0..bodies.len() {
+        if bodies.inv_mass[i] > 0.0 {
+            let v = clamp_vec2_length(math.Vec2.new(bodies.vx[i], bodies.vy[i]), cfg.max_linear_speed)
+            bodies.vx[i] = v.x
+            bodies.vy[i] = v.y
+            bodies.ang_vel[i] = clamp_f32(bodies.ang_vel[i], -cfg.max_angular_speed, cfg.max_angular_speed)
+        }
+    }
+}

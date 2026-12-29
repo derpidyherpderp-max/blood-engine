@@ -1,0 +1,656 @@
+/// Flat register bytecode compiler and zero-allocation Blueprint VM with strict step budgeting.
+namespace blood_script
+
+priv const MAX_BP_NODES: u64 = 4096u64
+priv const MAX_BP_VARS: u32 = 256u32
+priv const REG_ELAPSED: u16 = 0u16
+priv const REG_DT: u16 = 1u16
+priv const REG_ZERO: u16 = 2u16
+priv const REG_ONE: u16 = 3u16
+priv const FIRST_USER_REG: u16 = 4u16
+priv const NO_SRC: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MAX_PINS_PER_NODE: u64 = 4u64
+
+/// Bytecode opcodes executed by `BpVm`.
+@derive(Copy, Eq, Show)
+pub enum BpOpcode {
+    LoadElapsed,
+    LoadDt,
+    LoadConst,
+    LoadVar,
+    StoreVar,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sin,
+    Cos,
+    Lerp,
+    Clamp,
+    CompareGt,
+    CompareLt,
+    Select,
+    JumpIfZero,
+    Jump,
+    EmitSetPosY,
+    EmitApplyImpulse,
+    EmitPlaySfx,
+    EmitSignal,
+    EmitLogValue,
+    Halt,
+}
+
+/// Fixed-size register bytecode instruction.
+@derive(Copy)
+pub struct BpInstr {
+    pub op: BpOpcode,
+    pub dst: u16,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm_f32: f32,
+    pub imm_u32: u32,
+}
+
+/// Constructs a register instruction with explicit operands.
+pub fn BpInstr.new(
+    op: BpOpcode,
+    dst: u16,
+    a: u16,
+    b: u16,
+    c: u16,
+    imm_f32: f32,
+    imm_u32: u32,
+) -> BpInstr {
+    BpInstr {
+        op,
+        dst,
+        a,
+        b,
+        c,
+        imm_f32,
+        imm_u32,
+    }
+}
+
+/// Compiled flat Blueprint bytecode program.
+pub struct BpProgram {
+    pub name: str,
+    pub code: Vec<BpInstr>,
+    pub reg_count: u32,
+    pub var_count: u32,
+}
+
+/// Reusable register VM for zero-allocation Blueprint tick execution.
+pub struct BpVm {
+    pub regs: Vec<f32>,
+    pub vars: Vec<f32>,
+    pub commands: Vec<ScriptCommand>,
+    pub cmd_limit: u64,
+    pub step_budget: u32,
+    pub last_steps: u32,
+}
+
+priv fn sanitize_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let sx = sanitize_f32(x)
+    let slo = sanitize_f32(lo)
+    let shi = sanitize_f32(hi)
+    let actual_lo = if slo <= shi { slo } else { shi }
+    let actual_hi = if slo <= shi { shi } else { slo }
+    if sx < actual_lo {
+        actual_lo
+    } else if sx > actual_hi {
+        actual_hi
+    } else {
+        sx
+    }
+}
+
+priv fn is_event_node(kind: BpNodeKind) -> bool {
+    match kind {
+        .OnStart | .OnTick | .OnCollision => true,
+        _ => false,
+    }
+}
+
+priv fn is_action_node(kind: BpNodeKind) -> bool {
+    match kind {
+        .SetVar { slot: _ }
+        | .SetPosY
+        | .ApplyImpulse
+        | .PlaySfx { sfx_id: _ }
+        | .EmitSignal { signal_id: _ }
+        | .LogValue { code: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn max_output_pins(kind: BpNodeKind) -> u8 {
+    match kind {
+        .OnStart | .OnTick | .OnCollision => 2u8,
+        .SetVar { slot: _ }
+        | .SetPosY
+        | .ApplyImpulse
+        | .PlaySfx { sfx_id: _ }
+        | .EmitSignal { signal_id: _ }
+        | .LogValue { code: _ } => 0u8,
+        _ => 1u8,
+    }
+}
+
+priv fn output_pin_type(kind: BpNodeKind, pin: u8, branch_has_value: bool) -> BpPinType {
+    match kind {
+        .OnStart | .OnTick | .OnCollision => if pin < 2u8 { .Float } else { .Void },
+        .ConstFloat { value: _ } => .Float,
+        .ConstInt { value: _ } => .Int,
+        .ConstBool { value: _ } => .Bool,
+        .CompareGt | .CompareLt => .Bool,
+        .Branch => if branch_has_value { .Float } else { .Bool },
+        .Add | .Sub | .Mul | .Div | .Sin | .Cos | .Lerp | .Clamp | .GetVar { slot: _ } => .Float,
+        _ => .Void,
+    }
+}
+
+priv fn input_pin_count(kind: BpNodeKind) -> u8 {
+    match kind {
+        .OnStart
+        | .OnTick
+        | .OnCollision
+        | .ConstFloat { value: _ }
+        | .ConstInt { value: _ }
+        | .ConstBool { value: _ }
+        | .GetVar { slot: _ } => 0u8,
+        .Sin | .Cos => 1u8,
+        .Add
+        | .Sub
+        | .Mul
+        | .Div
+        | .CompareGt
+        | .CompareLt
+        | .SetVar { slot: _ }
+        | .SetPosY
+        | .PlaySfx { sfx_id: _ }
+        | .EmitSignal { signal_id: _ }
+        | .LogValue { code: _ } => 2u8,
+        .Lerp | .Clamp | .Branch => 3u8,
+        .ApplyImpulse => 4u8,
+    }
+}
+
+priv fn input_pin_type(kind: BpNodeKind, pin: u8) -> Option<BpPinType> {
+    match kind {
+        .Sin | .Cos => if pin == 0u8 { .Some(.Float) } else { .None },
+        .Add | .Sub | .Mul | .Div | .CompareGt | .CompareLt =>
+            if pin < 2u8 { .Some(.Float) } else { .None },
+        .Lerp | .Clamp => if pin < 3u8 { .Some(.Float) } else { .None },
+        .Branch => {
+            if pin == 0u8 {
+                .Some(.Bool)
+            } else if pin < 3u8 {
+                .Some(.Float)
+            } else {
+                .None
+            }
+        },
+        .SetVar { slot: _ }
+        | .SetPosY
+        | .PlaySfx { sfx_id: _ }
+        | .EmitSignal { signal_id: _ }
+        | .LogValue { code: _ } => {
+            if pin == 0u8 {
+                .Some(.Float)
+            } else if pin == 1u8 {
+                .Some(.Bool)
+            } else {
+                .None
+            }
+        },
+        .ApplyImpulse => {
+            if pin < 3u8 {
+                .Some(.Float)
+            } else if pin == 3u8 {
+                .Some(.Bool)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn types_compatible(src: BpPinType, dst: BpPinType) -> bool {
+    match dst {
+        .Void => false,
+        .Bool => src == .Bool,
+        .Float => src == .Float || src == .Int,
+        .Int => src == .Int,
+    }
+}
+
+priv fn node_reg(node_idx: u64, kind: BpNodeKind, pin: u8) -> u16 {
+    if is_event_node(kind) {
+        if pin == 1u8 { REG_DT } else { REG_ELAPSED }
+    } else {
+        (FIRST_USER_REG.to_u64() + node_idx).to_u16()
+    }
+}
+
+priv fn wire_src_reg(
+    graph: BlueprintGraph,
+    src_wire_nodes: [u64],
+    src_wire_pins: [u8],
+    slot: u64,
+    fallback_reg: u16,
+) -> u16 {
+    let src_idx = src_wire_nodes[slot]
+    if src_idx == NO_SRC {
+        fallback_reg
+    } else {
+        node_reg(src_idx, graph.nodes[src_idx].kind, src_wire_pins[slot])
+    }
+}
+
+/// Validates a `BlueprintGraph` (IDs, wires, types, DAG acyclicity) and compiles deterministic register bytecode.
+pub fn compile_blueprint(graph: BlueprintGraph) -> BpProgram fails { ScriptError } {
+    let n = graph.nodes.len()
+    if n > MAX_BP_NODES {
+        fail ScriptError.new(.InvalidGraph, "blueprint exceeds max node limit")
+    }
+    if graph.var_count > MAX_BP_VARS {
+        fail ScriptError.new(.InvalidGraph, "blueprint exceeds max variable limit")
+    }
+
+    let id_to_idx: Map<u32, u64> = Map.with_capacity(n)
+    for i in 0..n {
+        let node = graph.nodes[i]
+        if id_to_idx.contains(node.id) {
+            fail ScriptError.new(.InvalidGraph, "duplicate blueprint node id")
+        }
+        match node.kind {
+            .GetVar { slot } | .SetVar { slot } => {
+                if slot >= graph.var_count {
+                    fail ScriptError.new(.InvalidGraph, "blueprint variable slot out of bounds")
+                }
+            },
+            _ => (),
+        }
+        id_to_idx.insert(node.id, i)
+    }
+
+    let pin_slots = n * MAX_PINS_PER_NODE
+    let src_wire_nodes: Vec<u64> = Vec.with_capacity(pin_slots)
+    let src_wire_pins: Vec<u8> = Vec.with_capacity(pin_slots)
+    for _ in 0..pin_slots {
+        src_wire_nodes.push(NO_SRC)
+        src_wire_pins.push(0u8)
+    }
+
+    let indegree: Vec<u32> = Vec.with_capacity(n)
+    let adj_offsets: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        indegree.push(0u32)
+        adj_offsets.push(Vec.new())
+    }
+
+    let wlen = graph.wires.len()
+    for wi in 0..wlen {
+        let w = graph.wires[wi]
+        let from_idx = match id_to_idx.get_view(w.from_node) {
+            .Some(v) => v,
+            .None => fail ScriptError.new(.InvalidWire, "wire source node does not exist"),
+        }
+        let to_idx = match id_to_idx.get_view(w.to_node) {
+            .Some(v) => v,
+            .None => fail ScriptError.new(.InvalidWire, "wire destination node does not exist"),
+        }
+        if from_idx == to_idx {
+            fail ScriptError.new(.CycleDetected, "blueprint wire forms a self-cycle")
+        }
+        let from_kind = graph.nodes[from_idx].kind
+        let to_kind = graph.nodes[to_idx].kind
+        let out_max = max_output_pins(from_kind)
+        if out_max == 0u8 || w.from_pin >= out_max {
+            fail ScriptError.new(.InvalidWire, "wire source pin out of range")
+        }
+        let in_max = input_pin_count(to_kind)
+        if w.to_pin >= in_max {
+            fail ScriptError.new(.InvalidWire, "wire destination pin out of range")
+        }
+        let slot = to_idx * MAX_PINS_PER_NODE + w.to_pin.to_u64()
+        if src_wire_nodes[slot] != NO_SRC {
+            fail ScriptError.new(.InvalidWire, "blueprint input pin already driven")
+        }
+        src_wire_nodes[slot] = from_idx
+        src_wire_pins[slot] = w.from_pin
+        indegree[to_idx] = indegree[to_idx] + 1u32
+        adj_offsets[from_idx].push(to_idx)
+    }
+
+    // Kahn's topological sort with deterministic ascending node-ID tie breaking.
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        visited.push(false)
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    while order.len() < n {
+        let best_idx = NO_SRC
+        let best_id = 0xFFFF_FFFFu32
+        for i in 0..n {
+            if !visited[i] && indegree[i] == 0u32 {
+                let nid = graph.nodes[i].id
+                if best_idx == NO_SRC || nid < best_id {
+                    best_idx = i
+                    best_id = nid
+                }
+            }
+        }
+        if best_idx == NO_SRC {
+            fail ScriptError.new(.CycleDetected, "blueprint graph contains a cycle")
+        }
+        visited[best_idx] = true
+        order.push(best_idx)
+        let outs_len = adj_offsets[best_idx].len()
+        for oi in 0..outs_len {
+            let nxt = adj_offsets[best_idx][oi]
+            indegree[nxt] = indegree[nxt] - 1u32
+        }
+    }
+
+    // Infer whether each Branch node outputs a selected Float value or a pure Bool gate.
+    let branch_is_value: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base = i * MAX_PINS_PER_NODE
+        let has_val = src_wire_nodes[base + 1u64] != NO_SRC || src_wire_nodes[base + 2u64] != NO_SRC
+        branch_is_value.push(has_val)
+    }
+
+    // Validate wire types now that Branch value/gate roles are known.
+    for wi in 0..wlen {
+        let w = graph.wires[wi]
+        let from_idx = id_to_idx.get_view(w.from_node) ?? 0u64
+        let to_idx = id_to_idx.get_view(w.to_node) ?? 0u64
+        let src_ty = output_pin_type(graph.nodes[from_idx].kind, w.from_pin, branch_is_value[from_idx])
+        let dst_ty = match input_pin_type(graph.nodes[to_idx].kind, w.to_pin) {
+            .Some(t) => t,
+            .None => fail ScriptError.new(.InvalidWire, "wire destination pin invalid"),
+        }
+        if !types_compatible(src_ty, dst_ty) {
+            fail ScriptError.new(.TypeMismatch, "incompatible blueprint wire pin types")
+        }
+    }
+
+    let code: Vec<BpInstr> = Vec.with_capacity(n * 2u64 + 1u64)
+    for oi in 0..n {
+        let idx = order[oi]
+        let node = graph.nodes[idx]
+        let dst = node_reg(idx, node.kind, 0u8)
+        let base = idx * MAX_PINS_PER_NODE
+        let p0 = wire_src_reg(graph, src_wire_nodes.view_of(), src_wire_pins.view_of(), base, REG_ZERO)
+        let p1 = wire_src_reg(graph, src_wire_nodes.view_of(), src_wire_pins.view_of(), base + 1u64, REG_ZERO)
+        let p2 = wire_src_reg(graph, src_wire_nodes.view_of(), src_wire_pins.view_of(), base + 2u64, REG_ZERO)
+        let p3 = wire_src_reg(graph, src_wire_nodes.view_of(), src_wire_pins.view_of(), base + 3u64, REG_ONE)
+
+        if is_action_node(node.kind) {
+            let gate_pin = match node.kind {
+                .ApplyImpulse => 3u64,
+                _ => 1u64,
+            }
+            if src_wire_nodes[base + gate_pin] != NO_SRC {
+                let gate_reg = if gate_pin == 3u64 { p3 } else { p1 }
+                let skip_target = code.len().to_u32() + 2u32
+                code.push(BpInstr.new(.JumpIfZero, 0u16, gate_reg, 0u16, 0u16, 0.0, skip_target))
+            }
+        }
+
+        match node.kind {
+            .OnStart | .OnTick | .OnCollision => (),
+            .ConstFloat { value } =>
+                code.push(BpInstr.new(.LoadConst, dst, 0u16, 0u16, 0u16, sanitize_f32(value), 0u32)),
+            .ConstInt { value } =>
+                code.push(BpInstr.new(.LoadConst, dst, 0u16, 0u16, 0u16, value.to_f32(), 0u32)),
+            .ConstBool { value } => {
+                let fv = if value { 1.0 } else { 0.0 }
+                code.push(BpInstr.new(.LoadConst, dst, 0u16, 0u16, 0u16, fv, 0u32))
+            },
+            .Add => code.push(BpInstr.new(.Add, dst, p0, p1, 0u16, 0.0, 0u32)),
+            .Sub => code.push(BpInstr.new(.Sub, dst, p0, p1, 0u16, 0.0, 0u32)),
+            .Mul => code.push(BpInstr.new(.Mul, dst, p0, p1, 0u16, 0.0, 0u32)),
+            .Div => code.push(BpInstr.new(.Div, dst, p0, p1, 0u16, 0.0, 0u32)),
+            .Sin => code.push(BpInstr.new(.Sin, dst, p0, 0u16, 0u16, 0.0, 0u32)),
+            .Cos => code.push(BpInstr.new(.Cos, dst, p0, 0u16, 0u16, 0.0, 0u32)),
+            .Lerp => code.push(BpInstr.new(.Lerp, dst, p0, p1, p2, 0.0, 0u32)),
+            .Clamp => code.push(BpInstr.new(.Clamp, dst, p0, p1, p2, 0.0, 0u32)),
+            .CompareGt => code.push(BpInstr.new(.CompareGt, dst, p0, p1, 0u16, 0.0, 0u32)),
+            .CompareLt => code.push(BpInstr.new(.CompareLt, dst, p0, p1, 0u16, 0.0, 0u32)),
+            .Branch => {
+                let tv = if src_wire_nodes[base + 1u64] != NO_SRC { p1 } else { REG_ONE }
+                let fv = if src_wire_nodes[base + 2u64] != NO_SRC { p2 } else { REG_ZERO }
+                code.push(BpInstr.new(.Select, dst, p0, tv, fv, 0.0, 0u32))
+            },
+            .GetVar { slot } =>
+                code.push(BpInstr.new(.LoadVar, dst, 0u16, 0u16, 0u16, 0.0, slot)),
+            .SetVar { slot } =>
+                code.push(BpInstr.new(.StoreVar, 0u16, p0, 0u16, 0u16, 0.0, slot)),
+            .SetPosY =>
+                code.push(BpInstr.new(.EmitSetPosY, 0u16, p0, 0u16, 0u16, 0.0, 0u32)),
+            .ApplyImpulse =>
+                code.push(BpInstr.new(.EmitApplyImpulse, 0u16, p0, p1, p2, 0.0, 0u32)),
+            .PlaySfx { sfx_id } =>
+                code.push(BpInstr.new(.EmitPlaySfx, 0u16, p0, 0u16, 0u16, 0.0, sfx_id)),
+            .EmitSignal { signal_id } =>
+                code.push(BpInstr.new(.EmitSignal, 0u16, p0, 0u16, 0u16, 0.0, signal_id)),
+            .LogValue { code: log_code } =>
+                code.push(BpInstr.new(.EmitLogValue, 0u16, p0, 0u16, 0u16, 0.0, log_code)),
+        }
+    }
+
+    code.push(BpInstr.new(.Halt, 0u16, 0u16, 0u16, 0u16, 0.0, 0u32))
+    let total_regs = FIRST_USER_REG.to_u32() + n.to_u32()
+    BpProgram {
+        name: graph.name.clone(),
+        code,
+        reg_count: total_regs,
+        var_count: graph.var_count,
+    }
+}
+
+/// Allocates a `BpVm` with pre-sized register, variable, and command buffers for zero-alloc ticks.
+pub fn BpVm.new(max_regs: u64, max_vars: u64, max_cmds: u64, step_budget: u32) -> BpVm {
+    let reg_cap = if max_regs < FIRST_USER_REG.to_u64() { FIRST_USER_REG.to_u64() } else { max_regs }
+    let regs: Vec<f32> = Vec.with_capacity(reg_cap)
+    for _ in 0..reg_cap {
+        regs.push(0.0)
+    }
+    let vars: Vec<f32> = Vec.with_capacity(max_vars)
+    for _ in 0..max_vars {
+        vars.push(0.0)
+    }
+    let commands: Vec<ScriptCommand> = Vec.with_capacity(max_cmds)
+    BpVm {
+        regs,
+        vars,
+        commands,
+        cmd_limit: max_cmds,
+        step_budget,
+        last_steps: 0u32,
+    }
+}
+
+/// Returns the number of commands recorded during the most recent `exec_tick`.
+pub fn BpVm.command_count(vm: BpVm) -> u64 {
+    vm.commands.len()
+}
+
+/// Returns a read-only borrowed view of the recorded command at `idx`.
+pub fn BpVm.command_view(vm: BpVm, idx: u64) -> Option<view ScriptCommand> {
+    vm.commands.get_view(idx)
+}
+
+/// Executes one Blueprint tick with zero heap allocations, enforcing `vm.step_budget`.
+pub fn BpVm.exec_tick(
+    mut vm: BpVm,
+    program: BpProgram,
+    dt: f32,
+    elapsed: f32,
+    entity_id: u32,
+) fails { ScriptError } {
+    if program.reg_count.to_u64() > vm.regs.len() {
+        fail ScriptError.new(.InvalidGraph, "blueprint register count exceeds VM bank")
+    }
+    if program.var_count.to_u64() > vm.vars.len() {
+        fail ScriptError.new(.InvalidGraph, "blueprint variable count exceeds VM bank")
+    }
+
+    vm.commands.clear()
+    vm.last_steps = 0u32
+    vm.regs[REG_ELAPSED.to_u64()] = sanitize_f32(elapsed)
+    vm.regs[REG_DT.to_u64()] = sanitize_f32(dt)
+    vm.regs[REG_ZERO.to_u64()] = 0.0
+    vm.regs[REG_ONE.to_u64()] = 1.0
+
+    let code_len = program.code.len()
+    let pc: u64 = 0u64
+    let steps: u32 = 0u32
+    while pc < code_len {
+        if steps >= vm.step_budget {
+            vm.last_steps = steps
+            fail ScriptError.new(.StepBudgetExceeded, "blueprint step budget exceeded")
+        }
+        steps = steps + 1u32
+        let instr = program.code[pc]
+        let next_pc = pc + 1u64
+        match instr.op {
+            .LoadElapsed => vm.regs[instr.dst.to_u64()] = sanitize_f32(elapsed),
+            .LoadDt => vm.regs[instr.dst.to_u64()] = sanitize_f32(dt),
+            .LoadConst => vm.regs[instr.dst.to_u64()] = sanitize_f32(instr.imm_f32),
+            .LoadVar => {
+                let slot = instr.imm_u32.to_u64()
+                if slot >= vm.vars.len() {
+                    vm.last_steps = steps
+                    fail ScriptError.new(.InvalidGraph, "variable load out of bounds")
+                }
+                vm.regs[instr.dst.to_u64()] = sanitize_f32(vm.vars[slot])
+            },
+            .StoreVar => {
+                let slot = instr.imm_u32.to_u64()
+                if slot >= vm.vars.len() {
+                    vm.last_steps = steps
+                    fail ScriptError.new(.InvalidGraph, "variable store out of bounds")
+                }
+                vm.vars[slot] = sanitize_f32(vm.regs[instr.a.to_u64()])
+            },
+            .Add => vm.regs[instr.dst.to_u64()] = sanitize_f32(vm.regs[instr.a.to_u64()] + vm.regs[instr.b.to_u64()]),
+            .Sub => vm.regs[instr.dst.to_u64()] = sanitize_f32(vm.regs[instr.a.to_u64()] - vm.regs[instr.b.to_u64()]),
+            .Mul => vm.regs[instr.dst.to_u64()] = sanitize_f32(vm.regs[instr.a.to_u64()] * vm.regs[instr.b.to_u64()]),
+            .Div => {
+                let denom = vm.regs[instr.b.to_u64()]
+                let val = if denom == 0.0 || !std.f32.is_finite(denom) {
+                    0.0
+                } else {
+                    vm.regs[instr.a.to_u64()] / denom
+                }
+                vm.regs[instr.dst.to_u64()] = sanitize_f32(val)
+            },
+            .Sin => vm.regs[instr.dst.to_u64()] = sanitize_f32(std.f32.sin(vm.regs[instr.a.to_u64()])),
+            .Cos => vm.regs[instr.dst.to_u64()] = sanitize_f32(std.f32.cos(vm.regs[instr.a.to_u64()])),
+            .Lerp => {
+                let av = vm.regs[instr.a.to_u64()]
+                let bv = vm.regs[instr.b.to_u64()]
+                let tv = vm.regs[instr.c.to_u64()]
+                vm.regs[instr.dst.to_u64()] = sanitize_f32(av + (bv - av) * tv)
+            },
+            .Clamp => {
+                let x = vm.regs[instr.a.to_u64()]
+                let lo = vm.regs[instr.b.to_u64()]
+                let hi = vm.regs[instr.c.to_u64()]
+                vm.regs[instr.dst.to_u64()] = clamp_f32(x, lo, hi)
+            },
+            .CompareGt => {
+                let cond = vm.regs[instr.a.to_u64()] > vm.regs[instr.b.to_u64()]
+                vm.regs[instr.dst.to_u64()] = if cond { 1.0 } else { 0.0 }
+            },
+            .CompareLt => {
+                let cond = vm.regs[instr.a.to_u64()] < vm.regs[instr.b.to_u64()]
+                vm.regs[instr.dst.to_u64()] = if cond { 1.0 } else { 0.0 }
+            },
+            .Select => {
+                let cond = vm.regs[instr.a.to_u64()] > 0.5
+                vm.regs[instr.dst.to_u64()] = if cond {
+                    vm.regs[instr.b.to_u64()]
+                } else {
+                    vm.regs[instr.c.to_u64()]
+                }
+            },
+            .JumpIfZero => {
+                if vm.regs[instr.a.to_u64()] <= 0.5 {
+                    let target = instr.imm_u32.to_u64()
+                    if target > code_len {
+                        vm.last_steps = steps
+                        fail ScriptError.new(.InvalidGraph, "jump target out of bounds")
+                    }
+                    next_pc = target
+                }
+            },
+            .Jump => {
+                let target = instr.imm_u32.to_u64()
+                if target > code_len {
+                    vm.last_steps = steps
+                    fail ScriptError.new(.InvalidGraph, "jump target out of bounds")
+                }
+                next_pc = target
+            },
+            .EmitSetPosY => {
+                if vm.commands.len() < vm.cmd_limit {
+                    vm.commands.push(.SetPosY {
+                        entity_id,
+                        y: sanitize_f32(vm.regs[instr.a.to_u64()]),
+                    })
+                }
+            },
+            .EmitApplyImpulse => {
+                if vm.commands.len() < vm.cmd_limit {
+                    vm.commands.push(.ApplyImpulse {
+                        entity_id,
+                        ix: sanitize_f32(vm.regs[instr.a.to_u64()]),
+                        iy: sanitize_f32(vm.regs[instr.b.to_u64()]),
+                        iz: sanitize_f32(vm.regs[instr.c.to_u64()]),
+                    })
+                }
+            },
+            .EmitPlaySfx => {
+                if vm.commands.len() < vm.cmd_limit {
+                    vm.commands.push(.PlaySfx {
+                        sfx_id: instr.imm_u32,
+                        gain: sanitize_f32(vm.regs[instr.a.to_u64()]),
+                    })
+                }
+            },
+            .EmitSignal => {
+                if vm.commands.len() < vm.cmd_limit {
+                    vm.commands.push(.EmitSignal {
+                        signal_id: instr.imm_u32,
+                        value: sanitize_f32(vm.regs[instr.a.to_u64()]),
+                    })
+                }
+            },
+            .EmitLogValue => {
+                if vm.commands.len() < vm.cmd_limit {
+                    vm.commands.push(.LogValue {
+                        code: instr.imm_u32,
+                        value: sanitize_f32(vm.regs[instr.a.to_u64()]),
+                    })
+                }
+            },
+            .Halt => {
+                vm.last_steps = steps
+                return
+            },
+        }
+        pc = next_pc
+    }
+    vm.last_steps = steps
+}

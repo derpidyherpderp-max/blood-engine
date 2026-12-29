@@ -4,14 +4,20 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -24,8 +30,9 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "ole32.lib")
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 12 M2 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 14 M3 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -38,6 +45,8 @@ static_assert(sizeof(EditorUiState) == 144 && alignof(EditorUiState) == 8, "Edit
 static_assert(sizeof(HierarchyItem) == 48 && alignof(HierarchyItem) == 4, "HierarchyItem ABI mismatch");
 static_assert(sizeof(AssetEntry) == 80 && alignof(AssetEntry) == 4, "AssetEntry ABI mismatch");
 static_assert(sizeof(ConsoleEntry) == 132 && alignof(ConsoleEntry) == 1, "ConsoleEntry ABI mismatch");
+static_assert(sizeof(AudioMixerState) == 96 && alignof(AudioMixerState) == 4, "AudioMixerState ABI mismatch");
+static_assert(sizeof(ScriptStudioState) == 64 && alignof(ScriptStudioState) == 4, "ScriptStudioState ABI mismatch");
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -49,8 +58,15 @@ constexpr uint32_t kMaxLights = 64u;
 constexpr uint32_t kMaxSprites = 4096u;
 constexpr uint32_t kMaxLights2D = 64u;
 constexpr UINT kSrvHeapCapacity = 4096u;
-constexpr UINT kRtvCount = kFramesInFlight + 1u; // 3 swapchain backbuffers + 1 R32_UINT pick target
+// RTV heap: [0..2] swapchain backbuffers, [3] RT3 pick/entity_id, [4..6] Deferred G-Buffer RT0..RT2.
+constexpr UINT kRtvCount = kFramesInFlight + 4u;
 constexpr UINT kPickRtvIndex = kFramesInFlight;
+constexpr UINT kGBuf0RtvIndex = kFramesInFlight + 1u;
+constexpr UINT kGBuf1RtvIndex = kFramesInFlight + 2u;
+constexpr UINT kGBuf2RtvIndex = kFramesInFlight + 3u;
+// Permanently reserved contiguous SRV slots [0..4] for Deferred Lighting (t5..t9).
+constexpr UINT kGBufSrvBase = 0u;
+constexpr UINT kGBufSrvCount = 5u;
 constexpr uint32_t kNoEntityId = 0xFFFFFFFFu;
 constexpr UINT kFrameCbAlignedBytes = 256u;
 
@@ -136,6 +152,7 @@ struct PendingTexUpload {
 
 struct RetiredResource {
     ID3D12Resource* res = nullptr;
+    uint32_t srv_index = UINT32_MAX;
     uint64_t fence_value = 0u;
 };
 
@@ -196,7 +213,7 @@ struct GpuRenderInstance {
     uint   tex_id;
     uint   material_id;
     uint   flags;
-    uint   pad0;
+    float  uv_scale;
 };
 
 struct GpuLightRec {
@@ -422,9 +439,11 @@ PSOut PSMain(PSIn p) {
 
     float3 albedo = saturate(inst.albedo);
     if (g_has_tex != 0u) {
+        float uv_s = (inst.uv_scale > 0.0) ? inst.uv_scale : 1.0;
+        float2 scaled_uv = p.uv * uv_s;
         float4 texel = (g_use_clamp != 0u)
-            ? g_albedo_tex.SampleLevel(g_samp_clamp, p.uv, 0.0)
-            : g_albedo_tex.SampleLevel(g_samp_wrap, p.uv, 0.0);
+            ? g_albedo_tex.SampleLevel(g_samp_clamp, scaled_uv, 0.0)
+            : g_albedo_tex.SampleLevel(g_samp_wrap, scaled_uv, 0.0);
         albedo *= SrgbToLinear(texel.rgb);
     }
 
@@ -502,6 +521,512 @@ PSOut PSMain(PSIn p) {
     float exp_val = clamp(exposure, 0.05, 16.0);
     out_val.color = float4(LinearToSrgb(AcesFilmic(color * exp_val)), 1.0);
     return out_val;
+}
+)";
+
+// Deferred Geometry Pass (MRT: RT0=Albedo+Metallic, RT1=WorldNormal+Roughness, RT2=WorldPos+Emissive, RT3=EntityId).
+const char* kDeferredGBufferShaderSrc = R"(
+cbuffer FrameCB : register(b0) {
+    float4 vp_c0;
+    float4 vp_c1;
+    float4 vp_c2;
+    float4 vp_c3;
+    float4 ivp_c0;
+    float4 ivp_c1;
+    float4 ivp_c2;
+    float4 ivp_c3;
+    float3 eye_pos;
+    float  near_z;
+    float3 sun_dir;
+    float  sun_intensity;
+    uint   render_path;
+    uint   shading_mode;
+    uint   post_flags;
+    float  bloom_threshold;
+    float  bloom_intensity;
+    float  exposure;
+    float  ssao_radius;
+    float  ssao_strength;
+    float  fog_density;
+    float3 fog_color;
+    uint   selected_entity_id;
+    uint   light_count;
+    uint   light2d_count;
+    float  viewport_w;
+    float  viewport_h;
+    float  cb_pad0;
+    float  cb_pad1;
+    float  cb_pad2;
+};
+
+struct GpuRenderInstance {
+    float4 model_c0;
+    float4 model_c1;
+    float4 model_c2;
+    float4 model_c3;
+    float3 albedo;
+    float  metallic;
+    float  roughness;
+    float  emissive;
+    uint   mesh_id;
+    uint   entity_id;
+    uint   tex_id;
+    uint   material_id;
+    uint   flags;
+    float  uv_scale;
+};
+
+StructuredBuffer<GpuRenderInstance> g_instances : register(t0);
+Texture2D<float4>                   g_albedo_tex : register(t2);
+SamplerState                        g_samp_wrap  : register(s0);
+SamplerState                        g_samp_clamp : register(s1);
+
+cbuffer DrawCB : register(b1) {
+    uint g_instance_index;
+    uint g_has_tex;
+    uint g_use_clamp;
+    uint g_draw_pad;
+};
+
+struct VSIn {
+    float3 pos  : POSITION;
+    float3 norm : NORMAL;
+    float2 uv   : TEXCOORD0;
+};
+
+struct PSIn {
+    float4 pos       : SV_POSITION;
+    float3 world_pos : TEXCOORD0;
+    float3 world_n   : TEXCOORD1;
+    float2 uv        : TEXCOORD2;
+    nointerpolation uint inst_index : TEXCOORD3;
+};
+
+struct PSGBufferOut {
+    float4 rt0_albedo_metal : SV_TARGET0;
+    float4 rt1_norm_rough   : SV_TARGET1;
+    float4 rt2_pos_emissive : SV_TARGET2;
+    uint   rt3_pick_id      : SV_TARGET3;
+};
+
+float3 SrgbToLinear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 1e-6), 2.4);
+    return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 LinearToSrgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+PSIn VSGBuffer(VSIn v) {
+    GpuRenderInstance inst = g_instances[g_instance_index];
+    float4 world_pos = inst.model_c0 * v.pos.x
+                     + inst.model_c1 * v.pos.y
+                     + inst.model_c2 * v.pos.z
+                     + inst.model_c3;
+    float3 c0 = inst.model_c0.xyz;
+    float3 c1 = inst.model_c1.xyz;
+    float3 c2 = inst.model_c2.xyz;
+    float3 cof0 = cross(c1, c2);
+    float3 cof1 = cross(c2, c0);
+    float3 cof2 = cross(c0, c1);
+    float det = dot(c0, cof0);
+    float sign_det = (det < 0.0) ? -1.0 : 1.0;
+    float3 world_n = (abs(det) > 1e-9)
+        ? (cof0 * v.norm.x + cof1 * v.norm.y + cof2 * v.norm.z) * sign_det
+        : (c0 * v.norm.x + c1 * v.norm.y + c2 * v.norm.z);
+
+    PSIn o;
+    o.pos = vp_c0 * world_pos.x
+          + vp_c1 * world_pos.y
+          + vp_c2 * world_pos.z
+          + vp_c3 * world_pos.w;
+    o.world_pos = world_pos.xyz;
+    o.world_n = world_n;
+    o.uv = v.uv;
+    o.inst_index = g_instance_index;
+    return o;
+}
+
+PSGBufferOut PSGBuffer(PSIn p) {
+    GpuRenderInstance inst = g_instances[p.inst_index];
+    float3 albedo = saturate(inst.albedo);
+    if (g_has_tex != 0u) {
+        float uv_s = (inst.uv_scale > 0.0) ? inst.uv_scale : 1.0;
+        float2 scaled_uv = p.uv * uv_s;
+        float4 texel = (g_use_clamp != 0u)
+            ? g_albedo_tex.SampleLevel(g_samp_clamp, scaled_uv, 0.0)
+            : g_albedo_tex.SampleLevel(g_samp_wrap, scaled_uv, 0.0);
+        albedo *= SrgbToLinear(texel.rgb);
+    }
+
+    float3 v = eye_pos - p.world_pos;
+    float v_len = length(v);
+    v = (v_len > 1e-5) ? (v / v_len) : float3(0.0, 0.0, 1.0);
+    float3 n = (dot(p.world_n, p.world_n) > 1e-8) ? normalize(p.world_n) : float3(0.0, 1.0, 0.0);
+    if (dot(n, v) < 0.0) n = -n;
+
+    PSGBufferOut o;
+    o.rt0_albedo_metal = float4(LinearToSrgb(albedo), saturate(inst.metallic));
+    o.rt1_norm_rough   = float4(n, clamp(inst.roughness, 0.045, 1.0));
+    o.rt2_pos_emissive = float4(p.world_pos, max(inst.emissive, 0.0));
+    o.rt3_pick_id      = (inst.entity_id == 0xFFFFFFFFu) ? 0u : (inst.entity_id + 1u);
+    return o;
+}
+)";
+
+// Deferred Fullscreen Lighting + SSAO + ACES Filmic resolve pass.
+const char* kDeferredLightingShaderSrc = R"(
+static const float PI = 3.14159265359;
+static const uint MAX_LIGHTS = 64u;
+static const uint POST_FLAG_IBL = 2u;
+static const uint POST_FLAG_SSAO = 4u;
+static const uint POST_FLAG_BLOOM = 8u;
+static const uint CLUSTER_X = 16u;
+static const uint CLUSTER_Y = 9u;
+static const uint CLUSTER_Z = 24u;
+
+cbuffer FrameCB : register(b0) {
+    float4 vp_c0;
+    float4 vp_c1;
+    float4 vp_c2;
+    float4 vp_c3;
+    float4 ivp_c0;
+    float4 ivp_c1;
+    float4 ivp_c2;
+    float4 ivp_c3;
+    float3 eye_pos;
+    float  near_z;
+    float3 sun_dir;
+    float  sun_intensity;
+    uint   render_path;
+    uint   shading_mode;
+    uint   post_flags;
+    float  bloom_threshold;
+    float  bloom_intensity;
+    float  exposure;
+    float  ssao_radius;
+    float  ssao_strength;
+    float  fog_density;
+    float3 fog_color;
+    uint   selected_entity_id;
+    uint   light_count;
+    uint   light2d_count;
+    float  viewport_w;
+    float  viewport_h;
+    float  cb_pad0;
+    float  cb_pad1;
+    float  cb_pad2;
+};
+
+struct GpuLightRec {
+    float3 pos;
+    float  range;
+    float3 color;
+    float  intensity;
+    float3 dir;
+    uint   kind;
+};
+
+StructuredBuffer<GpuLightRec> g_lights    : register(t1);
+Texture2D<float4>             g_gbuf_rt0  : register(t5);
+Texture2D<float4>             g_gbuf_rt1  : register(t6);
+Texture2D<float4>             g_gbuf_rt2  : register(t7);
+Texture2D<float>              g_depth_tex : register(t8);
+Texture2D<uint>               g_pick_tex  : register(t9);
+
+struct VSFsOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSFsOut VSFullscreen(uint vid : SV_VertexID) {
+    float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+    VSFsOut o;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+float3 SrgbToLinear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 1e-6), 2.4);
+    return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 LinearToSrgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float3 AcesFilmic(float3 c) {
+    c = max(c, 0.0);
+    return saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
+}
+
+float3 FresnelSchlick(float cos_theta, float3 f0) {
+    float om = saturate(1.0 - cos_theta);
+    float om2 = om * om;
+    return f0 + (1.0 - f0) * (om2 * om2 * om);
+}
+
+float3 FresnelSchlickRoughness(float cos_theta, float3 f0, float roughness) {
+    float om = saturate(1.0 - cos_theta);
+    float om2 = om * om;
+    float3 max_f = max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), f0);
+    return f0 + (max_f - f0) * (om2 * om2 * om);
+}
+
+float DistributionGgx(float ndoth, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float GeometrySchlickGgx(float ndotx, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) * 0.125;
+    return ndotx / max(ndotx * (1.0 - k) + k, 1e-6);
+}
+
+float3 EvalDirectLight(float3 n, float3 v, float3 l, float3 light_col,
+                       float3 albedo, float metallic, float roughness, float3 f0) {
+    float ndotl = max(dot(n, l), 0.0);
+    if (ndotl <= 0.0) return float3(0.0, 0.0, 0.0);
+    float ndotv = max(dot(n, v), 1e-4);
+    float3 h = normalize(v + l);
+    float ndoth = max(dot(n, h), 0.0);
+    float vdoth = max(dot(v, h), 0.0);
+    float ndf = DistributionGgx(ndoth, roughness);
+    float g = GeometrySchlickGgx(ndotv, roughness) * GeometrySchlickGgx(ndotl, roughness);
+    float3 f = FresnelSchlick(vdoth, f0);
+    float3 spec = (ndf * g * f) / max(4.0 * ndotv * ndotl, 1e-4);
+    float3 kd = (1.0 - f) * (1.0 - metallic);
+    return (kd * albedo / PI + spec) * light_col * ndotl;
+}
+
+float3 EvalStudioEnv(float3 r, float roughness) {
+    float3 ground_col = float3(0.055, 0.062, 0.088);
+    float3 horizon_col = float3(0.26, 0.31, 0.42);
+    float3 zenith_col = float3(0.18, 0.25, 0.44);
+    float3 env = (r.y >= 0.0)
+        ? lerp(horizon_col, zenith_col, saturate(r.y))
+        : lerp(horizon_col, ground_col, saturate(-r.y * 1.4));
+    float gloss = saturate(1.0 - roughness);
+    float b1 = pow(max(dot(r, normalize(float3(0.42, 0.84, 0.34))), 1e-6), 4.0 + gloss * gloss * 48.0);
+    float b2 = pow(max(dot(r, normalize(float3(-0.70, 0.45, -0.55))), 1e-6), 3.0 + gloss * gloss * 28.0);
+    env += float3(1.85, 1.75, 1.55) * (b1 * (0.25 + 0.85 * gloss));
+    env += float3(0.62, 0.82, 1.25) * (b2 * (0.20 + 0.65 * gloss));
+    float3 blurry = lerp(ground_col, float3(0.28, 0.34, 0.48), saturate(r.y * 0.5 + 0.5));
+    return lerp(env, blurry, roughness * roughness * 0.85);
+}
+
+float3 ClusterHeat(uint count) {
+    if (count == 0u) return float3(0.18, 0.28, 0.56);
+    if (count == 1u) return float3(0.22, 0.62, 0.86);
+    if (count == 2u) return float3(0.28, 0.82, 0.62);
+    if (count == 3u) return float3(0.76, 0.90, 0.36);
+    if (count == 4u) return float3(0.98, 0.78, 0.30);
+    if (count == 5u) return float3(0.98, 0.46, 0.34);
+    return float3(0.92, 0.30, 0.74);
+}
+
+float ComputeSsao(int px, int py, float center_dist) {
+    static const int2 kOffsets[8] = {
+        int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+        int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+    };
+    float radius = clamp(ssao_radius, 0.05, 4.0);
+    float strength = clamp(ssao_strength, 0.0, 3.0);
+    if (strength <= 0.001) return 1.0;
+
+    int step_px = clamp((int)round(radius * 18.0 / max(center_dist * 0.30, 1.0)), 2, 10);
+    int max_x = max((int)viewport_w - 1, 0);
+    int max_y = max((int)viewport_h - 1, 0);
+    float max_delta = radius * 2.4;
+    float min_delta = 0.035;
+    float occ = 0.0;
+
+    [unroll]
+    for (int i = 0; i < 8; ++i) {
+        int sx = clamp(px + kOffsets[i].x * step_px, 0, max_x);
+        int sy = clamp(py + kOffsets[i].y * step_px, 0, max_y);
+        int3 sc = int3(sx, sy, 0);
+        if (g_depth_tex.Load(sc) <= 0.0) continue;
+        float ds = length(g_gbuf_rt2.Load(sc).xyz - eye_pos);
+        float delta = center_dist - ds;
+        if (delta > min_delta && delta < max_delta) {
+            float w = 1.0 - (delta / max_delta);
+            occ += w * w;
+        }
+    }
+    return clamp(1.0 - (occ * 0.125) * strength * 1.15, 0.32, 1.0);
+}
+
+float4 PSDeferredLight(VSFsOut p) : SV_TARGET0 {
+    int px = (int)p.pos.x;
+    int py = (int)p.pos.y;
+    int3 coord = int3(px, py, 0);
+    float depth = g_depth_tex.Load(coord);
+
+    if (depth <= 0.0) {
+        float v_sky = saturate(p.uv.y);
+        float3 zenith = float3(0.020, 0.026, 0.046);
+        float3 horizon = float3(0.078, 0.098, 0.148);
+        float3 nadir = float3(0.026, 0.030, 0.046);
+        float3 sky = (v_sky < 0.62)
+            ? lerp(zenith, horizon, pow(max(saturate(v_sky / 0.62), 1e-6), 1.35))
+            : lerp(horizon, nadir, pow(max(saturate((v_sky - 0.62) / 0.38), 1e-6), 0.90));
+        if (shading_mode == 3u) {
+            uint vw = max((uint)viewport_w, 1u);
+            uint vh = max((uint)viewport_h, 1u);
+            bool ch = (((uint)max(py, 0) * CLUSTER_Y) % vh) < CLUSTER_Y;
+            bool cv = (((uint)max(px, 0) * CLUSTER_X) % vw) < CLUSTER_X;
+            if (ch || cv) sky = lerp(sky, float3(0.18, 0.24, 0.36), 0.45);
+        }
+        float exp_sky = clamp(exposure, 0.05, 16.0);
+        return float4(LinearToSrgb((shading_mode == 0u) ? AcesFilmic(sky * exp_sky) : saturate(sky)), 1.0);
+    }
+
+    float4 rt0 = g_gbuf_rt0.Load(coord);
+    float4 rt1 = g_gbuf_rt1.Load(coord);
+    float4 rt2 = g_gbuf_rt2.Load(coord);
+    uint raw_pick = g_pick_tex.Load(coord);
+    uint entity_id = (raw_pick == 0u) ? 0xFFFFFFFFu : (raw_pick - 1u);
+
+    float3 albedo = SrgbToLinear(rt0.rgb);
+    float metallic = saturate(rt0.a);
+    float3 n = (dot(rt1.xyz, rt1.xyz) > 1e-8) ? normalize(rt1.xyz) : float3(0.0, 1.0, 0.0);
+    float roughness = clamp(rt1.a, 0.045, 1.0);
+    float3 world_pos = rt2.xyz;
+    float emissive = max(rt2.a, 0.0);
+
+    float3 to_eye = eye_pos - world_pos;
+    float dist_eye = length(to_eye);
+    float3 v = (dist_eye > 1e-5) ? (to_eye / dist_eye) : float3(0.0, 0.0, 1.0);
+    if (dot(n, v) < 0.0) n = -n;
+
+    if (shading_mode == 1u) {
+        return float4(saturate(n * 0.5 + 0.5), 1.0);
+    }
+    if (shading_mode == 2u) {
+        float3 wire_col = (entity_id != 0xFFFFFFFFu && entity_id == selected_entity_id)
+            ? float3(1.0, 0.78, 0.22)
+            : float3(0.24, 0.90, 1.0);
+        return float4(LinearToSrgb(wire_col), 1.0);
+    }
+
+    float sun_len = length(sun_dir);
+    float3 l_sun = (sun_len > 1e-5) ? (sun_dir / sun_len) : normalize(float3(0.52, 0.80, 0.42));
+
+    if (shading_mode == 3u) {
+        uint tile_x = min((uint)(max(p.pos.x, 0.0) * (float)CLUSTER_X / max(viewport_w, 1.0)), CLUSTER_X - 1u);
+        uint tile_y = min((uint)(max(p.pos.y, 0.0) * (float)CLUSTER_Y / max(viewport_h, 1.0)), CLUSTER_Y - 1u);
+        float nz = max(near_z, 0.05);
+        float log_t = saturate(log(max(max(dist_eye, 0.05) / nz, 1.0)) / log(60.0 / nz));
+        uint slice_z = min((uint)(log_t * (float)CLUSTER_Z), CLUSTER_Z - 1u);
+        uint local_lights = 0u;
+        uint n_lights = min(light_count, MAX_LIGHTS);
+        for (uint li = 0u; li < n_lights; ++li) {
+            GpuLightRec gl = g_lights[li];
+            if (gl.intensity <= 0.0) continue;
+            if (gl.kind == 0u) local_lights++;
+            else if (length(gl.pos - world_pos) <= max(gl.range, 0.1) * 1.15) local_lights++;
+        }
+        float checker = (((tile_x + tile_y + slice_z) & 1u) != 0u) ? 1.06 : 0.88;
+        float depth_tint = 0.72 + 0.36 * (1.0 - (float)slice_z / (float)CLUSTER_Z);
+        float ndl = 0.55 + 0.45 * max(dot(n, l_sun), 0.0);
+        float3 col_c = ClusterHeat(local_lights) * (checker * depth_tint * ndl);
+        uint next_tx = (uint)((max(p.pos.x, 0.0) + 1.0) * (float)CLUSTER_X / max(viewport_w, 1.0));
+        uint next_ty = (uint)((max(p.pos.y, 0.0) + 1.0) * (float)CLUSTER_Y / max(viewport_h, 1.0));
+        if (next_tx != tile_x || next_ty != tile_y) {
+            col_c = lerp(col_c, float3(0.96, 0.98, 1.0), 0.55);
+        }
+        return float4(LinearToSrgb(saturate(col_c)), 1.0);
+    }
+
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 sun_col = float3(1.00, 0.96, 0.89) * max(sun_intensity, 0.0);
+    float3 color = EvalDirectLight(n, v, l_sun, sun_col, albedo, metallic, roughness, f0);
+    color += EvalDirectLight(n, v, normalize(float3(-0.65, 0.38, -0.58)),
+                             float3(0.34, 0.46, 0.74), albedo, metallic, roughness, f0);
+
+    uint n_lights = min(light_count, MAX_LIGHTS);
+    for (uint i = 0u; i < n_lights; ++i) {
+        GpuLightRec gl = g_lights[i];
+        if (gl.intensity <= 0.0) continue;
+        float3 lcol = max(gl.color, 0.0) * gl.intensity;
+        if (gl.kind == 0u) {
+            float dlen = length(gl.dir);
+            float3 ldir = (dlen > 1e-5) ? (gl.dir / dlen) : float3(0.0, 1.0, 0.0);
+            color += EvalDirectLight(n, v, ldir, lcol, albedo, metallic, roughness, f0);
+        } else {
+            float3 to_l = gl.pos - world_pos;
+            float dist_sq = dot(to_l, to_l);
+            float range = max(gl.range, 0.05);
+            if (dist_sq >= range * range) continue;
+            float dist = sqrt(dist_sq);
+            float ratio = dist / range;
+            float r2 = ratio * ratio;
+            float win = saturate(1.0 - r2 * r2);
+            float att = (win * win) / (1.0 + dist_sq * 0.35);
+            float3 ldir = (dist > 1e-5) ? (to_l / dist) : float3(0.0, 1.0, 0.0);
+            if (gl.kind == 2u) {
+                float slen = length(gl.dir);
+                float3 spot_fwd = (slen > 1e-5) ? (gl.dir / slen) : float3(0.0, -1.0, 0.0);
+                float cone = smoothstep(0.65, 0.90, dot(-ldir, spot_fwd));
+                if (cone <= 0.0) continue;
+                att *= cone;
+            }
+            color += EvalDirectLight(n, v, ldir, lcol * att, albedo, metallic, roughness, f0);
+        }
+    }
+
+    float ndotv = max(dot(n, v), 1e-4);
+    if ((post_flags & POST_FLAG_IBL) != 0u) {
+        float hemi = n.y * 0.5 + 0.5;
+        float3 hemi_col = lerp(float3(0.05, 0.055, 0.075), float3(0.22, 0.28, 0.42), hemi);
+        float3 f_env = FresnelSchlickRoughness(ndotv, f0, roughness);
+        float3 kd_env = (1.0 - f_env) * (1.0 - metallic);
+        float3 refl = reflect(-v, n);
+        float3 env_spec = EvalStudioEnv(refl, roughness) * f_env * (1.0 - roughness * 0.35);
+        color += (kd_env * albedo * hemi_col) * 0.85 + env_spec;
+    } else {
+        color += albedo * 0.08;
+    }
+
+    if (emissive > 0.0) {
+        float bloom_boost = ((post_flags & POST_FLAG_BLOOM) != 0u) ? (1.0 + max(bloom_intensity, 0.0) * 0.35) : 1.0;
+        color += albedo * (emissive * bloom_boost);
+    }
+
+    if (entity_id != 0xFFFFFFFFu && entity_id == selected_entity_id) {
+        float rim = pow(max(saturate(1.0 - ndotv), 1e-6), 2.2);
+        float3 sel_tint = float3(1.0, 0.72, 0.16);
+        color = lerp(color, color + sel_tint * 0.22, 0.35) + sel_tint * (rim * 1.10);
+    }
+
+    if ((post_flags & POST_FLAG_SSAO) != 0u) {
+        color *= ComputeSsao(px, py, dist_eye);
+    }
+
+    float fd = clamp(fog_density, 0.0, 2.0);
+    if (fd > 0.0) {
+        float fog_t = clamp(1.0 - exp(-fd * dist_eye), 0.0, 0.85);
+        color = lerp(color, clamp(fog_color, 0.0, 10.0), fog_t);
+    }
+
+    float exp_val = clamp(exposure, 0.05, 16.0);
+    return float4(LinearToSrgb(AcesFilmic(color * exp_val)), 1.0);
 }
 )";
 
@@ -726,6 +1251,9 @@ std::vector<uint32_t> g_srv_free_list;
 ID3D12Resource* g_backbuffers[kFramesInFlight] = {};
 ID3D12Resource* g_depth_buf = nullptr;
 ID3D12Resource* g_pick_buf = nullptr;
+ID3D12Resource* g_gbuf_rt0 = nullptr; // Albedo+Metallic (R8G8B8A8_UNORM)
+ID3D12Resource* g_gbuf_rt1 = nullptr; // WorldNormal+Roughness (R16G16B16A16_FLOAT)
+ID3D12Resource* g_gbuf_rt2 = nullptr; // WorldPos+Emissive (R16G16B16A16_FLOAT)
 FrameContext g_frames[kFramesInFlight] = {};
 UINT g_last_pick_frame = 0u;
 
@@ -738,6 +1266,11 @@ ID3D12RootSignature* g_root_sig_3d = nullptr;
 ID3D12PipelineState* g_pso_3d = nullptr;
 ID3D12PipelineState* g_pso_3d_wire = nullptr;
 
+ID3D12PipelineState* g_pso_gbuf = nullptr;
+ID3D12PipelineState* g_pso_gbuf_wire = nullptr;
+ID3D12RootSignature* g_root_sig_def_light = nullptr;
+ID3D12PipelineState* g_pso_def_light = nullptr;
+
 ID3D12RootSignature* g_root_sig_2d = nullptr;
 ID3D12PipelineState* g_pso_2d = nullptr;
 ID3D12PipelineState* g_pso_2d_add = nullptr;
@@ -748,6 +1281,150 @@ std::unordered_map<uint32_t, GpuTexture> g_textures;
 std::vector<PendingTexUpload> g_pending_tex_uploads;
 std::vector<RetiredResource> g_retired_resources;
 std::vector<size_t> g_sprite_order;
+
+// WASAPI 48 kHz stereo render thread + capture ring buffer fallback (131072 floats = 65536 stereo frames).
+constexpr size_t kAudioRingSamples = 131072u;
+constexpr size_t kAudioRingMask = kAudioRingSamples - 1u;
+static_assert((kAudioRingSamples & kAudioRingMask) == 0u, "kAudioRingSamples must be power of 2");
+
+std::mutex g_audio_mutex;
+std::vector<float> g_audio_capture_ring;
+size_t g_audio_cap_read_idx = 0u;
+size_t g_audio_cap_write_idx = 0u;
+size_t g_audio_cap_count = 0u;
+bool g_audio_initialized = false;
+
+std::vector<float> g_wasapi_ring;
+std::atomic<size_t> g_wasapi_read_pos{0u};
+std::atomic<size_t> g_wasapi_write_pos{0u};
+std::atomic<bool> g_wasapi_active{false};
+std::atomic<bool> g_audio_stop_flag{false};
+std::thread g_audio_thread;
+uint32_t g_audio_sample_rate = 0u;
+uint32_t g_audio_block_frames = 0u;
+
+// Win32 native plugin loader (16 slots, ABI version 3).
+constexpr int32_t kMaxPluginSlots = 16;
+constexpr uint32_t kExpectedPluginAbi = 3u;
+
+using PluginAbiVersionFn = uint32_t (*)(void);
+using PluginInitFn = uint64_t (*)(void);
+using PluginStepFn = int32_t (*)(uint64_t hot_handle, float dt, uint32_t entity_count, float* out_impulse_y);
+using PluginSnapshotSaveFn = int32_t (*)(uint64_t hot_handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written);
+using PluginSnapshotLoadFn = int32_t (*)(uint64_t hot_handle, const uint8_t* in_buf, size_t in_len);
+using PluginShutdownFn = int32_t (*)(uint64_t hot_handle);
+
+struct PluginSlot {
+    bool active = false;
+    HMODULE module = nullptr;
+    uint64_t hot_handle = 0u;
+    PluginAbiVersionFn fn_abi_version = nullptr;
+    PluginInitFn fn_init = nullptr;
+    PluginStepFn fn_step = nullptr;
+    PluginSnapshotSaveFn fn_snapshot_save = nullptr;
+    PluginSnapshotLoadFn fn_snapshot_load = nullptr;
+    PluginShutdownFn fn_shutdown = nullptr;
+};
+
+std::mutex g_plugin_mutex;
+std::array<PluginSlot, kMaxPluginSlots> g_plugin_slots = {};
+
+template <typename FnPtr>
+bool LoadPluginSymbol(HMODULE mod, const char* name, FnPtr& out_fn) {
+    static_assert(sizeof(FnPtr) == sizeof(FARPROC), "Function pointer size mismatch");
+    FARPROC proc = GetProcAddress(mod, name);
+    if (!proc) return false;
+    std::memcpy(&out_fn, &proc, sizeof(out_fn));
+    return out_fn != nullptr;
+}
+
+void WasapiRenderThreadMain(uint32_t sample_rate, uint32_t block_frames) {
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool did_co_init = (co_hr == S_OK || co_hr == S_FALSE);
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IMMDevice* device = nullptr;
+    IAudioClient* audio_client = nullptr;
+    IAudioRenderClient* render_client = nullptr;
+
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    if (SUCCEEDED(hr) && enumerator) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    }
+    if (SUCCEEDED(hr) && device) {
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(&audio_client));
+    }
+
+    WAVEFORMATEX wfx = {};
+    wfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    wfx.nChannels = 2u;
+    wfx.nSamplesPerSec = sample_rate;
+    wfx.wBitsPerSample = 32u;
+    wfx.nBlockAlign = static_cast<WORD>(wfx.nChannels * (wfx.wBitsPerSample / 8u));
+    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+    wfx.cbSize = 0u;
+
+    const REFERENCE_TIME hns_buffer_dur = 500000; // 50 ms
+    if (SUCCEEDED(hr) && audio_client) {
+        const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hns_buffer_dur, 0, &wfx, nullptr);
+    }
+
+    UINT32 buffer_frames = 0u;
+    if (SUCCEEDED(hr) && audio_client) {
+        hr = audio_client->GetBufferSize(&buffer_frames);
+    }
+    if (SUCCEEDED(hr) && audio_client) {
+        hr = audio_client->GetService(IID_PPV_ARGS(&render_client));
+    }
+
+    if (SUCCEEDED(hr) && audio_client && render_client && buffer_frames > 0u) {
+        if (SUCCEEDED(audio_client->Start())) {
+            g_wasapi_active.store(true, std::memory_order_release);
+            const DWORD sleep_ms = std::clamp<DWORD>(
+                static_cast<DWORD>((block_frames * 500u) / std::max(sample_rate, 1u)), 2u, 10u);
+
+            while (!g_audio_stop_flag.load(std::memory_order_acquire)) {
+                UINT32 padding = 0u;
+                if (FAILED(audio_client->GetCurrentPadding(&padding))) {
+                    break;
+                }
+                const UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0u;
+                if (avail > 0u) {
+                    BYTE* data = nullptr;
+                    if (SUCCEEDED(render_client->GetBuffer(avail, &data)) && data) {
+                        float* dst = reinterpret_cast<float*>(data);
+                        const size_t needed = static_cast<size_t>(avail) * 2u;
+                        const size_t r = g_wasapi_read_pos.load(std::memory_order_relaxed);
+                        const size_t w = g_wasapi_write_pos.load(std::memory_order_acquire);
+                        const size_t ring_avail = w - r;
+                        const size_t pop_n = std::min(needed, ring_avail) & ~static_cast<size_t>(1u);
+                        for (size_t i = 0u; i < pop_n; ++i) {
+                            dst[i] = g_wasapi_ring[(r + i) & kAudioRingMask];
+                        }
+                        if (pop_n < needed) {
+                            std::memset(dst + pop_n, 0, (needed - pop_n) * sizeof(float));
+                        }
+                        g_wasapi_read_pos.store(r + pop_n, std::memory_order_release);
+                        render_client->ReleaseBuffer(avail, 0u);
+                    }
+                }
+                Sleep(sleep_ms);
+            }
+
+            audio_client->Stop();
+            g_wasapi_active.store(false, std::memory_order_release);
+        }
+    }
+
+    if (render_client) render_client->Release();
+    if (audio_client) audio_client->Release();
+    if (device) device->Release();
+    if (enumerator) enumerator->Release();
+    if (did_co_init) CoUninitialize();
+}
 
 uint32_t AlignUp(uint32_t value, uint32_t alignment) {
     return (value + alignment - 1u) & ~(alignment - 1u);
@@ -766,7 +1443,8 @@ void CopyBoundedString(char* dst, size_t dst_cap, const uint8_t* src, size_t src
 void InitSrvFreeList() {
     g_srv_free_list.clear();
     g_srv_free_list.reserve(kSrvHeapCapacity);
-    for (uint32_t i = kSrvHeapCapacity; i > 0u; --i) {
+    // Reserve slots [0..kGBufSrvCount-1] permanently for Deferred G-Buffer + Depth + Pick SRVs.
+    for (uint32_t i = kSrvHeapCapacity; i > kGBufSrvCount; --i) {
         g_srv_free_list.push_back(i - 1u);
     }
 }
@@ -779,7 +1457,8 @@ uint32_t SrvAllocSlot() {
 }
 
 void SrvFreeSlot(uint32_t idx) {
-    if (idx < kSrvHeapCapacity && g_srv_free_list.size() < kSrvHeapCapacity) {
+    if (idx >= kGBufSrvCount && idx < kSrvHeapCapacity &&
+        g_srv_free_list.size() < static_cast<size_t>(kSrvHeapCapacity - kGBufSrvCount)) {
         g_srv_free_list.push_back(idx);
     }
 }
@@ -838,6 +1517,7 @@ void DrainRetiredResources(bool force_all) {
         RetiredResource rr = g_retired_resources[i];
         if (force_all || rr.fence_value <= completed) {
             if (rr.res) rr.res->Release();
+            if (rr.srv_index != UINT32_MAX) SrvFreeSlot(rr.srv_index);
         } else {
             g_retired_resources[write_idx++] = rr;
         }
@@ -847,7 +1527,12 @@ void DrainRetiredResources(bool force_all) {
 
 void RetireResource(ID3D12Resource* res) {
     if (!res) return;
-    g_retired_resources.push_back(RetiredResource{res, g_next_fence_value + 1u});
+    g_retired_resources.push_back(RetiredResource{res, UINT32_MAX, g_next_fence_value + 1u});
+}
+
+void RetireTexture(ID3D12Resource* res, uint32_t srv_index) {
+    if (!res && srv_index == UINT32_MAX) return;
+    g_retired_resources.push_back(RetiredResource{res, srv_index, g_next_fence_value + 1u});
 }
 
 bool CreateUploadBuffer(size_t bytes, ID3D12Resource** out_res) {
@@ -917,8 +1602,7 @@ void FlushPendingTextureUploads(ID3D12GraphicsCommandList* cmd) {
 }
 
 bool CreateTextureResource(uint32_t width, uint32_t height, bool clamp_edge,
-                           const uint8_t* rgba, uint32_t existing_srv,
-                           GpuTexture& out_tex) {
+                           const uint8_t* rgba, GpuTexture& out_tex) {
     if (!g_device || width == 0u || height == 0u || !rgba) return false;
 
     const uint32_t src_row_bytes = width * 4u;
@@ -964,7 +1648,8 @@ bool CreateTextureResource(uint32_t width, uint32_t height, bool clamp_edge,
     }
     staging->Unmap(0u, nullptr);
 
-    const uint32_t srv_idx = (existing_srv != UINT32_MAX) ? existing_srv : SrvAllocSlot();
+    // Always allocate a fresh SRV slot so in-flight frames never alias an overwritten descriptor.
+    const uint32_t srv_idx = SrvAllocSlot();
     if (srv_idx == UINT32_MAX) {
         staging->Release();
         tex_res->Release();
@@ -1017,6 +1702,42 @@ bool CreatePickReadbackBuffers(uint32_t width, uint32_t height) {
     return true;
 }
 
+bool CreateGBufferTarget(uint32_t width, uint32_t height, DXGI_FORMAT fmt,
+                         UINT rtv_index, UINT srv_index, ID3D12Resource** out_res) {
+    if (!g_device || !out_res) return false;
+    D3D12_HEAP_PROPERTIES default_heap = {};
+    default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = static_cast<UINT64>(width);
+    desc.Height = height;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.Format = fmt;
+    desc.SampleDesc.Count = 1u;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    D3D12_CLEAR_VALUE clear_val = {};
+    clear_val.Format = fmt;
+    if (FAILED(g_device->CreateCommittedResource(
+            &default_heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &clear_val, IID_PPV_ARGS(out_res)))) {
+        return false;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += static_cast<SIZE_T>(rtv_index) * g_rtv_size;
+    g_device->CreateRenderTargetView(*out_res, nullptr, rtv);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+    srv_desc.Format = fmt;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_desc.Texture2D.MipLevels = 1u;
+    g_device->CreateShaderResourceView(*out_res, &srv_desc, SrvCpuHandle(srv_index));
+    return true;
+}
+
 bool CreateSizeDependentTargets(uint32_t width, uint32_t height) {
     if (width == 0u || height == 0u || !g_device || !g_swapchain) return false;
 
@@ -1032,14 +1753,14 @@ bool CreateSizeDependentTargets(uint32_t width, uint32_t height) {
     D3D12_HEAP_PROPERTIES default_heap = {};
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-    // Reverse-Z D32_FLOAT depth buffer (clear = 0.0f).
+    // Reverse-Z depth buffer created as R32_TYPELESS for both D32_FLOAT DSV and R32_FLOAT SRV.
     D3D12_RESOURCE_DESC depth_desc = {};
     depth_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     depth_desc.Width = static_cast<UINT64>(width);
     depth_desc.Height = height;
     depth_desc.DepthOrArraySize = 1u;
     depth_desc.MipLevels = 1u;
-    depth_desc.Format = DXGI_FORMAT_D32_FLOAT;
+    depth_desc.Format = DXGI_FORMAT_R32_TYPELESS;
     depth_desc.SampleDesc.Count = 1u;
     depth_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     D3D12_CLEAR_VALUE depth_clear = {};
@@ -1051,29 +1772,38 @@ bool CreateSizeDependentTargets(uint32_t width, uint32_t height) {
             IID_PPV_ARGS(&g_depth_buf)))) {
         return false;
     }
-    g_device->CreateDepthStencilView(g_depth_buf, nullptr, g_dsv_heap->GetCPUDescriptorHandleForHeapStart());
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
+    dsv_desc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsv_desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    dsv_desc.Flags = D3D12_DSV_FLAG_NONE;
+    g_device->CreateDepthStencilView(g_depth_buf, &dsv_desc, g_dsv_heap->GetCPUDescriptorHandleForHeapStart());
 
-    // R32_UINT entity pick render target (clear = 0u -> decoded as 0xFFFFFFFFu miss).
-    D3D12_RESOURCE_DESC pick_desc = {};
-    pick_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    pick_desc.Width = static_cast<UINT64>(width);
-    pick_desc.Height = height;
-    pick_desc.DepthOrArraySize = 1u;
-    pick_desc.MipLevels = 1u;
-    pick_desc.Format = DXGI_FORMAT_R32_UINT;
-    pick_desc.SampleDesc.Count = 1u;
-    pick_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    D3D12_CLEAR_VALUE pick_clear = {};
-    pick_clear.Format = DXGI_FORMAT_R32_UINT;
-    if (FAILED(g_device->CreateCommittedResource(
-            &default_heap, D3D12_HEAP_FLAG_NONE, &pick_desc,
-            D3D12_RESOURCE_STATE_RENDER_TARGET, &pick_clear,
-            IID_PPV_ARGS(&g_pick_buf)))) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC depth_srv = {};
+    depth_srv.Format = DXGI_FORMAT_R32_FLOAT;
+    depth_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    depth_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    depth_srv.Texture2D.MipLevels = 1u;
+    g_device->CreateShaderResourceView(g_depth_buf, &depth_srv, SrvCpuHandle(kGBufSrvBase + 3u));
+
+    // RT3: R32_UINT entity pick render target (clear = 0u -> decoded as 0xFFFFFFFFu miss).
+    if (!CreateGBufferTarget(width, height, DXGI_FORMAT_R32_UINT,
+                             kPickRtvIndex, kGBufSrvBase + 4u, &g_pick_buf)) {
         return false;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE pick_rtv = g_rtv_heap->GetCPUDescriptorHandleForHeapStart();
-    pick_rtv.ptr += static_cast<SIZE_T>(kPickRtvIndex) * g_rtv_size;
-    g_device->CreateRenderTargetView(g_pick_buf, nullptr, pick_rtv);
+
+    // Deferred G-Buffer MRTs: RT0 (Albedo+Metallic), RT1 (WorldNormal+Roughness), RT2 (WorldPos+Emissive).
+    if (!CreateGBufferTarget(width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+                             kGBuf0RtvIndex, kGBufSrvBase + 0u, &g_gbuf_rt0)) {
+        return false;
+    }
+    if (!CreateGBufferTarget(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                             kGBuf1RtvIndex, kGBufSrvBase + 1u, &g_gbuf_rt1)) {
+        return false;
+    }
+    if (!CreateGBufferTarget(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                             kGBuf2RtvIndex, kGBufSrvBase + 2u, &g_gbuf_rt2)) {
+        return false;
+    }
 
     return CreatePickReadbackBuffers(width, height);
 }
@@ -1089,6 +1819,18 @@ void ReleaseSizeDependentTargets() {
             g_frames[i].pick_readback = nullptr;
         }
         g_frames[i].has_pick_data = false;
+    }
+    if (g_gbuf_rt2) {
+        g_gbuf_rt2->Release();
+        g_gbuf_rt2 = nullptr;
+    }
+    if (g_gbuf_rt1) {
+        g_gbuf_rt1->Release();
+        g_gbuf_rt1 = nullptr;
+    }
+    if (g_gbuf_rt0) {
+        g_gbuf_rt0->Release();
+        g_gbuf_rt0 = nullptr;
     }
     if (g_depth_buf) {
         g_depth_buf->Release();
@@ -1351,6 +2093,144 @@ bool CreatePipelines() {
 
     vs2d->Release();
     ps2d->Release();
+
+    // Deferred Geometry Pass PSOs (reuse g_root_sig_3d; MRT: RT0..RT3 + D32_FLOAT).
+    ID3DBlob* vs_gbuf = nullptr;
+    ID3DBlob* ps_gbuf = nullptr;
+    if (FAILED(D3DCompile(kDeferredGBufferShaderSrc, std::strlen(kDeferredGBufferShaderSrc),
+                          nullptr, nullptr, nullptr, "VSGBuffer", "vs_5_0", 0u, 0u, &vs_gbuf, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(D3DCompile(kDeferredGBufferShaderSrc, std::strlen(kDeferredGBufferShaderSrc),
+                          nullptr, nullptr, nullptr, "PSGBuffer", "ps_5_0", 0u, 0u, &ps_gbuf, &err_blob))) {
+        vs_gbuf->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gbuf_pso_desc = {};
+    gbuf_pso_desc.pRootSignature = g_root_sig_3d;
+    gbuf_pso_desc.VS = { vs_gbuf->GetBufferPointer(), vs_gbuf->GetBufferSize() };
+    gbuf_pso_desc.PS = { ps_gbuf->GetBufferPointer(), ps_gbuf->GetBufferSize() };
+    gbuf_pso_desc.InputLayout = { layout, 3u };
+    gbuf_pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gbuf_pso_desc.NumRenderTargets = 4u;
+    gbuf_pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gbuf_pso_desc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    gbuf_pso_desc.RTVFormats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    gbuf_pso_desc.RTVFormats[3] = DXGI_FORMAT_R32_UINT;
+    gbuf_pso_desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    gbuf_pso_desc.SampleDesc.Count = 1u;
+    gbuf_pso_desc.SampleMask = UINT_MAX;
+    gbuf_pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    gbuf_pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    gbuf_pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    for (UINT rt = 0u; rt < 4u; ++rt) {
+        gbuf_pso_desc.BlendState.RenderTarget[rt].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    gbuf_pso_desc.DepthStencilState.DepthEnable = TRUE;
+    gbuf_pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    gbuf_pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+
+    if (FAILED(g_device->CreateGraphicsPipelineState(&gbuf_pso_desc, IID_PPV_ARGS(&g_pso_gbuf)))) {
+        vs_gbuf->Release();
+        ps_gbuf->Release();
+        return false;
+    }
+
+    gbuf_pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+    if (FAILED(g_device->CreateGraphicsPipelineState(&gbuf_pso_desc, IID_PPV_ARGS(&g_pso_gbuf_wire)))) {
+        vs_gbuf->Release();
+        ps_gbuf->Release();
+        return false;
+    }
+    vs_gbuf->Release();
+    ps_gbuf->Release();
+
+    // Deferred Lighting Root Signature: b0 (CBV), t1 (lights SRV), t5..t9 (G-Buffer/Depth/Pick table).
+    D3D12_DESCRIPTOR_RANGE gbuf_range = {};
+    gbuf_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    gbuf_range.NumDescriptors = kGBufSrvCount;
+    gbuf_range.BaseShaderRegister = 5u;
+    gbuf_range.RegisterSpace = 0u;
+    gbuf_range.OffsetInDescriptorsFromTableStart = 0u;
+
+    D3D12_ROOT_PARAMETER params_def[3] = {};
+    params_def[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params_def[0].Descriptor.ShaderRegister = 0u;
+    params_def[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params_def[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params_def[1].Descriptor.ShaderRegister = 1u;
+    params_def[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    params_def[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params_def[2].DescriptorTable.NumDescriptorRanges = 1u;
+    params_def[2].DescriptorTable.pDescriptorRanges = &gbuf_range;
+    params_def[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsd_def = {};
+    rsd_def.NumParameters = 3u;
+    rsd_def.pParameters = params_def;
+    rsd_def.NumStaticSamplers = 0u;
+    rsd_def.pStaticSamplers = nullptr;
+    rsd_def.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    if (FAILED(D3D12SerializeRootSignature(&rsd_def, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(g_device->CreateRootSignature(0u, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_root_sig_def_light)))) {
+        sig_blob->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    sig_blob->Release();
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    ID3DBlob* vs_fs = nullptr;
+    ID3DBlob* ps_def = nullptr;
+    if (FAILED(D3DCompile(kDeferredLightingShaderSrc, std::strlen(kDeferredLightingShaderSrc),
+                          nullptr, nullptr, nullptr, "VSFullscreen", "vs_5_0", 0u, 0u, &vs_fs, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(D3DCompile(kDeferredLightingShaderSrc, std::strlen(kDeferredLightingShaderSrc),
+                          nullptr, nullptr, nullptr, "PSDeferredLight", "ps_5_0", 0u, 0u, &ps_def, &err_blob))) {
+        vs_fs->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC def_pso_desc = {};
+    def_pso_desc.pRootSignature = g_root_sig_def_light;
+    def_pso_desc.VS = { vs_fs->GetBufferPointer(), vs_fs->GetBufferSize() };
+    def_pso_desc.PS = { ps_def->GetBufferPointer(), ps_def->GetBufferSize() };
+    def_pso_desc.InputLayout = { nullptr, 0u };
+    def_pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    def_pso_desc.NumRenderTargets = 1u;
+    def_pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    def_pso_desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    def_pso_desc.SampleDesc.Count = 1u;
+    def_pso_desc.SampleMask = UINT_MAX;
+    def_pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    def_pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    def_pso_desc.RasterizerState.DepthClipEnable = FALSE;
+    def_pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    def_pso_desc.DepthStencilState.DepthEnable = FALSE;
+    def_pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+
+    if (FAILED(g_device->CreateGraphicsPipelineState(&def_pso_desc, IID_PPV_ARGS(&g_pso_def_light)))) {
+        vs_fs->Release();
+        ps_def->Release();
+        return false;
+    }
+    vs_fs->Release();
+    ps_def->Release();
     return true;
 }
 
@@ -1431,12 +2311,23 @@ const char* AssetKindBadge(uint8_t kind, ImVec4& out_col) {
 void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
                   const AssetEntry* assets, size_t asset_count,
                   const ConsoleEntry* logs, size_t log_count,
-                  EditorUiState* ui) {
+                  EditorUiState* ui,
+                  AudioMixerState* audio_ui,
+                  ScriptStudioState* script_ui) {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
     ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+
+    if (audio_ui) {
+        audio_ui->act_trigger_sfx = 0u;
+    }
+    if (script_ui) {
+        script_ui->act_bp_run = 0u;
+        script_ui->act_lua_reload = 0u;
+        script_ui->act_plugin_reload = 0u;
+    }
 
     if (!ui) {
         ImGui::Render();
@@ -1725,6 +2616,215 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
     }
     ImGui::End();
 
+    // 6. Shader / Material Graph Panel
+    if (ImGui::Begin("Shader / Material Graph")) {
+        static const char* kPresets[] = {
+            "0: Studio Terrazzo",
+            "1: Honed Marble",
+            "2: Brushed Brass",
+            "3: Matte Ceramic",
+            "4: Anodized Slate",
+            "5: Emissive Beacon",
+        };
+        int preset_idx = std::clamp(static_cast<int>(ui->active_material_preset), 0, 5);
+        if (ImGui::Combo("Material Preset", &preset_idx, kPresets, 6)) {
+            ui->active_material_preset = static_cast<uint8_t>(preset_idx);
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("OpenPBR Graph Nodes");
+        ImGui::BulletText("Albedo RGB: (%.2f, %.2f, %.2f)",
+                          static_cast<double>(ui->sel_r),
+                          static_cast<double>(ui->sel_g),
+                          static_cast<double>(ui->sel_b));
+        ImGui::BulletText("Metallic:   %.2f  -> Fresnel F0", static_cast<double>(ui->sel_metallic));
+        ImGui::BulletText("Roughness:  %.2f  -> GGX NDF", static_cast<double>(ui->sel_roughness));
+        ImGui::BulletText("Emissive:   %.2f  -> HDR Bloom", static_cast<double>(ui->sel_emissive));
+        if (ui->selected_entity_id != kNoEntityId && ui->is_playing == 0u) {
+            ImGui::Separator();
+            if (ImGui::SliderFloat("Graph Metallic", &ui->sel_metallic, 0.0f, 1.0f)) ui->sel_changed = 1u;
+            if (ImGui::SliderFloat("Graph Roughness", &ui->sel_roughness, 0.04f, 1.0f)) ui->sel_changed = 1u;
+            if (ImGui::SliderFloat("Graph Emissive", &ui->sel_emissive, 0.0f, 10.0f)) ui->sel_changed = 1u;
+        }
+    }
+    ImGui::End();
+
+    // 7. Sequencer Panel
+    if (ImGui::Begin("Sequencer")) {
+        if (ImGui::Button(ui->seq_playing != 0u ? "Pause##seq" : "Play##seq")) {
+            ui->act_toggle_seq = 1u;
+        }
+        ImGui::SameLine();
+        const float max_dur = std::max(ui->seq_duration, 0.1f);
+        ImGui::Text("%.2f / %.2f s", static_cast<double>(ui->seq_time), static_cast<double>(max_dur));
+        const float frac = std::clamp(ui->seq_time / max_dur, 0.0f, 1.0f);
+        ImGui::ProgressBar(frac, ImVec2(-1.0f, 14.0f));
+        ImGui::SliderFloat("Scrub (s)", &ui->seq_time, 0.0f, max_dur);
+        ImGui::Separator();
+        ImGui::TextDisabled("Tracks: Transform | Camera | Light | Audio Cue");
+    }
+    ImGui::End();
+
+    // 8. Tilemap Painter Panel
+    if (ImGui::Begin("Tilemap Painter")) {
+        bool is_2d = (ui->mode_2d != 0u);
+        if (ImGui::Checkbox("2D Viewport Mode", &is_2d)) {
+            ui->mode_2d = is_2d ? 1u : 0u;
+        }
+        static const char* kBrushes[] = { "Erase (0)", "Turf Block (1)", "Stone (2)", "Brick (3)", "Platform (4)" };
+        int brush = std::clamp(static_cast<int>(ui->tilemap_brush), 0, 4);
+        if (ImGui::Combo("Tile Brush", &brush, kBrushes, 5)) {
+            ui->tilemap_brush = static_cast<uint8_t>(brush);
+        }
+        ImGui::Separator();
+        ImGui::Text("Active Sprites: %u", ui->active_sprite_count);
+        ImGui::TextDisabled("4-bit NESW auto-tiling bevel + Light2D active.");
+    }
+    ImGui::End();
+
+    // 9. Blueprints Panel
+    if (ImGui::Begin("Blueprints")) {
+        if (script_ui) {
+            ImGui::Text("Nodes: %u  |  VM Ops: %u", script_ui->bp_node_count, script_ui->bp_op_count);
+            const uint32_t budget = std::max(script_ui->bp_step_budget, 1u);
+            const float step_frac = std::clamp(
+                static_cast<float>(script_ui->bp_last_steps) / static_cast<float>(budget), 0.0f, 1.0f);
+            ImGui::Text("Last Steps: %u / %u", script_ui->bp_last_steps, script_ui->bp_step_budget);
+            ImGui::ProgressBar(step_frac, ImVec2(-1.0f, 12.0f));
+            if (ImGui::Button("Run Blueprint Tick")) {
+                script_ui->act_bp_run = 1u;
+            }
+            ImGui::SameLine();
+            bool hud = (script_ui->hud_overlay_mode != 0u);
+            if (ImGui::Checkbox("Studio HUD Overlay", &hud)) {
+                script_ui->hud_overlay_mode = hud ? 1u : 0u;
+            }
+        } else {
+            ImGui::TextDisabled("Blueprint state unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 10. Script Editor Panel (Lua 5.1)
+    if (ImGui::Begin("Script Editor")) {
+        if (script_ui) {
+            ImGui::Text("Lua 5.1 Scripts: %u", script_ui->lua_script_count);
+            ImGui::Text("Last Steps: %u  |  Reloads: %u",
+                        script_ui->lua_last_steps, script_ui->lua_reload_count);
+            const bool clean = (script_ui->lua_error_count == 0u);
+            ImGui::TextColored(
+                clean ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.95f, 0.34f, 0.38f, 1.0f),
+                "Errors: %u", script_ui->lua_error_count);
+            if (ImGui::Button("Reload Lua")) {
+                script_ui->act_lua_reload = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("Lua runtime state unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 11. Audio Mixer & Bus DSP Rack Panel
+    if (ImGui::Begin("Audio Mixer & Bus DSP Rack")) {
+        if (audio_ui) {
+            static const char* kDspPresets[] = {
+                "Studio Flat",
+                "Cathedral Hall",
+                "Radio Lo-Fi",
+                "Underwater Muffled",
+            };
+            int dsp_idx = std::clamp(static_cast<int>(audio_ui->dsp_preset), 0, 3);
+            if (ImGui::Combo("DSP Preset", &dsp_idx, kDspPresets, 4)) {
+                audio_ui->dsp_preset = static_cast<uint8_t>(dsp_idx);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Trigger SFX")) {
+                audio_ui->act_trigger_sfx = 1u;
+            }
+
+            ImGui::Text("Voices: %u  |  Captured: %u fr  |  LUFS: %.1f  |  dBTP: %.1f",
+                        audio_ui->active_voices,
+                        audio_ui->captured_frames,
+                        static_cast<double>(std::isfinite(audio_ui->integrated_lufs) ? audio_ui->integrated_lufs : -99.9f),
+                        static_cast<double>(std::isfinite(audio_ui->true_peak_dbtp) ? audio_ui->true_peak_dbtp : -99.9f));
+            ImGui::Separator();
+
+            static const char* kBusLabels[4] = { "Master", "SFX", "Music", "UI" };
+            for (int bi = 0; bi < 4; ++bi) {
+                ImGui::PushID(bi);
+                const uint8_t bit = static_cast<uint8_t>(1u << bi);
+                const bool muted = (audio_ui->bus_mute_mask & bit) != 0u;
+                const bool solo = (audio_ui->bus_solo_mask & bit) != 0u;
+
+                ImGui::Text("%-6s", kBusLabels[bi]);
+                ImGui::SameLine(72.0f);
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::SliderFloat("##gain", &audio_ui->bus_gain[bi], 0.0f, 2.0f, "%.2f");
+                ImGui::SameLine();
+                if (muted) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.22f, 0.26f, 1.0f));
+                if (ImGui::Button("M")) audio_ui->bus_mute_mask = static_cast<uint8_t>(audio_ui->bus_mute_mask ^ bit);
+                if (muted) ImGui::PopStyleColor();
+                ImGui::SameLine();
+                if (solo) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.62f, 0.16f, 1.0f));
+                if (ImGui::Button("S")) audio_ui->bus_solo_mask = static_cast<uint8_t>(audio_ui->bus_solo_mask ^ bit);
+                if (solo) ImGui::PopStyleColor();
+
+                const float peak = std::isfinite(audio_ui->bus_peak[bi])
+                    ? std::clamp(audio_ui->bus_peak[bi], 0.0f, 1.0f) : 0.0f;
+                const float rms = std::isfinite(audio_ui->bus_rms[bi])
+                    ? std::clamp(audio_ui->bus_rms[bi], 0.0f, peak) : 0.0f;
+                ImVec4 meter_col(0.18f, 0.84f, 0.52f, 1.0f);
+                if (peak >= 0.84f) meter_col = ImVec4(0.93f, 0.28f, 0.34f, 1.0f);
+                else if (peak >= 0.58f) meter_col = ImVec4(0.96f, 0.73f, 0.19f, 1.0f);
+
+                char overlay[32];
+                std::snprintf(overlay, sizeof(overlay), "PK %.0f%%  RMS %.0f%%",
+                              static_cast<double>(peak * 100.0f),
+                              static_cast<double>(rms * 100.0f));
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, meter_col);
+                ImGui::ProgressBar(peak, ImVec2(-1.0f, 10.0f), overlay);
+                ImGui::PopStyleColor();
+                ImGui::PopID();
+            }
+
+            ImGui::Separator();
+            ImGui::TextDisabled("3-Band EQ / LPF / FDN Reverb");
+            ImGui::SliderFloat("EQ Low (dB)", &audio_ui->eq_low_db, -12.0f, 12.0f);
+            ImGui::SliderFloat("EQ Mid (dB)", &audio_ui->eq_mid_db, -12.0f, 12.0f);
+            ImGui::SliderFloat("EQ High (dB)", &audio_ui->eq_high_db, -12.0f, 12.0f);
+            ImGui::SliderFloat("LPF Cutoff (Hz)", &audio_ui->lpf_cutoff_hz, 120.0f, 20000.0f);
+            ImGui::SliderFloat("LPF Resonance", &audio_ui->lpf_resonance, 0.1f, 4.0f);
+            ImGui::SliderFloat("Reverb Wet", &audio_ui->reverb_wet, 0.0f, 1.0f);
+            ImGui::SliderFloat("Reverb Decay (s)", &audio_ui->reverb_decay_s, 0.1f, 6.0f);
+        } else {
+            ImGui::TextDisabled("Audio mixer state unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 12. Plugins Panel
+    if (ImGui::Begin("Plugins")) {
+        if (script_ui) {
+            const bool loaded = (script_ui->plugin_loaded != 0u);
+            ImGui::TextColored(
+                loaded ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.74f, 0.78f, 0.86f, 1.0f),
+                "Status: %s  (ABI v%u)", loaded ? "Loaded" : "Unloaded", script_ui->plugin_abi_version);
+            ImGui::Text("Reloads: %u  |  Snapshot: %u bytes",
+                        script_ui->plugin_reload_count, script_ui->plugin_snapshot_bytes);
+            if (ImGui::Button("Reload Plugin")) {
+                script_ui->act_plugin_reload = 1u;
+            }
+            ImGui::Separator();
+            ImGui::TextDisabled("Physics Telemetry");
+            ImGui::Text("3D Bodies: %u  |  Contacts: %u  |  2D Bodies: %u",
+                        script_ui->physics_body_count,
+                        script_ui->physics_contact_count,
+                        script_ui->physics_2d_body_count);
+        } else {
+            ImGui::TextDisabled("Plugin state unavailable.");
+        }
+    }
+    ImGui::End();
+
     ImGui::Render();
 }
 
@@ -1815,7 +2915,7 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     }
 
     const uint8_t white_px[4] = { 255u, 255u, 255u, 255u };
-    if (!CreateTextureResource(1u, 1u, true, white_px, UINT32_MAX, g_default_white_tex)) {
+    if (!CreateTextureResource(1u, 1u, true, white_px, g_default_white_tex)) {
         return -8;
     }
 
@@ -1927,34 +3027,29 @@ int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height,
                            uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len) {
     if (!g_device) return -1;
 
-    uint32_t reuse_srv = UINT32_MAX;
     auto existing = g_textures.find(tex_id);
     if (existing != g_textures.end()) {
         CancelPendingUploadFor(existing->second.res);
-        RetireResource(existing->second.res);
-        reuse_srv = existing->second.srv_index;
+        // Never overwrite an in-flight SRV descriptor slot in-place; retire both resource and slot.
+        RetireTexture(existing->second.res, existing->second.srv_index);
         g_textures.erase(existing);
     }
 
     if (width == 0u && height == 0u && byte_len == 0u && !rgba) {
-        if (reuse_srv != UINT32_MAX) SrvFreeSlot(reuse_srv);
         return 0;
     }
     if (width == 0u || height == 0u || !rgba) {
-        if (reuse_srv != UINT32_MAX) SrvFreeSlot(reuse_srv);
         return -1;
     }
 
     const size_t w = static_cast<size_t>(width);
     const size_t h = static_cast<size_t>(height);
     if (w > std::numeric_limits<size_t>::max() / 4u / h || byte_len < w * h * 4u) {
-        if (reuse_srv != UINT32_MAX) SrvFreeSlot(reuse_srv);
         return -1;
     }
 
     GpuTexture tex = {};
-    if (!CreateTextureResource(width, height, clamp_edge != 0u, rgba, reuse_srv, tex)) {
-        if (reuse_srv != UINT32_MAX) SrvFreeSlot(reuse_srv);
+    if (!CreateTextureResource(width, height, clamp_edge != 0u, rgba, tex)) {
         return -2;
     }
     g_textures[tex_id] = tex;
@@ -2040,14 +3135,25 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
                       const HierarchyItem* hierarchy, size_t hier_count,
                       const AssetEntry* assets, size_t asset_count,
                       const ConsoleEntry* logs, size_t log_count,
-                      EditorUiState* ui) {
-    if (!cam || !g_swapchain || !g_cmd || !g_queue) return;
+                      EditorUiState* ui,
+                      AudioMixerState* audio_ui,
+                      ScriptStudioState* script_ui) {
+    if (!cam || !g_swapchain || !g_cmd || !g_queue) {
+        if (audio_ui) audio_ui->act_trigger_sfx = 0u;
+        if (script_ui) {
+            script_ui->act_bp_run = 0u;
+            script_ui->act_lua_reload = 0u;
+            script_ui->act_plugin_reload = 0u;
+        }
+        return;
+    }
 
     if (g_needs_resize && !g_minimized && g_pending_resize_w > 0u && g_pending_resize_h > 0u) {
         g_needs_resize = false;
         ResizeTargets(g_pending_resize_w, g_pending_resize_h);
     }
-    if (g_minimized || g_width <= 0 || g_height <= 0 || !g_depth_buf || !g_pick_buf) {
+    if (g_minimized || g_width <= 0 || g_height <= 0 ||
+        !g_depth_buf || !g_pick_buf || !g_gbuf_rt0 || !g_gbuf_rt1 || !g_gbuf_rt2) {
         return;
     }
 
@@ -2119,12 +3225,15 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         std::memcpy(fc.light2d_mapped, lights2d, clamped_lights2d * sizeof(Light2DInstance));
     }
 
-    DrawEditorUi(hierarchy, hier_count, assets, asset_count, logs, log_count, ui);
+    DrawEditorUi(hierarchy, hier_count, assets, asset_count, logs, log_count, ui, audio_ui, script_ui);
 
     const bool is_2d = (cfg.flags & kPostFlagMode2D) != 0u;
+    const bool is_deferred = (!is_2d && cfg.render_path == 1u);
     ID3D12PipelineState* start_pso = is_2d
         ? g_pso_2d
-        : ((cfg.shading_mode == 2u) ? g_pso_3d_wire : g_pso_3d);
+        : (is_deferred
+            ? ((cfg.shading_mode == 2u) ? g_pso_gbuf_wire : g_pso_gbuf)
+            : ((cfg.shading_mode == 2u) ? g_pso_3d_wire : g_pso_3d));
 
     fc.cmd_alloc->Reset();
     g_cmd->Reset(fc.cmd_alloc, start_pso);
@@ -2140,9 +3249,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     g_cmd->ResourceBarrier(1u, &barrier);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE color_rtv = g_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_base = g_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE color_rtv = rtv_base;
     color_rtv.ptr += static_cast<SIZE_T>(frame_idx) * g_rtv_size;
-    D3D12_CPU_DESCRIPTOR_HANDLE pick_rtv = g_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE pick_rtv = rtv_base;
     pick_rtv.ptr += static_cast<SIZE_T>(kPickRtvIndex) * g_rtv_size;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = g_dsv_heap->GetCPUDescriptorHandleForHeapStart();
 
@@ -2209,7 +3319,94 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             g_cmd->SetGraphicsRootDescriptorTable(4u, SrvGpuHandle(srv_idx));
             g_cmd->DrawInstanced(6u, 1u, 0u, 0u);
         }
+    } else if (is_deferred) {
+        // Pass 1: 4-MRT G-Buffer geometry pass (RT0=Albedo+Metallic, RT1=Normal+Roughness, RT2=Pos+Emissive, RT3=PickID).
+        D3D12_CPU_DESCRIPTOR_HANDLE gbuf0_rtv = rtv_base;
+        gbuf0_rtv.ptr += static_cast<SIZE_T>(kGBuf0RtvIndex) * g_rtv_size;
+        D3D12_CPU_DESCRIPTOR_HANDLE gbuf1_rtv = rtv_base;
+        gbuf1_rtv.ptr += static_cast<SIZE_T>(kGBuf1RtvIndex) * g_rtv_size;
+        D3D12_CPU_DESCRIPTOR_HANDLE gbuf2_rtv = rtv_base;
+        gbuf2_rtv.ptr += static_cast<SIZE_T>(kGBuf2RtvIndex) * g_rtv_size;
+
+        const float clear_zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        g_cmd->ClearRenderTargetView(gbuf0_rtv, clear_zero, 0u, nullptr);
+        g_cmd->ClearRenderTargetView(gbuf1_rtv, clear_zero, 0u, nullptr);
+        g_cmd->ClearRenderTargetView(gbuf2_rtv, clear_zero, 0u, nullptr);
+        g_cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE gbuf_rtvs[4] = { gbuf0_rtv, gbuf1_rtv, gbuf2_rtv, pick_rtv };
+        g_cmd->OMSetRenderTargets(4u, gbuf_rtvs, FALSE, &dsv);
+
+        g_cmd->SetGraphicsRootSignature(g_root_sig_3d);
+        g_cmd->SetGraphicsRootConstantBufferView(0u, fc.cb_buf->GetGPUVirtualAddress());
+        g_cmd->SetGraphicsRootShaderResourceView(1u, fc.inst_buf->GetGPUVirtualAddress());
+        g_cmd->SetGraphicsRootShaderResourceView(2u, fc.light_buf->GetGPUVirtualAddress());
+        g_cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        for (size_t i = 0u; i < clamped_inst; ++i) {
+            const auto it = g_meshes.find(instances[i].mesh_id);
+            if (it == g_meshes.end() || it->second.index_count == 0u) continue;
+            const GpuMesh& mesh = it->second;
+
+            uint32_t srv_idx = g_default_white_tex.srv_index;
+            uint32_t has_tex = 0u;
+            uint32_t use_clamp = 0u;
+            if (instances[i].tex_id != 0u) {
+                const auto tit = g_textures.find(instances[i].tex_id);
+                if (tit != g_textures.end()) {
+                    srv_idx = tit->second.srv_index;
+                    has_tex = 1u;
+                    use_clamp = tit->second.clamp_edge ? 1u : 0u;
+                }
+            }
+
+            const uint32_t draw_consts[4] = { static_cast<uint32_t>(i), has_tex, use_clamp, 0u };
+            g_cmd->SetGraphicsRoot32BitConstants(3u, 4u, draw_consts, 0u);
+            g_cmd->SetGraphicsRootDescriptorTable(4u, SrvGpuHandle(srv_idx));
+            g_cmd->IASetVertexBuffers(0u, 1u, &mesh.vb_view);
+            g_cmd->IASetIndexBuffer(&mesh.ib_view);
+            g_cmd->DrawIndexedInstanced(mesh.index_count, 1u, 0u, 0, 0u);
+        }
+
+        auto make_bar = [](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = res;
+            b.Transition.StateBefore = before;
+            b.Transition.StateAfter = after;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            return b;
+        };
+
+        D3D12_RESOURCE_BARRIER to_srv[5] = {
+            make_bar(g_gbuf_rt0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_bar(g_gbuf_rt1, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_bar(g_gbuf_rt2, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_bar(g_depth_buf, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_bar(g_pick_buf, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        };
+        g_cmd->ResourceBarrier(5u, to_srv);
+
+        // Pass 2: Fullscreen Deferred Lighting + SSAO + ACES Filmic resolve into swapchain backbuffer.
+        g_cmd->OMSetRenderTargets(1u, &color_rtv, FALSE, nullptr);
+        g_cmd->SetPipelineState(g_pso_def_light);
+        g_cmd->SetGraphicsRootSignature(g_root_sig_def_light);
+        g_cmd->SetGraphicsRootConstantBufferView(0u, fc.cb_buf->GetGPUVirtualAddress());
+        g_cmd->SetGraphicsRootShaderResourceView(1u, fc.light_buf->GetGPUVirtualAddress());
+        g_cmd->SetGraphicsRootDescriptorTable(2u, SrvGpuHandle(kGBufSrvBase));
+        g_cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_cmd->DrawInstanced(3u, 1u, 0u, 0u);
+
+        D3D12_RESOURCE_BARRIER to_rt[5] = {
+            make_bar(g_gbuf_rt0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            make_bar(g_gbuf_rt1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            make_bar(g_gbuf_rt2, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            make_bar(g_depth_buf, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+            make_bar(g_pick_buf, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        };
+        g_cmd->ResourceBarrier(5u, to_rt);
     } else {
+        // Single-pass Forward+ PBR path.
         const float clear_color[4] = { 0.05f, 0.06f, 0.09f, 1.0f };
         g_cmd->ClearRenderTargetView(color_rtv, clear_color, 0u, nullptr);
         g_cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
@@ -2382,6 +3579,10 @@ void gfx_shutdown(void) {
     ReleaseSizeDependentTargets();
 
     if (g_fence_event) { CloseHandle(g_fence_event); g_fence_event = nullptr; }
+    if (g_pso_def_light) { g_pso_def_light->Release(); g_pso_def_light = nullptr; }
+    if (g_root_sig_def_light) { g_root_sig_def_light->Release(); g_root_sig_def_light = nullptr; }
+    if (g_pso_gbuf_wire) { g_pso_gbuf_wire->Release(); g_pso_gbuf_wire = nullptr; }
+    if (g_pso_gbuf) { g_pso_gbuf->Release(); g_pso_gbuf = nullptr; }
     if (g_pso_2d_add) { g_pso_2d_add->Release(); g_pso_2d_add = nullptr; }
     if (g_pso_2d) { g_pso_2d->Release(); g_pso_2d = nullptr; }
     if (g_root_sig_2d) { g_root_sig_2d->Release(); g_root_sig_2d = nullptr; }
@@ -2399,6 +3600,251 @@ void gfx_shutdown(void) {
     if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
     g_sprite_order.clear();
     g_srv_free_list.clear();
+}
+
+int32_t audio_init(uint32_t sample_rate, uint32_t block_frames) {
+    if (sample_rate < 8000u || sample_rate > 192000u || block_frames == 0u || block_frames > 16384u) {
+        return -1;
+    }
+
+    audio_shutdown();
+
+    {
+        std::lock_guard<std::mutex> lock(g_audio_mutex);
+        g_audio_capture_ring.assign(kAudioRingSamples, 0.0f);
+        g_audio_cap_read_idx = 0u;
+        g_audio_cap_write_idx = 0u;
+        g_audio_cap_count = 0u;
+        g_wasapi_ring.assign(kAudioRingSamples, 0.0f);
+        g_wasapi_read_pos.store(0u, std::memory_order_relaxed);
+        g_wasapi_write_pos.store(0u, std::memory_order_relaxed);
+        g_wasapi_active.store(false, std::memory_order_relaxed);
+        g_audio_stop_flag.store(false, std::memory_order_relaxed);
+        g_audio_sample_rate = sample_rate;
+        g_audio_block_frames = block_frames;
+        g_audio_initialized = true;
+        g_audio_thread = std::thread(WasapiRenderThreadMain, sample_rate, block_frames);
+    }
+    return 0;
+}
+
+int32_t audio_submit_pcm(const float* stereo_interleaved, size_t sample_count) {
+    if (sample_count > 0u && !stereo_interleaved) return -1;
+    if ((sample_count % 2u) != 0u) return -1;
+
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    if (!g_audio_initialized || g_audio_capture_ring.size() != kAudioRingSamples) return -1;
+    if (sample_count == 0u) return 0;
+
+    size_t start_offset = 0u;
+    size_t to_write = sample_count;
+    if (to_write >= kAudioRingSamples) {
+        start_offset = to_write - kAudioRingSamples;
+        to_write = kAudioRingSamples;
+        g_audio_cap_read_idx = 0u;
+        g_audio_cap_write_idx = 0u;
+        g_audio_cap_count = 0u;
+    } else if (g_audio_cap_count + to_write > kAudioRingSamples) {
+        const size_t drop = (g_audio_cap_count + to_write) - kAudioRingSamples;
+        g_audio_cap_read_idx = (g_audio_cap_read_idx + drop) % kAudioRingSamples;
+        g_audio_cap_count -= drop;
+    }
+
+    const bool push_wasapi = g_wasapi_active.load(std::memory_order_acquire) &&
+                             (g_wasapi_ring.size() == kAudioRingSamples);
+    const size_t w_pos = push_wasapi ? g_wasapi_write_pos.load(std::memory_order_relaxed) : 0u;
+    const size_t r_pos = push_wasapi ? g_wasapi_read_pos.load(std::memory_order_acquire) : 0u;
+    const size_t w_used = w_pos - r_pos;
+    const size_t w_free = (push_wasapi && w_used < kAudioRingSamples) ? (kAudioRingSamples - w_used) : 0u;
+    const size_t w_push = std::min(to_write, w_free) & ~static_cast<size_t>(1u);
+
+    for (size_t i = 0u; i < to_write; ++i) {
+        const float raw = stereo_interleaved[start_offset + i];
+        const float clean = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
+        g_audio_capture_ring[g_audio_cap_write_idx] = clean;
+        g_audio_cap_write_idx = (g_audio_cap_write_idx + 1u) % kAudioRingSamples;
+        if (i < w_push) {
+            g_wasapi_ring[(w_pos + i) & kAudioRingMask] = clean;
+        }
+    }
+    g_audio_cap_count += to_write;
+    if (push_wasapi && w_push > 0u) {
+        g_wasapi_write_pos.store(w_pos + w_push, std::memory_order_release);
+    }
+    return 0;
+}
+
+int32_t audio_read_captured_pcm(float* out_stereo, size_t sample_count) {
+    if (sample_count > 0u && !out_stereo) return -1;
+
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    if (!g_audio_initialized || g_audio_capture_ring.size() != kAudioRingSamples) return -1;
+    if (sample_count == 0u) return 0;
+
+    const size_t max_i32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    size_t to_read = std::min({sample_count, g_audio_cap_count, max_i32});
+    to_read &= ~static_cast<size_t>(1u);
+
+    for (size_t i = 0u; i < to_read; ++i) {
+        out_stereo[i] = g_audio_capture_ring[g_audio_cap_read_idx];
+        g_audio_cap_read_idx = (g_audio_cap_read_idx + 1u) % kAudioRingSamples;
+    }
+    g_audio_cap_count -= to_read;
+    return static_cast<int32_t>(to_read);
+}
+
+void audio_shutdown(void) {
+    g_audio_stop_flag.store(true, std::memory_order_release);
+    std::thread join_target;
+    {
+        std::lock_guard<std::mutex> lock(g_audio_mutex);
+        if (g_audio_thread.joinable()) {
+            join_target = std::move(g_audio_thread);
+        }
+    }
+    if (join_target.joinable()) {
+        join_target.join();
+    }
+
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    std::vector<float>().swap(g_audio_capture_ring);
+    std::vector<float>().swap(g_wasapi_ring);
+    g_audio_cap_read_idx = 0u;
+    g_audio_cap_write_idx = 0u;
+    g_audio_cap_count = 0u;
+    g_wasapi_read_pos.store(0u, std::memory_order_relaxed);
+    g_wasapi_write_pos.store(0u, std::memory_order_relaxed);
+    g_wasapi_active.store(false, std::memory_order_relaxed);
+    g_audio_sample_rate = 0u;
+    g_audio_block_frames = 0u;
+    g_audio_initialized = false;
+}
+
+int32_t plugin_load(const char* path) {
+    if (!path || path[0] == '\0') return -1;
+
+    int32_t slot_idx = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        for (int32_t i = 0; i < kMaxPluginSlots; ++i) {
+            if (!g_plugin_slots[static_cast<size_t>(i)].active) {
+                slot_idx = i;
+                g_plugin_slots[static_cast<size_t>(i)].active = true;
+                break;
+            }
+        }
+    }
+    if (slot_idx < 0) return -2;
+
+    auto release_slot = [slot_idx]() {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        g_plugin_slots[static_cast<size_t>(slot_idx)] = PluginSlot{};
+    };
+
+    HMODULE mod = LoadLibraryA(path);
+    if (!mod) {
+        release_slot();
+        return -3;
+    }
+
+    PluginSlot loaded = {};
+    loaded.active = true;
+    loaded.module = mod;
+    if (!LoadPluginSymbol(mod, "plugin_abi_version", loaded.fn_abi_version) ||
+        !LoadPluginSymbol(mod, "plugin_init", loaded.fn_init) ||
+        !LoadPluginSymbol(mod, "plugin_step", loaded.fn_step) ||
+        !LoadPluginSymbol(mod, "plugin_snapshot_save", loaded.fn_snapshot_save) ||
+        !LoadPluginSymbol(mod, "plugin_snapshot_load", loaded.fn_snapshot_load) ||
+        !LoadPluginSymbol(mod, "plugin_shutdown", loaded.fn_shutdown)) {
+        FreeLibrary(mod);
+        release_slot();
+        return -4;
+    }
+
+    if (loaded.fn_abi_version() != kExpectedPluginAbi) {
+        FreeLibrary(mod);
+        release_slot();
+        return -5;
+    }
+
+    const uint64_t hot_handle = loaded.fn_init();
+    if (hot_handle == 0u) {
+        FreeLibrary(mod);
+        release_slot();
+        return -6;
+    }
+    loaded.hot_handle = hot_handle;
+
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        g_plugin_slots[static_cast<size_t>(slot_idx)] = loaded;
+    }
+    return slot_idx;
+}
+
+int32_t plugin_step(int32_t handle, float dt, uint32_t entity_count, float* out_impulse_y) {
+    if (handle < 0 || handle >= kMaxPluginSlots || !out_impulse_y) return -1;
+
+    PluginStepFn fn = nullptr;
+    uint64_t hot_handle = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        const PluginSlot& slot = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!slot.active || !slot.fn_step || slot.hot_handle == 0u) return -1;
+        fn = slot.fn_step;
+        hot_handle = slot.hot_handle;
+    }
+    return fn(hot_handle, dt, entity_count, out_impulse_y);
+}
+
+int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written) {
+    if (handle < 0 || handle >= kMaxPluginSlots || !out_written || (out_len > 0u && !out_buf)) return -1;
+
+    PluginSnapshotSaveFn fn = nullptr;
+    uint64_t hot_handle = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        const PluginSlot& slot = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!slot.active || !slot.fn_snapshot_save || slot.hot_handle == 0u) return -1;
+        fn = slot.fn_snapshot_save;
+        hot_handle = slot.hot_handle;
+    }
+    return fn(hot_handle, out_buf, out_len, out_written);
+}
+
+int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len) {
+    if (handle < 0 || handle >= kMaxPluginSlots || (in_len > 0u && !in_buf)) return -1;
+
+    PluginSnapshotLoadFn fn = nullptr;
+    uint64_t hot_handle = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        const PluginSlot& slot = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!slot.active || !slot.fn_snapshot_load || slot.hot_handle == 0u) return -1;
+        fn = slot.fn_snapshot_load;
+        hot_handle = slot.hot_handle;
+    }
+    return fn(hot_handle, in_buf, in_len);
+}
+
+void plugin_unload(int32_t handle) {
+    if (handle < 0 || handle >= kMaxPluginSlots) return;
+
+    PluginSlot slot = {};
+    {
+        std::lock_guard<std::mutex> lock(g_plugin_mutex);
+        PluginSlot& ref = g_plugin_slots[static_cast<size_t>(handle)];
+        if (!ref.active) return;
+        slot = ref;
+        ref = PluginSlot{};
+    }
+
+    if (slot.fn_shutdown && slot.hot_handle != 0u) {
+        (void)slot.fn_shutdown(slot.hot_handle);
+    }
+    if (slot.module) {
+        FreeLibrary(slot.module);
+    }
 }
 
 } // extern "C"

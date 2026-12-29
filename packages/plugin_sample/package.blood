@@ -1,0 +1,10 @@
+/// Standalone hot-reloadable native Blood gameplay plugin sample (Milestone 3).
+Package {
+    name: "blood_plugin_sample"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["plugin_*"]
+    }
+}

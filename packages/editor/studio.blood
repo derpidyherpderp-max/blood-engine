@@ -52,6 +52,17 @@ pub const PLATFORMER_ORIGIN_X: f32 = -12.0
 pub const PLATFORMER_ORIGIN_Y: f32 = -6.5
 pub const PLATFORMER_VIEW_H: f32 = 13.0
 
+pub const FLOOR_UV_SCALE: f32 = 6.0
+pub const AUDIO_SAMPLE_RATE: u32 = 48000u32
+pub const AUDIO_BLOCK_FRAMES: u64 = 512u64
+pub const AUDIO_LITE_SAMPLE_RATE: u32 = 8000u32
+pub const AUDIO_LITE_BLOCK_FRAMES: u64 = 64u64
+pub const SHOWCASE_BP_NODE_COUNT: u32 = 14u32
+pub const SHOWCASE_LUA_NAME: str = "showcase.lua"
+pub const SHOWCASE_LUA_SOURCE: str = "local t = blood_get_time()\nlocal y = blood_get_pos_y()\nblood_log(\"studio_lua_ready\")\nblood_log(1, y + t * 0.1)\n"
+pub const SHOWCASE_PEDESTAL_HALF: f32 = 0.75
+pub const SHOWCASE_TORUS_RADIUS: f32 = 0.45
+
 /// Deferred filesystem action returned by `apply_ui_to_scene` so studio logic stays pure.
 @derive(Copy, Eq, Show)
 pub enum UiIoAction {
@@ -60,8 +71,8 @@ pub enum UiIoAction {
     Load,
 }
 
-/// Pre-allocated scratch buffers, M2 subsystem state, and render toggles reused across frames
-/// for strictly zero-allocation warm extraction.
+/// Pre-allocated scratch buffers, M2/M3 subsystem state, and render toggles reused across frames
+/// for strictly zero-allocation warm extraction and simulation.
 pub struct EditorBuffers {
     pub instances: Vec<blood_abi.RenderInstance>,
     pub lights: Vec<blood_abi.GpuLight>,
@@ -79,6 +90,18 @@ pub struct EditorBuffers {
     pub tilemap: blood_render.Tilemap2D,
     pub post_cfg_3d: blood_abi.PostProcessConfig,
     pub post_cfg_2d: blood_abi.PostProcessConfig,
+    pub physics_3d: blood_physics.PhysicsWorld3D,
+    pub physics_2d: blood_physics.PhysicsWorld2D,
+    pub phys_body_to_entity: Vec<blood_ecs.EntityId>,
+    pub phys_body_is_dynamic: Vec<u8>,
+    pub phys_2d_bodies: Vec<u32>,
+    pub phys_events: Vec<blood_physics.CollisionEvent>,
+    pub audio: blood_audio.AudioEngine,
+    pub audio_block: Vec<f32>,
+    pub bp_program: blood_script.BpProgram,
+    pub bp_vm: blood_script.BpVm,
+    pub lua_mgr: blood_script.LuaScriptManager,
+    pub lua_cmds: Vec<blood_script.ScriptCommand>,
     pub render_path: u8,
     pub shading_mode: u8,
     pub mode_2d: u8,
@@ -88,6 +111,17 @@ pub struct EditorBuffers {
     pub active_material_preset: u8,
     pub tilemap_brush: u8,
     pub seq_playing: u8,
+    pub hud_overlay_mode: u8,
+    pub dsp_preset: u8,
+    pub physics_active: u8,
+    pub plugin_loaded: u32,
+    pub plugin_abi_version: u32,
+    pub plugin_reload_count: u32,
+    pub plugin_snapshot_bytes: u32,
+    pub captured_frames: u32,
+    pub sfx_cooldown_steps: u32,
+    pub orb_entity_id: u32,
+    pub elapsed_s: f32,
 }
 
 /// Builds the deterministic 4-second showcase sequence animating torus spin, orb bob, and torch pulse.
@@ -239,8 +273,318 @@ priv fn build_initial_2d_post_config() -> blood_abi.PostProcessConfig {
     }
 }
 
-/// Allocates and reserves reusable editor frame buffers, M2 render/animation subsystems, and built-in assets.
-pub fn EditorBuffers.new() -> EditorBuffers {
+/// Compiles the default showcase bobbing Blueprint bytecode program.
+priv fn build_default_bp_program() -> blood_script.BpProgram {
+    let graph = blood_script.build_showcase_bob_blueprint()
+    try {
+        blood_script.compile_blueprint(graph)?
+    } catch {
+        blood_script.ScriptError { kind: _, msg: _ } => blood_script.BpProgram {
+            name: "showcase_bob_empty",
+            code: Vec.new(),
+            reg_count: 4u32,
+            var_count: 0u32,
+        },
+    }
+}
+
+/// Constructs a deterministic sandboxed Lua 5.1 manager with generous step budget.
+priv fn build_default_lua_mgr() -> blood_script.LuaScriptManager {
+    try {
+        blood_script.LuaScriptManager.new(0xB100_D303u64, 100_000u64)?
+    } catch {
+        blood_script.ScriptError { kind: _, msg: _ } => assert false,
+    }
+}
+
+/// Populates the 2D physics world from baked tilemap collider rects plus 4 dynamic showcase bodies.
+pub fn populate_physics_2d(mut bufs: EditorBuffers) {
+    let w2 = blood_physics.PhysicsWorld2D.with_capacity(64u64)
+    let rects = bufs.tilemap.bake_collider_rects(PLATFORMER_ORIGIN_X, PLATFORMER_ORIGIN_Y)
+    for r in rects {
+        let _sr = w2.add_static_rect(r.x, r.y, r.w, r.h, NO_ENTITY_ID)
+    }
+    bufs.phys_2d_bodies.clear()
+    // 0: Left oak crate (0.92x0.92 -> half 0.46), starts cleanly above floor y=-3.5.
+    let b_crate0 = w2.add_body(
+        .Dynamic,
+        .Box2D { half_extents: math.Vec2.new(0.46, 0.46) },
+        math.Vec2.new(-9.14, -2.20),
+        0.0,
+        2.0,
+        0.25,
+        0.70,
+        100u32,
+    )
+    // 1: Right oak crate (0.92x0.92 -> half 0.46).
+    let b_crate1 = w2.add_body(
+        .Dynamic,
+        .Box2D { half_extents: math.Vec2.new(0.46, 0.46) },
+        math.Vec2.new(2.66, -1.90),
+        0.0,
+        2.0,
+        0.25,
+        0.70,
+        101u32,
+    )
+    // 2: Hero capsule (0.78x1.28 -> r=0.39, half_h=0.25, total half_h=0.64).
+    let b_hero = w2.add_body(
+        .Dynamic,
+        .Capsule2D { radius: 0.39, half_height: 0.25 },
+        math.Vec2.new(-7.21, -1.70),
+        0.0,
+        1.5,
+        0.15,
+        0.65,
+        102u32,
+    )
+    // 3: Enemy box (0.82x0.82 -> half 0.41).
+    let b_enemy = w2.add_body(
+        .Dynamic,
+        .Box2D { half_extents: math.Vec2.new(0.41, 0.41) },
+        math.Vec2.new(1.26, -2.40),
+        0.0,
+        1.2,
+        0.30,
+        0.60,
+        103u32,
+    )
+    bufs.phys_2d_bodies.push(b_crate0)
+    bufs.phys_2d_bodies.push(b_crate1)
+    bufs.phys_2d_bodies.push(b_hero)
+    bufs.phys_2d_bodies.push(b_enemy)
+    let _old = std.mem.replace(mut bufs.physics_2d, w2)
+}
+
+/// Populates the 3D physics world from the 7 showcase entities (static ground/pedestal, 5 dynamic bodies).
+pub fn populate_physics_3d(scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) {
+    let w3 = blood_physics.PhysicsWorld3D.with_capacity(32u64)
+    bufs.phys_body_to_entity.clear()
+    bufs.phys_body_is_dynamic.clear()
+    bufs.orb_entity_id = NO_ENTITY_ID
+    let mesh_count = scene.world.meshes.len()
+    for s in 0..mesh_count {
+        let e = scene.world.meshes.entity_at(s)
+        if !scene.world.is_alive(e) {
+            continue
+        }
+        let mc = scene.world.meshes.get_at(s)
+        let loc = match scene.world.locals.slot_of(e) {
+            .Some(lslot) => scene.world.locals.get_at(lslot.to_u64()),
+            .None => blood_ecs.TransformLocal.identity(),
+        }
+        let tw = match scene.world.worlds.slot_of(e) {
+            .Some(wslot) => scene.world.worlds.get_at(wslot.to_u64()),
+            .None => blood_ecs.TransformWorld.identity(),
+        }
+        let world_pos = math.Vec3.new(tw.c3x, tw.c3y, tw.c3z)
+        if mc.mesh_id == blood_assets.MESH_PLANE {
+            let _bi = w3.add_body(
+                .Static,
+                .Plane { normal: math.Vec3.Y, offset: 0.0 },
+                math.Vec3.ZERO,
+                math.Quat.IDENTITY,
+                0.0,
+                0.35,
+                0.70,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(0u8)
+        } else if mc.mesh_id == blood_assets.MESH_CUBE {
+            let _bi = w3.add_body(
+                .Static,
+                .Box { half_extents: math.Vec3.new(loc.sx * 0.5, loc.sy * 0.5, loc.sz * 0.5) },
+                world_pos,
+                math.Quat.IDENTITY,
+                0.0,
+                0.30,
+                0.65,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(0u8)
+        } else if mc.mesh_id == blood_assets.MESH_CYLINDER {
+            let start_pos = math.Vec3.new(world_pos.x, world_pos.y + 0.55, world_pos.z)
+            let _bi = w3.add_body(
+                .Dynamic,
+                .Box { half_extents: math.Vec3.new(loc.sx * 0.5, loc.sy * 0.5, loc.sz * 0.5) },
+                start_pos,
+                math.Quat.IDENTITY,
+                4.0,
+                0.35,
+                0.65,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(1u8)
+        } else if mc.mesh_id == blood_assets.MESH_SPHERE && mc.emissive > 0.5 {
+            bufs.orb_entity_id = e.index
+            let _bi = w3.add_body(
+                .Dynamic,
+                .Sphere { radius: loc.sx * 0.5 },
+                world_pos,
+                math.Quat.IDENTITY,
+                1.2,
+                0.72,
+                0.35,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(1u8)
+        } else if mc.mesh_id == blood_assets.MESH_SPHERE {
+            let start_pos = math.Vec3.new(world_pos.x, world_pos.y + 0.80, world_pos.z)
+            let _bi = w3.add_body(
+                .Dynamic,
+                .Sphere { radius: loc.sx * 0.5 },
+                start_pos,
+                math.Quat.IDENTITY,
+                1.5,
+                0.68,
+                0.40,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(1u8)
+        } else if mc.mesh_id == blood_assets.MESH_CAPSULE {
+            let start_pos = math.Vec3.new(world_pos.x, world_pos.y + 0.85, world_pos.z)
+            let _bi = w3.add_body(
+                .Dynamic,
+                .Capsule { radius: loc.sx * 0.5, half_height: loc.sy * 0.5 },
+                start_pos,
+                math.Quat.IDENTITY,
+                2.2,
+                0.55,
+                0.50,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(1u8)
+        } else if mc.mesh_id == blood_assets.MESH_TORUS {
+            // Starts cleanly above pedestal top (y = 1.50) so it bounces down to resting y = 1.95.
+            let start_pos = math.Vec3.new(world_pos.x, world_pos.y + 0.60, world_pos.z)
+            let _bi = w3.add_body(
+                .Dynamic,
+                .Sphere { radius: SHOWCASE_TORUS_RADIUS },
+                start_pos,
+                math.Quat.IDENTITY,
+                1.8,
+                0.50,
+                0.50,
+                e.index,
+            )
+            bufs.phys_body_to_entity.push(e)
+            bufs.phys_body_is_dynamic.push(1u8)
+        }
+    }
+    let _old = std.mem.replace(mut bufs.physics_3d, w3)
+}
+
+/// Syncs dynamic 3D rigid-body transforms back into ECS local transforms without allocating.
+pub fn sync_physics_3d_to_scene(mut scene: blood_scene.SceneDoc, bufs: EditorBuffers) {
+    let bcount = bufs.phys_body_to_entity.len()
+    for bi in 0..bcount {
+        if bi >= bufs.phys_body_is_dynamic.len() {
+            break
+        }
+        if bufs.phys_body_is_dynamic[bi] == 0u8 {
+            continue
+        }
+        let e = bufs.phys_body_to_entity[bi]
+        if !scene.world.is_alive(e) {
+            continue
+        }
+        let pos = bufs.physics_3d.get_body_pos(bi.to_u32())
+        let rot = bufs.physics_3d.get_body_rot(bi.to_u32())
+        let local_pos = pos
+        if scene.world.hierarchy.slot_of(e) is .Some(hslot) {
+            let p_idx = scene.world.hierarchy.get_at(hslot.to_u64()).parent_index
+            if p_idx != blood_ecs.NO_PARENT {
+                let pe = resolve_entity_index(scene.world, p_idx)
+                if scene.world.worlds.slot_of(pe) is .Some(pwslot) {
+                    let pw = scene.world.worlds.get_at(pwslot.to_u64())
+                    local_pos = math.Vec3.new(pos.x - pw.c3x, pos.y - pw.c3y, pos.z - pw.c3z)
+                }
+            }
+        }
+        if scene.world.locals.slot_of(e) is .Some(lslot) {
+            let loc = scene.world.locals.get_at(lslot.to_u64())
+            let is_torus = match scene.world.meshes.slot_of(e) {
+                .Some(mslot) => scene.world.meshes.get_at(mslot.to_u64()).mesh_id == blood_assets.MESH_TORUS,
+                .None => false,
+            }
+            let out_rot = if is_torus {
+                math.Quat.from_xyzw(loc.rx, loc.ry, loc.rz, loc.rw)
+            } else {
+                rot
+            }
+            let _sl = scene.world.set_local(e, blood_ecs.TransformLocal {
+                px: local_pos.x, py: local_pos.y, pz: local_pos.z,
+                rx: out_rot.x, ry: out_rot.y, rz: out_rot.z, rw: out_rot.w,
+                sx: loc.sx, sy: loc.sy, sz: loc.sz,
+            })
+        }
+    }
+}
+
+/// Steps Milestone 3 warm simulation paths (3D/2D physics, Blueprint VM, and audio mixer block) with zero heap allocations.
+pub fn step_m3_hot_sim(
+    mut scene: blood_scene.SceneDoc,
+    mut bufs: EditorBuffers,
+    dt: f32,
+    run_physics: bool,
+) {
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.1 { dt } else { blood_scene.DEFAULT_FIXED_DT }
+    bufs.elapsed_s = bufs.elapsed_s + safe_dt
+
+    if run_physics {
+        bufs.physics_active = 1u8
+        bufs.physics_3d.step(safe_dt)
+        sync_physics_3d_to_scene(mut scene, bufs)
+        bufs.physics_3d.drain_events(mut bufs.phys_events)
+
+        let strong_impact = false
+        for ev in bufs.phys_events {
+            if ev.impulse > 0.4 {
+                strong_impact = true
+            }
+        }
+        if bufs.sfx_cooldown_steps > 0u32 {
+            bufs.sfx_cooldown_steps = bufs.sfx_cooldown_steps - 1u32
+        } else if strong_impact {
+            let _v = bufs.audio.play_sfx_3d(
+                blood_audio.SFX_IMPACT,
+                blood_audio.BUS_SFX,
+                math.Vec3.new(0.0, 1.0, 0.0),
+                math.Vec3.ZERO,
+                0.55,
+                1.0,
+                24.0,
+                1.0,
+                0.35,
+                false,
+            )
+            bufs.sfx_cooldown_steps = 10u32
+        }
+
+        bufs.physics_2d.step(safe_dt)
+        bufs.physics_2d.drain_events(mut bufs.phys_events)
+    }
+
+    try {
+        bufs.bp_vm.exec_tick(bufs.bp_program, safe_dt, bufs.elapsed_s, bufs.orb_entity_id)?
+    } catch {
+        blood_script.ScriptError { kind: _, msg } => {
+            push_log(mut bufs.logs, LOG_LEVEL_WARN, msg)
+        },
+    }
+
+    let blk_view = bufs.audio_block.view_of_mut()
+    bufs.audio.mix_block(mut blk_view)
+}
+
+/// Shared constructor assembling pre-reserved M2/M3 `EditorBuffers` around `audio_eng`.
+priv fn build_editor_buffers(move audio_eng: blood_audio.AudioEngine, block_frames: u64) -> EditorBuffers {
     let seq_player = blood_anim.SequencePlayer.new(build_showcase_sequence(), true)
     seq_player.scrub(SHOWCASE_SEQ_INITIAL_S)
     seq_player.play()
@@ -267,6 +611,18 @@ pub fn EditorBuffers.new() -> EditorBuffers {
         tilemap: build_platformer_tilemap(),
         post_cfg_3d: build_initial_3d_post_config(),
         post_cfg_2d: build_initial_2d_post_config(),
+        physics_3d: blood_physics.PhysicsWorld3D.with_capacity(32u64),
+        physics_2d: blood_physics.PhysicsWorld2D.with_capacity(64u64),
+        phys_body_to_entity: Vec.with_capacity(32u64),
+        phys_body_is_dynamic: Vec.with_capacity(32u64),
+        phys_2d_bodies: Vec.with_capacity(8u64),
+        phys_events: Vec.with_capacity(64u64),
+        audio: audio_eng,
+        audio_block: Vec.filled(block_frames * 2u64, 0.0),
+        bp_program: build_default_bp_program(),
+        bp_vm: blood_script.BpVm.new(64u64, 16u64, 32u64, 256u32),
+        lua_mgr: build_default_lua_mgr(),
+        lua_cmds: Vec.with_capacity(32u64),
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
         mode_2d: 0u8,
@@ -276,10 +632,42 @@ pub fn EditorBuffers.new() -> EditorBuffers {
         active_material_preset: 0u8,
         tilemap_brush: 1u8,
         seq_playing: 1u8,
+        hud_overlay_mode: 0u8,
+        dsp_preset: blood_audio.PRESET_STUDIO_FLAT,
+        physics_active: 0u8,
+        plugin_loaded: 0u32,
+        plugin_abi_version: 0u32,
+        plugin_reload_count: 0u32,
+        plugin_snapshot_bytes: 0u32,
+        captured_frames: 0u32,
+        sfx_cooldown_steps: 0u32,
+        orb_entity_id: NO_ENTITY_ID,
+        elapsed_s: 0.0,
     }
+    populate_physics_2d(mut buffers)
     populate_builtin_assets(mut buffers.assets)
-    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M2 initialized (Fwd+/Deferred PBR + 2D + Anim)")
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M3 initialized (Physics + Audio DSP + BP/Lua + Plugins)")
     buffers
+}
+
+/// Allocates and reserves M2/M3 `EditorBuffers`, optionally skipping 48 kHz procedural SFX baking for fast VM tests.
+pub fn EditorBuffers.with_audio_config(bake_sfx: bool) -> EditorBuffers {
+    if bake_sfx {
+        let eng = blood_audio.AudioEngine.new(AUDIO_SAMPLE_RATE, AUDIO_BLOCK_FRAMES)
+        build_editor_buffers(move eng, AUDIO_BLOCK_FRAMES)
+    } else {
+        let eng = blood_audio.AudioEngine.new_with_clips(
+            AUDIO_LITE_SAMPLE_RATE,
+            AUDIO_LITE_BLOCK_FRAMES,
+            Vec.new(),
+        )
+        build_editor_buffers(move eng, AUDIO_LITE_BLOCK_FRAMES)
+    }
+}
+
+/// Allocates and reserves full 48 kHz editor frame buffers and M2/M3 subsystems for native execution.
+pub fn EditorBuffers.new() -> EditorBuffers {
+    EditorBuffers.with_audio_config(true)
 }
 
 /// Computes the byte length of a UTF-8 character starting with lead byte `b`, or `0` on invalid lead.
@@ -426,6 +814,29 @@ priv fn populate_builtin_assets(mut assets: Vec<blood_abi.AssetEntry>) {
             pad2: 0u8,
             id: tex_ids[i],
             label: pack_label_72(tex_labels[i]),
+        })
+    }
+    let m3_kinds: [u8; 4] = [
+        ASSET_KIND_SCRIPT,
+        ASSET_KIND_SCRIPT,
+        ASSET_KIND_OTHER,
+        ASSET_KIND_AUDIO,
+    ]
+    let m3_ids: [u32; 4] = [20u32, 21u32, 22u32, 23u32]
+    let m3_labels: [str; 4] = [
+        "builtin://script/bp_showcase.bbp",
+        "builtin://script/showcase.lua",
+        "builtin://plugin/plugin_sample.so",
+        "builtin://audio/sfx_impact.wav",
+    ]
+    for i in 0..4u64 {
+        assets.push(blood_abi.AssetEntry {
+            kind: m3_kinds[i],
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+            id: m3_ids[i],
+            label: pack_label_72(m3_labels[i]),
         })
     }
 }
@@ -985,17 +1396,30 @@ pub fn build_platformer_2d_frame(mut bufs: EditorBuffers, aspect: f32) -> blood_
     push_sprite(mut bufs.sprites, 3.6, -1.7, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
     push_sprite(mut bufs.sprites, 7.2, -0.9, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
 
-    // 2 wooden crates using baked OpenPBR oak texture.
-    push_sprite(mut bufs.sprites, -9.6, -3.5, 0.92, 0.92, 0.95, 0.78, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
-    push_sprite(mut bufs.sprites, 2.2, -3.5, 0.92, 0.92, 0.95, 0.78, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
+    // 2 wooden crates, cyan hero (+ visor), and crimson enemy (+ eye) driven by live physics_2d bodies.
+    let c0_pos = math.Vec2.new(-9.14, -3.04)
+    let c1_pos = math.Vec2.new(2.66, -3.04)
+    let hero_pos = math.Vec2.new(-7.21, -2.86)
+    let enemy_pos = math.Vec2.new(1.26, -3.09)
+    if bufs.phys_2d_bodies.len() == 4u64 {
+        c0_pos = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[0u64])
+        c1_pos = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[1u64])
+        hero_pos = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[2u64])
+        enemy_pos = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[3u64])
+    }
 
-    // Cyan hero with bright visor highlight.
-    push_sprite(mut bufs.sprites, -7.6, -3.5, 0.78, 1.28, 0.14, 0.82, 0.96, 1.0, 0u32, 15, 0u32)
-    push_sprite(mut bufs.sprites, -7.36, -2.62, 0.48, 0.22, 0.92, 0.99, 1.0, 1.0, 0u32, 16, 0u32)
+    push_sprite(mut bufs.sprites, c0_pos.x - 0.46, c0_pos.y - 0.46, 0.92, 0.92, 0.95, 0.78, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
+    push_sprite(mut bufs.sprites, c1_pos.x - 0.46, c1_pos.y - 0.46, 0.92, 0.92, 0.95, 0.78, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
 
-    // Crimson patrolling enemy with eye highlight.
-    push_sprite(mut bufs.sprites, 0.85, -3.5, 0.82, 0.82, 0.92, 0.20, 0.28, 1.0, 0u32, 15, 0u32)
-    push_sprite(mut bufs.sprites, 0.98, -3.02, 0.20, 0.16, 1.0, 0.96, 0.82, 1.0, 0u32, 16, 0u32)
+    let hero_x = hero_pos.x - 0.39
+    let hero_y = hero_pos.y - 0.64
+    push_sprite(mut bufs.sprites, hero_x, hero_y, 0.78, 1.28, 0.14, 0.82, 0.96, 1.0, 0u32, 15, 0u32)
+    push_sprite(mut bufs.sprites, hero_x + 0.24, hero_y + 0.88, 0.48, 0.22, 0.92, 0.99, 1.0, 1.0, 0u32, 16, 0u32)
+
+    let enemy_x = enemy_pos.x - 0.41
+    let enemy_y = enemy_pos.y - 0.41
+    push_sprite(mut bufs.sprites, enemy_x, enemy_y, 0.82, 0.82, 0.92, 0.20, 0.28, 1.0, 0u32, 15, 0u32)
+    push_sprite(mut bufs.sprites, enemy_x + 0.13, enemy_y + 0.48, 0.20, 0.16, 1.0, 0.96, 0.82, 1.0, 0u32, 16, 0u32)
 
     // White goal flagpole + yellow flag + golden finial.
     push_sprite(mut bufs.sprites, 9.85, -1.5, 0.16, 2.95, 0.96, 0.97, 0.99, 1.0, 0u32, 14, 0u32)
@@ -1047,7 +1471,7 @@ priv fn push_gizmo_axis(
         tex_id: 0u32,
         material_id: 0u32,
         flags: blood_ecs.MESH_FLAG_VISIBLE,
-        pad0: 0u32,
+        uv_scale: 1.0,
     })
 }
 
@@ -1079,6 +1503,7 @@ pub fn extract_render_instances(
             NO_ENTITY_ID
         }
         let (tex_id, material_id) = showcase_texture_for_mesh(mc.mesh_id)
+        let uv_scale = if mc.mesh_id == blood_assets.MESH_PLANE { FLOOR_UV_SCALE } else { 1.0 }
         out.push(blood_abi.RenderInstance {
             model_c0: [tw.c0x, tw.c0y, tw.c0z, tw.c0w],
             model_c1: [tw.c1x, tw.c1y, tw.c1z, tw.c1w],
@@ -1095,7 +1520,7 @@ pub fn extract_render_instances(
             tex_id,
             material_id,
             flags: mc.flags,
-            pad0: 0u32,
+            uv_scale,
         })
     }
 
@@ -1619,6 +2044,119 @@ pub fn step_showcase_spin(mut scene: blood_scene.SceneDoc, dt: f32) {
             }
         }
     }
+}
+
+/// Builds the outbound 96-byte `AudioMixerState` snapshot from `bufs.audio` (zero heap allocation).
+pub fn sync_audio_to_ui(bufs: EditorBuffers) -> blood_abi.AudioMixerState {
+    let params = bufs.audio.dsp.params
+    blood_abi.AudioMixerState {
+        bus_gain: bufs.audio.bus_gain,
+        bus_peak: bufs.audio.bus_peak,
+        bus_rms: bufs.audio.bus_rms,
+        eq_low_db: params.eq_low_db,
+        eq_mid_db: params.eq_mid_db,
+        eq_high_db: params.eq_high_db,
+        lpf_cutoff_hz: params.lpf_cutoff_hz,
+        lpf_resonance: params.lpf_resonance,
+        reverb_wet: params.reverb_wet,
+        reverb_decay_s: params.reverb_decay_s,
+        integrated_lufs: bufs.audio.last_lufs,
+        true_peak_dbtp: bufs.audio.last_dbtp,
+        bus_mute_mask: bufs.audio.bus_mute_mask,
+        bus_solo_mask: bufs.audio.bus_solo_mask,
+        dsp_preset: bufs.dsp_preset,
+        act_trigger_sfx: 0u8,
+        active_voices: bufs.audio.active_voice_count(),
+        captured_frames: bufs.captured_frames,
+    }
+}
+
+/// Builds the outbound 64-byte `ScriptStudioState` snapshot from Blueprint/Lua/Plugin/Physics telemetry (zero heap allocation).
+pub fn sync_script_to_ui(bufs: EditorBuffers) -> blood_abi.ScriptStudioState {
+    let lua_steps = if bufs.lua_mgr.last_steps > 0u64 {
+        bufs.lua_mgr.last_steps.to_u32()
+    } else {
+        bufs.lua_mgr.last_host_calls
+    }
+    let active_contacts = if bufs.mode_2d != 0u8 {
+        bufs.physics_2d.contact_count().to_u32()
+    } else {
+        bufs.physics_3d.contact_count().to_u32()
+    }
+    blood_abi.ScriptStudioState {
+        bp_node_count: SHOWCASE_BP_NODE_COUNT,
+        bp_op_count: bufs.bp_program.code.len().to_u32(),
+        bp_last_steps: bufs.bp_vm.last_steps,
+        bp_step_budget: bufs.bp_vm.step_budget,
+        lua_script_count: bufs.lua_mgr.script_count,
+        lua_last_steps: lua_steps,
+        lua_reload_count: bufs.lua_mgr.reload_count,
+        lua_error_count: bufs.lua_mgr.error_count,
+        plugin_loaded: bufs.plugin_loaded,
+        plugin_abi_version: bufs.plugin_abi_version,
+        plugin_reload_count: bufs.plugin_reload_count,
+        plugin_snapshot_bytes: bufs.plugin_snapshot_bytes,
+        physics_body_count: bufs.physics_3d.body_count().to_u32(),
+        physics_contact_count: active_contacts,
+        physics_2d_body_count: bufs.physics_2d.body_count().to_u32(),
+        act_bp_run: 0u8,
+        act_lua_reload: 0u8,
+        act_plugin_reload: 0u8,
+        hud_overlay_mode: bufs.hud_overlay_mode,
+    }
+}
+
+/// Applies returned M3 mixer controls, DSP preset switching, and script/plugin trigger actions.
+pub fn apply_m3_ui(
+    mut bufs: EditorBuffers,
+    audio_ui: blood_abi.AudioMixerState,
+    script_ui: blood_abi.ScriptStudioState,
+) {
+    for b in 0u32..4u32 {
+        let bi = b.to_u64()
+        bufs.audio.set_bus_gain(b, audio_ui.bus_gain[bi])
+        let bit = (1u32 << b).to_u8()
+        bufs.audio.set_bus_mute(b, (audio_ui.bus_mute_mask & bit) != 0u8)
+        bufs.audio.set_bus_solo(b, (audio_ui.bus_solo_mask & bit) != 0u8)
+    }
+    if audio_ui.dsp_preset <= blood_audio.PRESET_UNDERWATER_MUFFLED
+        && audio_ui.dsp_preset != bufs.dsp_preset
+    {
+        bufs.dsp_preset = audio_ui.dsp_preset
+        bufs.audio.set_dsp_preset(bufs.dsp_preset)
+    }
+    if audio_ui.act_trigger_sfx != 0u8 {
+        let sfx_id = (audio_ui.act_trigger_sfx - 1u8).to_u32() % blood_audio.SFX_COUNT.to_u32()
+        let _v = bufs.audio.play_sfx_ui(sfx_id, 0.72, false)
+    }
+
+    if script_ui.act_bp_run != 0u8 {
+        try {
+            bufs.bp_vm.exec_tick(
+                bufs.bp_program,
+                blood_scene.DEFAULT_FIXED_DT,
+                bufs.elapsed_s,
+                bufs.orb_entity_id,
+            )?
+        } catch {
+            blood_script.ScriptError { kind: _, msg } => {
+                push_log(mut bufs.logs, LOG_LEVEL_WARN, msg)
+            },
+        }
+    }
+    if script_ui.act_lua_reload != 0u8 {
+        let ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
+        if ok {
+            push_log(mut bufs.logs, LOG_LEVEL_INFO, "Reloaded showcase.lua")
+        } else {
+            push_log(mut bufs.logs, LOG_LEVEL_WARN, "showcase.lua reload failed")
+        }
+    }
+    if script_ui.act_plugin_reload != 0u8 {
+        bufs.plugin_reload_count = bufs.plugin_reload_count + 1u32
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Plugin reload requested")
+    }
+    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode != 0u8 { 1u8 } else { 0u8 }
 }
 
 /// Returns a zeroed `InputSnapshot` configured for a 1280x720 viewport.

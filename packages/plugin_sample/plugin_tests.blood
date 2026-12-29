@@ -1,0 +1,226 @@
+/// Unit tests for `blood_plugin_sample` C-ABI lifecycle, snapshots, and `hot_tick`.
+namespace blood_plugin_sample
+
+priv fn decode_u64_le_test(buf: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        let shift = i * 8u64
+        acc = acc | (buf[offset + i].to_u64() << shift)
+    }
+    acc
+}
+
+priv fn decode_u32_le_test(buf: [u8], offset: u64) -> u32 {
+    buf[offset].to_u32()
+        | (buf[offset + 1u64].to_u32() << 8u32)
+        | (buf[offset + 2u64].to_u32() << 16u32)
+        | (buf[offset + 3u64].to_u32() << 24u32)
+}
+
+test "plugin ABI version and struct layout match contract" {
+    assert plugin_abi_version() == 3u32
+    assert PLUGIN_ABI_VERSION == 3u32
+    assert SNAPSHOT_BYTES == 32u64
+    assert std.mem.size_of<PluginState>() == 24
+    assert std.mem.align_of<PluginState>() == 8
+}
+
+test "crc32_ieee matches standard IEEE 802.3 check vector" {
+    let data = std.bytes.of_str("123456789")
+    assert crc32_ieee(data, data.len()) == 0xCBF43926u32
+}
+
+test "hot_tick advances tick count and stays finite across edge inputs" {
+    let st = PluginState {
+        tick_count: 0u64,
+        phase: 0.0,
+        impulse_scale: 1.5,
+        bounce_energy: 0.85,
+        pad0: 0u32,
+    }
+    let imp0 = hot_tick(mut st, 0.016)
+    assert st.tick_count == 1u64
+    assert std.f32.is_finite(imp0)
+    assert imp0 >= 0.0
+    assert st.phase > 0.0
+
+    let imp_huge = hot_tick(mut st, 999.0)
+    assert st.tick_count == 2u64
+    assert std.f32.is_finite(imp_huge)
+    assert imp_huge >= 0.0
+
+    let imp_neg = hot_tick(mut st, -5.0)
+    assert st.tick_count == 3u64
+    assert std.f32.is_finite(imp_neg)
+    assert imp_neg >= 0.0
+
+    let imp_nan = hot_tick(mut st, std.f32.NAN)
+    assert st.tick_count == 4u64
+    assert std.f32.is_finite(imp_nan)
+    assert imp_nan >= 0.0
+
+    let imp_inf = hot_tick(mut st, std.f32.INFINITY)
+    assert st.tick_count == 5u64
+    assert std.f32.is_finite(imp_inf)
+    assert imp_inf >= 0.0
+}
+
+@tag("native")
+test "plugin init, step, snapshot save, shutdown, re-init, load, and continuity reach tick_count 10" {
+    let h1 = plugin_init()
+    assert h1 != 0u64
+
+    let imp = 0.0
+    for _i in 0u32..5u32 {
+        let rc = plugin_step(h1, 0.016, 4u32, mut imp)
+        assert rc == 0i32
+        assert std.f32.is_finite(imp)
+        assert imp >= 0.0
+    }
+
+    let snap = Vec.filled(32u64, 0u8)
+    let written = 0u32
+    assert plugin_snapshot_save(h1, mut snap, mut written) == 0i32
+    assert written == 32u32
+    assert snap[0u64] == 0x42u8
+    assert snap[1u64] == 0x50u8
+    assert snap[2u64] == 0x4Cu8
+    assert snap[3u64] == 0x47u8
+    assert decode_u32_le_test(snap, 4u64) == 3u32
+    assert decode_u64_le_test(snap, 8u64) == 5u64
+    let expected_crc = crc32_ieee(snap, 28u64)
+    assert decode_u32_le_test(snap, 28u64) == expected_crc
+
+    assert plugin_shutdown(h1) == 0i32
+    // Double shutdown must report invalid handle.
+    assert plugin_shutdown(h1) < 0i32
+
+    let h2 = plugin_init()
+    assert h2 != 0u64
+    assert plugin_snapshot_load(h2, snap) == 0i32
+
+    let imp2 = 0.0
+    for _j in 0u32..5u32 {
+        let rc = plugin_step(h2, 0.016, 4u32, mut imp2)
+        assert rc == 0i32
+        assert std.f32.is_finite(imp2)
+        assert imp2 >= 0.0
+    }
+
+    let snap2 = Vec.filled(32u64, 0u8)
+    let written2 = 0u32
+    assert plugin_snapshot_save(h2, mut snap2, mut written2) == 0i32
+    assert written2 == 32u32
+    assert decode_u64_le_test(snap2, 8u64) == 10u64
+
+    // Compare against an uninterrupted 10-step run to confirm exact state continuity.
+    let h_ref = plugin_init()
+    assert h_ref != 0u64
+    let imp_ref = 0.0
+    for _k in 0u32..10u32 {
+        assert plugin_step(h_ref, 0.016, 4u32, mut imp_ref) == 0i32
+    }
+    let snap_ref = Vec.filled(32u64, 0u8)
+    let written_ref = 0u32
+    assert plugin_snapshot_save(h_ref, mut snap_ref, mut written_ref) == 0i32
+    assert written_ref == 32u32
+    for idx in 0u64..32u64 {
+        assert snap2[idx] == snap_ref[idx]
+    }
+    assert std.f32.to_bits(imp2) == std.f32.to_bits(imp_ref)
+
+    assert plugin_shutdown(h2) == 0i32
+    assert plugin_shutdown(h_ref) == 0i32
+}
+
+@tag("native")
+test "plugin rejects bad CRC, bad magic, bad version, non-finite floats, and short buffers" {
+    let h = plugin_init()
+    assert h != 0u64
+
+    let imp = 0.0
+    assert plugin_step(h, 0.02, 2u32, mut imp) == 0i32
+
+    let snap = Vec.filled(32u64, 0u8)
+    let written = 0u32
+    assert plugin_snapshot_save(h, mut snap, mut written) == 0i32
+    assert written == 32u32
+
+    // Short buffer on save and load.
+    let short_buf = Vec.filled(31u64, 0u8)
+    let short_written = 99u32
+    assert plugin_snapshot_save(h, mut short_buf, mut short_written) < 0i32
+    assert short_written == 0u32
+    assert plugin_snapshot_load(h, short_buf) < 0i32
+
+    // Bad CRC.
+    let bad_crc = snap.clone()
+    bad_crc[10u64] = bad_crc[10u64] ^ 0x01u8
+    assert plugin_snapshot_load(h, bad_crc) < 0i32
+
+    // Bad magic (with recomputed CRC so magic check specifically triggers).
+    let bad_magic = snap.clone()
+    bad_magic[0u64] = 0x58u8
+    let bad_magic_crc = crc32_ieee(bad_magic, 28u64)
+    bad_magic[28u64] = (bad_magic_crc & 0xFFu32).to_u8()
+    bad_magic[29u64] = ((bad_magic_crc >> 8u32) & 0xFFu32).to_u8()
+    bad_magic[30u64] = ((bad_magic_crc >> 16u32) & 0xFFu32).to_u8()
+    bad_magic[31u64] = ((bad_magic_crc >> 24u32) & 0xFFu32).to_u8()
+    assert plugin_snapshot_load(h, bad_magic) < 0i32
+
+    // Bad version (with recomputed CRC).
+    let bad_ver = snap.clone()
+    bad_ver[4u64] = 2u8
+    let bad_ver_crc = crc32_ieee(bad_ver, 28u64)
+    bad_ver[28u64] = (bad_ver_crc & 0xFFu32).to_u8()
+    bad_ver[29u64] = ((bad_ver_crc >> 8u32) & 0xFFu32).to_u8()
+    bad_ver[30u64] = ((bad_ver_crc >> 16u32) & 0xFFu32).to_u8()
+    bad_ver[31u64] = ((bad_ver_crc >> 24u32) & 0xFFu32).to_u8()
+    assert plugin_snapshot_load(h, bad_ver) < 0i32
+
+    // Non-finite phase (NaN with valid CRC).
+    let bad_nan = snap.clone()
+    let nan_bits = std.f32.to_bits(std.f32.NAN)
+    bad_nan[16u64] = (nan_bits & 0xFFu32).to_u8()
+    bad_nan[17u64] = ((nan_bits >> 8u32) & 0xFFu32).to_u8()
+    bad_nan[18u64] = ((nan_bits >> 16u32) & 0xFFu32).to_u8()
+    bad_nan[19u64] = ((nan_bits >> 24u32) & 0xFFu32).to_u8()
+    let bad_nan_crc = crc32_ieee(bad_nan, 28u64)
+    bad_nan[28u64] = (bad_nan_crc & 0xFFu32).to_u8()
+    bad_nan[29u64] = ((bad_nan_crc >> 8u32) & 0xFFu32).to_u8()
+    bad_nan[30u64] = ((bad_nan_crc >> 16u32) & 0xFFu32).to_u8()
+    bad_nan[31u64] = ((bad_nan_crc >> 24u32) & 0xFFu32).to_u8()
+    assert plugin_snapshot_load(h, bad_nan) < 0i32
+
+    // Ensure failed loads did not overwrite valid state.
+    let verify_snap = Vec.filled(32u64, 0u8)
+    let verify_written = 0u32
+    assert plugin_snapshot_save(h, mut verify_snap, mut verify_written) == 0i32
+    assert decode_u64_le_test(verify_snap, 8u64) == 1u64
+
+    assert plugin_shutdown(h) == 0i32
+}
+
+@tag("native")
+test "plugin rejects invalid handles across lifecycle calls" {
+    let imp = 42.0
+    assert plugin_step(0u64, 0.016, 1u32, mut imp) < 0i32
+    assert imp == 0.0
+
+    let buf = Vec.filled(32u64, 0u8)
+    let written = 77u32
+    assert plugin_snapshot_save(0u64, mut buf, mut written) < 0i32
+    assert written == 0u32
+    assert plugin_snapshot_save(0xDEADBEEFu64, mut buf, mut written) < 0i32
+    assert written == 0u32
+
+    // Save a valid snapshot so load hits the invalid-handle branch.
+    let h = plugin_init()
+    assert h != 0u64
+    assert plugin_snapshot_save(h, mut buf, mut written) == 0i32
+    assert plugin_snapshot_load(0u64, buf) < 0i32
+    assert plugin_snapshot_load(0xDEADBEEFu64, buf) < 0i32
+    assert plugin_shutdown(0u64) < 0i32
+    assert plugin_shutdown(0xDEADBEEFu64) < 0i32
+    assert plugin_shutdown(h) == 0i32
+}

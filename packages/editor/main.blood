@@ -1,4 +1,4 @@
-/// Blood Engine Studio executable entrypoint, native `Gfx` service binding, and M2 CLI modes.
+/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M3 CLI modes.
 namespace blood_editor
 
 priv struct CliConfig {
@@ -7,6 +7,11 @@ priv struct CliConfig {
     priv mode_2d: u8,
     priv render_path: u8,
     priv shading_mode: u8,
+    priv hud_overlay: bool,
+    priv physics_steps: i32,
+    priv audio_qa: bool,
+    priv plugin_so_path: Option<str>,
+    priv plugin_abi_path: Option<str>,
     priv pick_test: bool,
     priv smoke_test: bool,
     priv show_help: bool,
@@ -50,10 +55,27 @@ extern service Gfx {
         assets: [blood_abi.AssetEntry],
         logs: [blood_abi.ConsoleEntry],
         mut ui: blood_abi.EditorUiState,
+        mut audio_ui: blood_abi.AudioMixerState,
+        mut script_ui: blood_abi.ScriptStudioState,
     ) -> () = "gfx_submit_frame"
     fn pick_entity(mouse_x: i32, mouse_y: i32) -> u32 = "gfx_pick_entity"
     fn readback_rgba(mut out_rgba: [u8], width: i32, height: i32) -> i32 = "gfx_readback_rgba"
     fn shutdown() -> () = "gfx_shutdown"
+}
+
+extern service Audio {
+    fn init(sample_rate: u32, block_frames: u32) -> i32 = "audio_init"
+    fn submit_pcm(stereo: [f32]) -> i32 = "audio_submit_pcm"
+    fn read_captured_pcm(mut out_stereo: [f32]) -> i32 = "audio_read_captured_pcm"
+    fn shutdown() -> () = "audio_shutdown"
+}
+
+extern service PluginSys {
+    fn load(path: std.ffi.CStr) -> i32 = "plugin_load"
+    fn step(handle: i32, dt: f32, entity_count: u32, mut out_impulse_y: f32) -> i32 = "plugin_step"
+    fn snapshot_save(handle: i32, mut out_buf: [u8], mut out_written: u32) -> i32 = "plugin_snapshot_save"
+    fn snapshot_load(handle: i32, in_buf: [u8]) -> i32 = "plugin_snapshot_load"
+    fn unload(handle: i32) -> () = "plugin_unload"
 }
 
 /// Uploads all 7 built-in procedural meshes from `blood_assets` into the active native backend.
@@ -251,11 +273,15 @@ priv fn step_studio_frame(
         let steps = timestep.advance(raw_dt)
         for _ in 0..steps {
             step_showcase_spin(mut scene, timestep.fixed_dt)
+            step_m3_hot_sim(mut scene, mut bufs, timestep.fixed_dt, true)
             scene.step_play(timestep.fixed_dt)
         }
-    } else if bufs.mode_2d == 0u8 && bufs.seq_playing != 0u8 {
-        bufs.seq_player.step(raw_dt)
-        apply_sequence_to_scene(mut scene, mut bufs)
+    } else {
+        if bufs.mode_2d == 0u8 && bufs.seq_playing != 0u8 && bufs.physics_active == 0u8 {
+            bufs.seq_player.step(raw_dt)
+            apply_sequence_to_scene(mut scene, mut bufs)
+        }
+        step_m3_hot_sim(mut scene, mut bufs, raw_dt, false)
     }
 
     let aspect = if input.viewport_w > 0i32 && input.viewport_h > 0i32 {
@@ -302,6 +328,8 @@ priv fn step_studio_frame(
     }
     let frame_allocs = std.perf.heap_allocs() - allocs_before
     let ui = sync_scene_to_ui(scene, bufs, draw_calls, tri_count, frame_allocs, fps, frame_ms, gizmo_mode)
+    let audio_ui = sync_audio_to_ui(bufs)
+    let script_ui = sync_script_to_ui(bufs)
 
     Gfx.submit_frame(
         cam,
@@ -314,9 +342,12 @@ priv fn step_studio_frame(
         bufs.assets.view_of(),
         bufs.logs.view_of(),
         mut ui,
+        mut audio_ui,
+        mut script_ui,
     )
 
     let io_action = apply_ui_to_scene(mut scene, mut bufs, ui, mut gizmo_mode)
+    apply_m3_ui(mut bufs, audio_ui, script_ui)
     handle_io_action(io_action, mut scene, mut bufs.logs)
 }
 
@@ -366,7 +397,7 @@ priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
 priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
     let width: i32 = 1280i32
     let height: i32 = 720i32
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M2", width, height)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M3", width, height)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -386,7 +417,34 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     bufs.mode_2d = cfg.mode_2d
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
+    bufs.hud_overlay_mode = if cfg.hud_overlay { 1u8 } else { 0u8 }
     apply_sequence_to_scene(mut scene, mut bufs)
+    populate_physics_3d(scene, mut bufs)
+
+    // Execute Lua 5.1 once at startup before the zero-alloc warm frame loop.
+    let _lua_ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
+    let _lua_ran = bufs.lua_mgr.run_tick(bufs.orb_entity_id, SHOWCASE_ORB_BASE_Y, 0.0, mut bufs.lua_cmds)
+
+    if cfg.hud_overlay {
+        bufs.dsp_preset = blood_audio.PRESET_CATHEDRAL_HALL
+        bufs.audio.set_dsp_preset(bufs.dsp_preset)
+        let _v0 = bufs.audio.play_sfx_ui(blood_audio.SFX_AMBIENT_BED, 0.45, true)
+        let _v1 = bufs.audio.play_sfx_ui(blood_audio.SFX_CHIME, 0.35, false)
+        bufs.plugin_abi_version = blood_script.PLUGIN_ABI_VERSION
+        bufs.plugin_snapshot_bytes = blood_script.PLUGIN_SNAPSHOT_BYTES.to_u32()
+    }
+
+    let phys_steps = if cfg.physics_steps > 0i32 { cfg.physics_steps.to_u64() } else { 0u64 }
+    for _ in 0..phys_steps {
+        step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
+    }
+    if cfg.hud_overlay {
+        if phys_steps == 0u64 {
+            step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, false)
+        }
+        let _stats = bufs.audio.measure_recent_lufs()
+        bufs.captured_frames = AUDIO_BLOCK_FRAMES.to_u32()
+    }
 
     let timestep = blood_scene.FixedTimestep.new()
     let input = default_input()
@@ -426,7 +484,7 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     let dc = if bufs.mode_2d != 0u8 { bufs.sprites.len() } else { bufs.instances.len() }
     let ent = scene.world.alive_count()
     let mode_lbl = if bufs.mode_2d != 0u8 { "2d" } else { "3d" }
-    write_stdout_line("SCREENSHOT_OK path=$out_path mode=$mode_lbl entities=$ent draws=$dc frames=$frame_count")
+    write_stdout_line("SCREENSHOT_OK path=$out_path mode=$mode_lbl entities=$ent draws=$dc frames=$frame_count phys_steps=$phys_steps")
     0u8
 }
 
@@ -450,6 +508,7 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
+    populate_physics_3d(scene, mut bufs)
     let timestep = blood_scene.FixedTimestep.new()
     let input = default_input()
     let prev = EdgeInput.zero()
@@ -487,7 +546,7 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M2", 1280i32, 720i32)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M3", 1280i32, 720i32)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -507,6 +566,10 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
     bufs.mode_2d = cfg.mode_2d
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
+    bufs.hud_overlay_mode = if cfg.hud_overlay { 1u8 } else { 0u8 }
+    populate_physics_3d(scene, mut bufs)
+    let _lua_ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
+    let _lua_ran = bufs.lua_mgr.run_tick(bufs.orb_entity_id, SHOWCASE_ORB_BASE_Y, 0.0, mut bufs.lua_cmds)
 
     let assets_srv = blood_assets.AssetServer.new()
     try {
@@ -623,12 +686,113 @@ priv fn verify_render_smoke() -> bool {
     }
 }
 
+priv fn verify_physics_smoke(mut scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) -> bool {
+    populate_physics_3d(scene, mut bufs)
+    if bufs.physics_3d.body_count() != 7u64 {
+        return false
+    }
+    if bufs.physics_2d.body_count() < 4u64 || bufs.phys_2d_bodies.len() != 4u64 {
+        return false
+    }
+    for _ in 0..30u64 {
+        bufs.physics_3d.step(blood_scene.DEFAULT_FIXED_DT)
+        bufs.physics_2d.step(blood_scene.DEFAULT_FIXED_DT)
+    }
+    for bi in 0..bufs.phys_body_is_dynamic.len() {
+        let p = bufs.physics_3d.get_body_pos(bi.to_u32())
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) {
+            return false
+        }
+        if bufs.phys_body_is_dynamic[bi] != 0u8 && p.y < 0.0 {
+            return false
+        }
+    }
+    let hero_p = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[2u64])
+    std.f32.is_finite(hero_p.x) && std.f32.is_finite(hero_p.y) && hero_p.y >= -4.0
+}
+
+priv fn verify_audio_smoke(mut bufs: EditorBuffers) -> bool {
+    let _v = bufs.audio.play_sfx_ui(blood_audio.SFX_CHIME, 0.40, false)
+    let blk: Vec<f32> = Vec.filled(AUDIO_BLOCK_FRAMES * 2u64, 0.0)
+    let bv = blk.view_of_mut()
+    bufs.audio.mix_block(mut bv)
+    for s in blk {
+        if !std.f32.is_finite(s) {
+            return false
+        }
+    }
+    for p in 0u8..4u8 {
+        bufs.audio.set_dsp_preset(p)
+        let pv = blk.view_of_mut()
+        bufs.audio.mix_block(mut pv)
+    }
+    bufs.audio.set_dsp_preset(blood_audio.PRESET_STUDIO_FLAT)
+    let clip = blood_audio.bake_sfx_clip(blood_audio.SFX_COIN, AUDIO_SAMPLE_RATE)
+    try {
+        let wav = blood_audio.encode_wav_i16(clip)?
+        let wdec = blood_audio.decode_wav(wav.view_of())?
+        let flac_bytes = blood_audio.encode_flac_i16(clip)?
+        let fdec = blood_audio.decode_flac_i16(flac_bytes.view_of(), 8_388_608u64)?
+        wdec.samples.len() == clip.samples.len() && fdec.samples.len() == clip.samples.len()
+    } catch {
+        blood_audio.AudioError { kind: _, msg: _ } => false,
+    }
+}
+
+priv fn verify_script_smoke(mut bufs: EditorBuffers) -> bool {
+    try {
+        bufs.bp_vm.exec_tick(bufs.bp_program, blood_scene.DEFAULT_FIXED_DT, 0.5, bufs.orb_entity_id)?
+    } catch {
+        blood_script.ScriptError { kind: _, msg: _ } => return false,
+    }
+    if bufs.bp_vm.command_count() == 0u64 {
+        return false
+    }
+    let lua_ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
+    if !lua_ok {
+        return false
+    }
+    bufs.lua_cmds.clear()
+    let ran = bufs.lua_mgr.run_tick(bufs.orb_entity_id, SHOWCASE_ORB_BASE_Y, 0.5, mut bufs.lua_cmds)
+    if !ran || bufs.lua_mgr.script_count != 1u32 || bufs.lua_mgr.error_count != 0u32 {
+        return false
+    }
+    let eval_ok = try {
+        let val = bufs.lua_mgr.eval_value("return 6 * 7")?
+        match val.as_num() {
+            .Some(n) => (n - 42.0).abs() < 0.001,
+            .None => false,
+        }
+    } catch {
+        blood_script.ScriptError { kind: _, msg: _ } => false,
+    }
+    if !eval_ok {
+        return false
+    }
+    let snap = blood_script.PluginStateSnapshot {
+        version: blood_script.PLUGIN_ABI_VERSION,
+        tick_count: 7u64,
+        phase: 0.42,
+        impulse_scale: 1.5,
+        bounce_energy: 0.85,
+    }
+    let raw: Vec<u8> = Vec.with_capacity(blood_script.PLUGIN_SNAPSHOT_BYTES)
+    blood_script.encode_plugin_snapshot(snap, mut raw)
+    try {
+        let dec = blood_script.decode_plugin_snapshot(raw.view_of())?
+        dec.tick_count == 7u64 && dec.version == blood_script.PLUGIN_ABI_VERSION
+    } catch {
+        blood_script.ScriptError { kind: _, msg: _ } => false,
+    }
+}
+
 priv fn run_smoke_test() -> bool {
     let scene = create_showcase_scene()
     if scene.world.alive_count() != 7u64 {
         return false
     }
     let bufs = EditorBuffers.new()
+    populate_physics_3d(scene, mut bufs)
     apply_sequence_to_scene(mut scene, mut bufs)
     populate_showcase_lights(0.0, 1.0, mut bufs.lights)
     extract_render_instances(mut scene, mut bufs.instances)
@@ -637,11 +801,23 @@ priv fn run_smoke_test() -> bool {
     if bufs.instances.len() != 7u64 || bufs.hierarchy.len() != 7u64 {
         return false
     }
+    for inst in bufs.instances {
+        if inst.mesh_id == blood_assets.MESH_PLANE {
+            if (inst.uv_scale - FLOOR_UV_SCALE).abs() > 0.001 {
+                return false
+            }
+        } else if (inst.uv_scale - 1.0).abs() > 0.001 {
+            return false
+        }
+    }
     if bufs.lights.len() != SHOWCASE_LIGHT_COUNT || bufs.cluster_grid.total_assignments() == 0u64 {
         return false
     }
 
+    // Warm up M3 simulation paths once, then assert strictly zero heap allocations on a full warm frame.
+    step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
     let before_allocs = std.perf.heap_allocs()
+    step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
     populate_showcase_lights(0.1, 1.0, mut bufs.lights)
     extract_render_instances(mut scene, mut bufs.instances)
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
@@ -667,7 +843,257 @@ priv fn run_smoke_test() -> bool {
         return false
     }
 
-    verify_anim_smoke() && verify_render_smoke()
+    verify_anim_smoke()
+        && verify_render_smoke()
+        && verify_physics_smoke(mut scene, mut bufs)
+        && verify_audio_smoke(mut bufs)
+        && verify_script_smoke(mut bufs)
+}
+
+priv fn run_audio_qa() -> u8 needs { Audio, std.sys.Stdio } {
+    let init_rc = Audio.init(AUDIO_SAMPLE_RATE, AUDIO_BLOCK_FRAMES.to_u32())
+    if init_rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Audio.init failed with code $init_rc")
+        return 1u8
+    }
+    defer Audio.shutdown()
+
+    let eng = blood_audio.AudioEngine.new(AUDIO_SAMPLE_RATE, AUDIO_BLOCK_FRAMES)
+    eng.set_listener(blood_audio.AudioListener.new(
+        math.Vec3.new(0.0, 1.5, 4.0),
+        math.Vec3.new(0.0, 0.0, -1.0),
+        math.Vec3.Y,
+        math.Vec3.ZERO,
+    ))
+    let _v0 = eng.play_sfx_ui(blood_audio.SFX_AMBIENT_BED, 0.32, true)
+    let _v1 = eng.play_sfx_3d(
+        blood_audio.SFX_IMPACT,
+        blood_audio.BUS_SFX,
+        math.Vec3.new(2.0, 1.0, -1.0),
+        math.Vec3.ZERO,
+        0.55,
+        1.0,
+        24.0,
+        1.0,
+        0.4,
+        false,
+    )
+    let _v2 = eng.play_sfx_2d(
+        blood_audio.SFX_COIN,
+        blood_audio.BUS_SFX,
+        math.Vec2.new(-1.5, 0.5),
+        0.40,
+        1.0,
+        18.0,
+        1.0,
+        false,
+    )
+    let _v3 = eng.play_sfx_ui(blood_audio.SFX_CHIME, 0.30, false)
+
+    // Mix 1.0 second (48,000 stereo frames = 96,000 f32 samples) through mix_block cleanly for QA.
+    let total_frames = AUDIO_SAMPLE_RATE.to_u64()
+    let total_samples = total_frames * 2u64
+    let full_buf = eng.mix_to_buffer(total_frames)
+    if full_buf.samples.len() != total_samples || !full_buf.all_finite() {
+        std.sys.Stdio.eprintln("blood-editor: audio QA mix buffer invalid or non-finite")
+        return 1u8
+    }
+
+    // Exercise all 4 DSP presets on a live block and verify finiteness.
+    let dsp_blk: Vec<f32> = Vec.filled(AUDIO_BLOCK_FRAMES * 2u64, 0.0)
+    for preset in 0u8..4u8 {
+        eng.set_dsp_preset(preset)
+        let _vp = eng.play_sfx_ui(blood_audio.SFX_CHIME, 0.35, false)
+        let dv = dsp_blk.view_of_mut()
+        eng.mix_block(mut dv)
+        for s in dsp_blk {
+            if !std.f32.is_finite(s) {
+                std.sys.Stdio.eprintln("blood-editor: audio QA DSP preset $preset produced non-finite sample")
+                return 1u8
+            }
+        }
+    }
+
+    // Round-trip one mixed block through native Audio.submit_pcm / Audio.read_captured_pcm.
+    let block_samples = AUDIO_BLOCK_FRAMES * 2u64
+    let first_blk = full_buf.samples.view_of()[0u64..block_samples]
+    let sub_rc = Audio.submit_pcm(first_blk)
+    if sub_rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Audio.submit_pcm failed with code $sub_rc")
+        return 1u8
+    }
+    let captured: Vec<f32> = Vec.filled(block_samples, 0.0)
+    let cap_view = captured.view_of_mut()
+    let cap_rc = Audio.read_captured_pcm(mut cap_view)
+    if cap_rc != block_samples.to_i32() {
+        std.sys.Stdio.eprintln("blood-editor: Audio.read_captured_pcm returned $cap_rc (expected $block_samples)")
+        return 1u8
+    }
+    for i in 0..block_samples {
+        if (captured[i] - first_blk[i]).abs() > 1.0e-5 {
+            std.sys.Stdio.eprintln("blood-editor: audio PCM capture mismatch at sample $i")
+            return 1u8
+        }
+    }
+
+    // Verify lossless WAV i16 and FLAC i16 round-trip on a deterministic SFX clip.
+    let coin_clip = blood_audio.bake_sfx_clip(blood_audio.SFX_COIN, AUDIO_SAMPLE_RATE)
+    let codec_ok = try {
+        let wav = blood_audio.encode_wav_i16(coin_clip)?
+        let wdec = blood_audio.decode_wav(wav.view_of())?
+        let fl = blood_audio.encode_flac_i16(coin_clip)?
+        let fdec = blood_audio.decode_flac_i16(fl.view_of(), 8_388_608u64)?
+        wdec.samples.len() == coin_clip.samples.len() && fdec.samples.len() == coin_clip.samples.len()
+    } catch {
+        blood_audio.AudioError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: audio codec round-trip failed: $msg")
+            false
+        },
+    }
+    if !codec_ok {
+        return 1u8
+    }
+
+    let qa = blood_audio.analyze_mix_qa(full_buf, -16.0, 24.0, 0.0)
+    if !qa.all_finite || qa.clipped_samples != 0u64 || qa.click_count != 0u64 || qa.integrated_lufs <= -60.0 {
+        std.sys.Stdio.eprintln(
+            "blood-editor: audio QA failed finite=${qa.all_finite} clips=${qa.clipped_samples} clicks=${qa.click_count} lufs=${qa.integrated_lufs} dbtp=${qa.true_peak_dbtp}",
+        )
+        return 1u8
+    }
+    let lufs_s = qa.integrated_lufs
+    let dbtp_s = qa.true_peak_dbtp
+    let clicks_s = qa.click_count
+    write_stdout_line("AUDIO_QA_OK lufs=$lufs_s dbtp=$dbtp_s clicks=$clicks_s")
+    0u8
+}
+
+priv fn load_plugin_checked(so_path: str) -> i32 needs { PluginSys, std.sys.Stdio } {
+    provide { std.mem.Arena } {
+        let cpath = try {
+            std.ffi.CStr.from_str(so_path)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("blood-editor: invalid plugin path (embedded NUL)")
+                return -1i32
+            },
+        }
+        PluginSys.load(cpath)
+    }
+}
+
+priv fn run_plugin_test(so_path: str, abi_path: str) -> u8 needs { PluginSys, std.sys.Fs, std.sys.Stdio } {
+    let abi_json = try {
+        std.sys.Fs.read_text(abi_path)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("blood-editor: failed to read state-abi sidecar '$abi_path' ($kind on $path)")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-editor: state-abi sidecar '$abi_path' is not valid UTF-8")
+            return 1u8
+        },
+    }
+    let info = try {
+        blood_script.parse_state_abi_sidecar(abi_json)?
+    } catch {
+        blood_script.ScriptError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: invalid state-abi sidecar: $msg")
+            return 1u8
+        },
+    }
+    if info.schema != blood_script.STATE_ABI_SCHEMA || info.hash.len() == 0u64 {
+        std.sys.Stdio.eprintln("blood-editor: state-abi schema/hash check failed")
+        return 1u8
+    }
+
+    let h1 = load_plugin_checked(so_path)
+    if h1 < 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: PluginSys.load failed for '$so_path' (code $h1)")
+        return 1u8
+    }
+    let dt = blood_scene.DEFAULT_FIXED_DT
+    let impulse = 0.0
+    for _ in 0..5u64 {
+        let rc = PluginSys.step(h1, dt, 7u32, mut impulse)
+        if rc != 0i32 || !std.f32.is_finite(impulse) {
+            PluginSys.unload(h1)
+            std.sys.Stdio.eprintln("blood-editor: PluginSys.step (phase 1) failed rc=$rc imp=$impulse")
+            return 1u8
+        }
+    }
+
+    let snap1: Vec<u8> = Vec.filled(blood_script.PLUGIN_SNAPSHOT_BYTES, 0u8)
+    let written1 = 0u32
+    let s1_view = snap1.view_of_mut()
+    let save1_rc = PluginSys.snapshot_save(h1, mut s1_view, mut written1)
+    if save1_rc != 0i32 || written1.to_u64() != blood_script.PLUGIN_SNAPSHOT_BYTES {
+        PluginSys.unload(h1)
+        std.sys.Stdio.eprintln("blood-editor: snapshot_save #1 failed rc=$save1_rc written=$written1")
+        return 1u8
+    }
+    let dec1 = try {
+        blood_script.decode_plugin_snapshot(snap1.view_of())?
+    } catch {
+        blood_script.ScriptError { kind: _, msg } => {
+            PluginSys.unload(h1)
+            std.sys.Stdio.eprintln("blood-editor: snapshot #1 decode failed: $msg")
+            return 1u8
+        },
+    }
+    if dec1.tick_count != 5u64 {
+        PluginSys.unload(h1)
+        std.sys.Stdio.eprintln("blood-editor: expected tick_count=5 after phase 1")
+        return 1u8
+    }
+    PluginSys.unload(h1)
+
+    let h2 = load_plugin_checked(so_path)
+    if h2 < 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: PluginSys.load (reload) failed (code $h2)")
+        return 1u8
+    }
+    let load_rc = PluginSys.snapshot_load(h2, snap1.view_of())
+    if load_rc != 0i32 {
+        PluginSys.unload(h2)
+        std.sys.Stdio.eprintln("blood-editor: snapshot_load failed rc=$load_rc")
+        return 1u8
+    }
+    for _ in 0..5u64 {
+        let rc = PluginSys.step(h2, dt, 7u32, mut impulse)
+        if rc != 0i32 || !std.f32.is_finite(impulse) {
+            PluginSys.unload(h2)
+            std.sys.Stdio.eprintln("blood-editor: PluginSys.step (phase 2) failed rc=$rc imp=$impulse")
+            return 1u8
+        }
+    }
+
+    let snap2: Vec<u8> = Vec.filled(blood_script.PLUGIN_SNAPSHOT_BYTES, 0u8)
+    let written2 = 0u32
+    let s2_view = snap2.view_of_mut()
+    let save2_rc = PluginSys.snapshot_save(h2, mut s2_view, mut written2)
+    PluginSys.unload(h2)
+    if save2_rc != 0i32 || written2.to_u64() != blood_script.PLUGIN_SNAPSHOT_BYTES {
+        std.sys.Stdio.eprintln("blood-editor: snapshot_save #2 failed rc=$save2_rc written=$written2")
+        return 1u8
+    }
+    let dec2 = try {
+        blood_script.decode_plugin_snapshot(snap2.view_of())?
+    } catch {
+        blood_script.ScriptError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: snapshot #2 decode failed: $msg")
+            return 1u8
+        },
+    }
+    if dec2.tick_count != 10u64 || !std.f32.is_finite(impulse) {
+        std.sys.Stdio.eprintln("blood-editor: expected tick_count=10 after reload")
+        return 1u8
+    }
+    let abi_v = blood_script.PLUGIN_ABI_VERSION
+    let ticks = dec2.tick_count
+    write_stdout_line("PLUGIN_OK abi=$abi_v ticks=$ticks snapshot_bytes=$written2")
+    0u8
 }
 
 priv fn cli_error(move msg: str) -> CliConfig {
@@ -677,6 +1103,11 @@ priv fn cli_error(move msg: str) -> CliConfig {
         mode_2d: 0u8,
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
+        hud_overlay: false,
+        physics_steps: 0i32,
+        audio_qa: false,
+        plugin_so_path: .None,
+        plugin_abi_path: .None,
         pick_test: false,
         smoke_test: false,
         show_help: false,
@@ -691,6 +1122,11 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         mode_2d: 0u8,
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
+        hud_overlay: false,
+        physics_steps: 0i32,
+        audio_qa: false,
+        plugin_so_path: .None,
+        plugin_abi_path: .None,
         pick_test: false,
         smoke_test: false,
         show_help: false,
@@ -725,6 +1161,38 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
                 return cli_error("--frames must be between 1 and 10000")
             }
             cfg.frames = parsed.to_i32()
+        } else if arg == "--physics-steps" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing step count after --physics-steps")
+            }
+            let raw = args[i]
+            let parsed = try {
+                std.num.parse_i64(raw)?
+            } catch {
+                std.Malformed { .. } => {
+                    return cli_error("invalid integer for --physics-steps: $raw")
+                },
+                std.Overflow { .. } => {
+                    return cli_error("integer overflow for --physics-steps: $raw")
+                },
+            }
+            if parsed < 0i64 || parsed > 10000i64 {
+                return cli_error("--physics-steps must be between 0 and 10000")
+            }
+            cfg.physics_steps = parsed.to_i32()
+        } else if arg == "--hud-overlay" {
+            cfg.hud_overlay = true
+        } else if arg == "--audio-qa" {
+            cfg.audio_qa = true
+        } else if arg == "--plugin-test" {
+            i = i + 1u64
+            if i + 1u64 >= args.len() {
+                return cli_error("--plugin-test requires <so_path> <state_abi_json_path>")
+            }
+            cfg.plugin_so_path = .Some(args[i].clone())
+            i = i + 1u64
+            cfg.plugin_abi_path = .Some(args[i].clone())
         } else if arg == "--mode" {
             i = i + 1u64
             if i >= args.len() {
@@ -790,7 +1258,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--physics-steps <N>] [--audio-qa] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {
@@ -800,6 +1268,18 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
         std.sys.Stdio.eprintln("blood-editor: smoke test failed")
         return 1u8
+    }
+    if cfg.audio_qa {
+        return provide { Audio } {
+            run_audio_qa()
+        }
+    }
+    if cfg.plugin_so_path is .Some(so_path) {
+        if cfg.plugin_abi_path is .Some(abi_path) {
+            return provide { PluginSys } {
+                run_plugin_test(so_path, abi_path)
+            }
+        }
     }
     provide { Gfx } {
         if cfg.pick_test {

@@ -7,7 +7,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 | **M0** | **Complete** | Toolchain bootstrap (`v0.0.26`), multi-package workspace migration, `packages/abi` + `packages/abi_gen`, DX12 + Linux verification backends, Windows build scripts, 7-gate `scripts/audit.sh` |
 | **M1** | **Complete** | `@derive(std.SoA)` Archetype ECS, hierarchical Scene Tree, Assets, reverse-Z non-stalling DX12 upgrade, Core Studio |
 | **M2** | **Complete** | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
-| **M3** | Planned | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
+| **M3** | **Complete** | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
 | **M4** | Planned | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
 | **M5** | Planned | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
 | **M6** | Planned | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited WAN security, STUN/Relay) & model-checked Live Co-Dev |
@@ -36,11 +36,11 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] `packages/anim/`: 12-joint stylized biped, `idle_breathe`/`hero_wave` clips, 1D/2D blend trees & `AnimStateMachine`, `f64` 2-bone analytic IK + FABRIK IK, Mixamo/Unreal/Unity/Biped retargeting, pure-Blood ASCII FBX 7.x loader, `pkg/motion` + `pkg/timeline` `SequencePlayer`
 - [x] DX12 & Linux backends + Studio M2 integration (8 `gfx_*` ABI entry points, 12 C / 7 HLSL structs, 3D Forward+/Deferred/Clusters & 2D showcase rendering, 7/7 `scripts/audit.sh` green, 59 Windows IR shards; dedicated Shader/Sequencer/Tilemap dock panels + DX12 Deferred G-Buffer pass tracked as follow-up polish)
 
-### M3 — Physics, Studio Audio DSP & Dual Scripting *(Planned)*
-- [ ] `packages/physics/`: SoA+SIMD 3D/2D rigid-body physics (`@budget(max_heap_allocs: 0)` + `pkg/verify` properties)
-- [ ] `packages/audio/`: `pkg/audio` 4-bus mixer, Bus DSP Rack, spatial attenuation, procedural SFX, WAV/`pkg/flac`, WASAPI + Linux capture sink, LUFS QA
-- [ ] `packages/script/`: Blueprints bytecode VM, sandboxed `pkg/lua`, hot-reloadable native Blood `dylib` plugins
-- [ ] Studio dock tabs: Blueprints, Script Editor, Audio Mixer & Bus DSP Rack, Plugins
+### M3 — Physics, Studio Audio DSP & Dual Scripting *(Complete)*
+- [x] `packages/physics/`: `@derive(std.SoA)` + `std.simd.f32x4` 3D/2D rigid-body physics (AVL Dynamic BVH, analytic + SAT + GJK/EPA 3D & 2D narrowphase, Heightfield, warm-started PGS solver, ray/sphere/AABB queries, 2 `@budget(max_heap_allocs: 0)` proofs + 2× 256-seed `pkg/verify` properties)
+- [x] `packages/audio/`: `pkg/audio` 4-bus mixer (`Master`/`SFX`/`Music`/`UI`), 32-voice pool, Bus DSP Rack (3-band SVF EQ, SVF/Ladder LPF, `HouseholderFdnReverb`, `GlueCompressor`, 4 presets), 3D/2D spatial attenuation, 5 `audio.sfx` procedural clips, WAV + lossless `pkg/flac` codecs, WASAPI + Linux capture ring, BS.1770-4 LUFS QA (`AUDIO_QA_OK`)
+- [x] `packages/script/` & `packages/plugin_sample/`: Blueprints AST + register bytecode VM (`@budget(max_heap_allocs: 0)` & `@budget(max_steps: 500_000)`), sandboxed `pkg/lua` 5.1 host (deterministic seed, zero unaudited crypto), hot-reloadable native Blood `cdylib`/`dylib` (`--state-type` `blood.hot_state_abi.v3`, 32 B `"BPLG"` CRC32 snapshot codec, `PLUGIN_OK`)
+- [x] Studio & DX12/Linux M3 upgrades: 14 C / 7 HLSL structs, 17 `extern "C"` entry points, `uv_scale=6.0` terrazzo tiling, DX12 2-pass Deferred G-Buffer MRT & deferred SRV retirement, 12 balanced ImGui dock panels (incl. Shader/Material Graph, Sequencer, Tilemap Painter, Blueprints, Script Editor, Audio Mixer & Bus DSP Rack, Plugins), Linux M3 DSP/Telemetry HUD overlay, 7/7 `scripts/audit.sh` green (93 Windows IR shards)
 
 ### M4 — Open-World Terrain, GPU FX, NavMesh/AI & Retained UI *(Planned)*
 - [ ] `packages/world/`: heightmap/splatmap + erosion (`pkg/noise`), Surface Nets voxels, splines, instanced foliage, async World Partition, GPU compute particles

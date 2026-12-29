@@ -1,4 +1,4 @@
-/// Core Blood Engine Studio editor application (Milestone 2).
+/// Core Blood Engine Studio editor application (Milestone 3).
 Package {
     name: "blood_editor"
     version: "0.1.0"
@@ -11,6 +11,9 @@ Package {
         Dep { name: "blood_scene", caps: [.Fs] }
         Dep { name: "blood_render" }
         Dep { name: "blood_anim" }
+        Dep { name: "blood_physics" }
+        Dep { name: "blood_audio" }
+        Dep { name: "blood_script" }
         Dep { name: "math", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]
@@ -18,14 +21,14 @@ Package {
         Dep { name: "verify", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["gfx_*"]
+        symbols: ["gfx_*", "audio_*", "plugin_*"]
         linux: Link {
             lib_dirs: ["vendor/lib"]
-            libs: ["linux_backend", "stdc++", "m"]
+            libs: ["linux_backend", "stdc++", "m", "dl"]
         }
         windows: Link {
             lib_dirs: ["vendor/lib"]
-            libs: ["d3d12_backend", "d3d12", "dxgi", "d3dcompiler", "user32", "gdi32"]
+            libs: ["d3d12_backend", "d3d12", "dxgi", "d3dcompiler", "user32", "gdi32", "ole32"]
         }
     }
 }

@@ -1,0 +1,539 @@
+/// SoA + SIMD 2D rigid-body physics world (`PhysicsWorld2D`) compatible with
+/// `Tilemap2D` collider rects `(x, y, w, h)` and zero-alloc hot-path stepping.
+namespace blood_physics
+
+/// SoA-packed 2D rigid-body component storage.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct RigidBody2D {
+    pub px: f32
+    pub py: f32
+    pub vx: f32
+    pub vy: f32
+    pub angle: f32
+    pub ang_vel: f32
+    pub fx: f32
+    pub fy: f32
+    pub torque: f32
+    pub inv_mass: f32
+    pub inv_inertia: f32
+    pub restitution: f32
+    pub friction: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub gravity_scale: f32
+    pub body_type: u8
+    pub sleeping: u8
+    pub sleep_timer: f32
+    pub entity_id: u32
+    pub shape_index: u32
+}
+
+priv fn integrate_block_2d_simd(
+    mut px: [f32],
+    mut py: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    fx: [f32],
+    fy: [f32],
+    im_s: [f32],
+    gs_s: [f32],
+    ld_s: [f32],
+    gx: simd<f32, 4>,
+    gy: simd<f32, 4>,
+    vdt: simd<f32, 4>,
+    vone: simd<f32, 4>,
+    vzero: simd<f32, 4>,
+    i: u64,
+) {
+    let im = std.simd.f32x4.load_slice(im_s, i)
+    let gs = std.simd.f32x4.load_slice(gs_s, i)
+    let ld = std.simd.f32x4.load_slice(ld_s, i)
+    let damp = std.simd.f32x4.max(vzero, std.simd.f32x4.min(vone, std.simd.f32x4.sub(vone, std.simd.f32x4.mul(ld, vdt))))
+
+    let ax = std.simd.f32x4.fma(std.simd.f32x4.load_slice(fx, i), im, std.simd.f32x4.mul(gx, gs))
+    let ay = std.simd.f32x4.fma(std.simd.f32x4.load_slice(fy, i), im, std.simd.f32x4.mul(gy, gs))
+
+    let nvx = std.simd.f32x4.mul(std.simd.f32x4.fma(ax, vdt, std.simd.f32x4.load_slice(vx, i)), damp)
+    let nvy = std.simd.f32x4.mul(std.simd.f32x4.fma(ay, vdt, std.simd.f32x4.load_slice(vy, i)), damp)
+
+    std.simd.f32x4.store_slice(nvx, mut vx, i)
+    std.simd.f32x4.store_slice(nvy, mut vy, i)
+
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(nvx, vdt, std.simd.f32x4.load_slice(px, i)), mut px, i)
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(nvy, vdt, std.simd.f32x4.load_slice(py, i)), mut py, i)
+}
+
+/// Integrates 2D linear velocities and positions using 4-lane `std.simd.f32x4` FMA
+/// across awake dynamic bodies, followed by angle integration.
+pub fn integrate_2d_simd(mut bodies: RigidBody2D.SoA, gravity: math.Vec2, dt: f32) {
+    let n = bodies.len()
+    if n == 0u64 || dt <= 0.0 || !std.f32.is_finite(dt) {
+        return
+    }
+    let vdt = std.simd.f32x4.splat(dt)
+    let gx = std.simd.f32x4.splat(gravity.x)
+    let gy = std.simd.f32x4.splat(gravity.y)
+    let vone = std.simd.f32x4.splat(1.0)
+    let vzero = std.simd.f32x4.splat(0.0)
+
+    let i = 0u64
+    while i + 4u64 <= n {
+        let all_dyn_awake = bodies.body_type[i] == 1u8 && bodies.sleeping[i] == 0u8
+            && bodies.body_type[i + 1u64] == 1u8 && bodies.sleeping[i + 1u64] == 0u8
+            && bodies.body_type[i + 2u64] == 1u8 && bodies.sleeping[i + 2u64] == 0u8
+            && bodies.body_type[i + 3u64] == 1u8 && bodies.sleeping[i + 3u64] == 0u8
+
+        if all_dyn_awake {
+            integrate_block_2d_simd(
+                mut bodies.px.view_of_mut(),
+                mut bodies.py.view_of_mut(),
+                mut bodies.vx.view_of_mut(),
+                mut bodies.vy.view_of_mut(),
+                bodies.fx.view_of(),
+                bodies.fy.view_of(),
+                bodies.inv_mass.view_of(),
+                bodies.gravity_scale.view_of(),
+                bodies.linear_damping.view_of(),
+                gx, gy, vdt, vone, vzero, i,
+            )
+        } else {
+            for lane in 0u64..4u64 {
+                integrate_single_linear_2d(mut bodies, i + lane, gravity, dt)
+            }
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        integrate_single_linear_2d(mut bodies, i, gravity, dt)
+        i = i + 1u64
+    }
+
+    for k in 0..n {
+        let btype = bodies.body_type[k]
+        if btype == 0u8 || bodies.sleeping[k] != 0u8 {
+            continue
+        }
+        if btype == 1u8 {
+            let adamp = clamp_f32(1.0 - bodies.angular_damping[k] * dt, 0.0, 1.0)
+            bodies.ang_vel[k] = (bodies.ang_vel[k] + bodies.torque[k] * bodies.inv_inertia[k] * dt) * adamp
+        }
+        bodies.angle[k] = bodies.angle[k] + bodies.ang_vel[k] * dt
+    }
+}
+
+priv fn integrate_single_linear_2d(mut bodies: RigidBody2D.SoA, i: u64, gravity: math.Vec2, dt: f32) {
+    let btype = bodies.body_type[i]
+    if btype == 0u8 || bodies.sleeping[i] != 0u8 {
+        return
+    }
+    if btype == 1u8 {
+        let im = bodies.inv_mass[i]
+        let gs = bodies.gravity_scale[i]
+        let ld = clamp_f32(1.0 - bodies.linear_damping[i] * dt, 0.0, 1.0)
+        bodies.vx[i] = (bodies.vx[i] + (bodies.fx[i] * im + gravity.x * gs) * dt) * ld
+        bodies.vy[i] = (bodies.vy[i] + (bodies.fy[i] * im + gravity.y * gs) * dt) * ld
+    }
+    bodies.px[i] = bodies.px[i] + bodies.vx[i] * dt
+    bodies.py[i] = bodies.py[i] + bodies.vy[i] * dt
+}
+
+/// Complete 2D rigid-body simulation world with pre-allocated zero-alloc step buffers.
+pub struct PhysicsWorld2D {
+    pub bodies: RigidBody2D.SoA
+    pub shapes: Vec<ColliderShape2D>
+    pub aabbs: Vec<Aabb2D>
+    pub gravity: math.Vec2
+    pub solver_config: SolverConfig
+    pub warm_cache: WarmStartCache2D
+    pub events: Vec<CollisionEvent>
+    pub sleep_linear_thresh: f32
+    pub sleep_angular_thresh: f32
+    pub sleep_time_thresh: f32
+    pub enable_sleeping: bool
+    priv pairs: Vec<BroadphasePair>
+    priv contacts: Vec<Contact2D>
+    priv contact_cap: u64
+    priv event_cap: u64
+    priv last_contact_count: u64
+}
+
+/// Creates a new [[PhysicsWorld2D]] with default gravity `(0, -9.81)`.
+pub fn PhysicsWorld2D.new() -> PhysicsWorld2D {
+    PhysicsWorld2D.with_capacity(64u64)
+}
+
+/// Creates a [[PhysicsWorld2D]] pre-reserved for `body_cap` bodies and steady-state contacts.
+pub fn PhysicsWorld2D.with_capacity(body_cap: u64) -> PhysicsWorld2D {
+    let cap = if body_cap > 0u64 { body_cap } else { 16u64 }
+    let c_cap = cap * 8u64 + 64u64
+    let e_cap = cap * 4u64 + 64u64
+    let b = RigidBody2D.SoA.new()
+    b.reserve(cap)
+    PhysicsWorld2D {
+        bodies: b
+        shapes: Vec.with_capacity(cap)
+        aabbs: Vec.with_capacity(cap)
+        gravity: math.Vec2.new(0.0, -9.81)
+        solver_config: SolverConfig.default()
+        warm_cache: WarmStartCache2D.new(c_cap * 2u64)
+        events: Vec.with_capacity(e_cap)
+        sleep_linear_thresh: 0.08
+        sleep_angular_thresh: 0.08
+        sleep_time_thresh: 0.5
+        enable_sleeping: true
+        pairs: Vec.with_capacity(c_cap)
+        contacts: Vec.with_capacity(c_cap)
+        contact_cap: c_cap
+        event_cap: e_cap
+        last_contact_count: 0u64
+    }
+}
+
+/// Pre-allocates capacity for at least `body_cap` bodies and their contact/event buffers.
+pub fn PhysicsWorld2D.reserve(mut w: PhysicsWorld2D, body_cap: u64) {
+    if w.bodies.len() < body_cap {
+        w.bodies.reserve(body_cap - w.bodies.len())
+    }
+    if w.shapes.len() < body_cap {
+        w.shapes.reserve(body_cap - w.shapes.len())
+    }
+    if w.aabbs.len() < body_cap {
+        w.aabbs.reserve(body_cap - w.aabbs.len())
+    }
+    let c_cap = body_cap * 8u64 + 64u64
+    let e_cap = body_cap * 4u64 + 64u64
+    if w.pairs.len() < c_cap {
+        w.pairs.reserve(c_cap - w.pairs.len())
+    }
+    if w.contacts.len() < c_cap {
+        w.contacts.reserve(c_cap - w.contacts.len())
+    }
+    if w.events.len() < e_cap {
+        w.events.reserve(e_cap - w.events.len())
+    }
+    w.contact_cap = c_cap
+    w.event_cap = e_cap
+}
+
+/// Sets world 2D gravity and wakes all sleeping dynamic bodies.
+pub fn PhysicsWorld2D.set_gravity(mut w: PhysicsWorld2D, g: math.Vec2) {
+    if vec2_is_finite(g) {
+        w.gravity = g
+        for i in 0..w.bodies.len() {
+            if w.bodies.body_type[i] == 1u8 {
+                w.bodies.sleeping[i] = 0u8
+                w.bodies.sleep_timer[i] = 0.0
+            }
+        }
+    }
+}
+
+/// Adds a 2D rigid body and returns its dense body index.
+pub fn PhysicsWorld2D.add_body(
+    mut w: PhysicsWorld2D,
+    body_type: BodyType,
+    shape: ColliderShape2D,
+    pos: math.Vec2,
+    angle: f32,
+    mass: f32,
+    restitution: f32,
+    friction: f32,
+    entity_id: u32,
+) -> u32 {
+    let safe_mass = if body_type == .Dynamic && std.f32.is_finite(mass) && mass > 0.0001 {
+        mass
+    } else {
+        0.0
+    }
+    let inv_mass = if safe_mass > 0.0 { 1.0 / safe_mass } else { 0.0 }
+    let inv_inertia = if safe_mass > 0.0 { compute_inv_inertia_2d(shape, safe_mass) } else { 0.0 }
+    let shape_index = w.shapes.len().to_u32()
+    let body_index = w.bodies.len().to_u32()
+    w.shapes.push(shape)
+    w.aabbs.push(compute_shape_aabb_2d(shape, pos, angle))
+    w.bodies.push(RigidBody2D {
+        px: pos.x, py: pos.y,
+        vx: 0.0, vy: 0.0,
+        angle,
+        ang_vel: 0.0,
+        fx: 0.0, fy: 0.0,
+        torque: 0.0,
+        inv_mass,
+        inv_inertia,
+        restitution: clamp_f32(restitution, 0.0, 1.0),
+        friction: clamp_f32(friction, 0.0, 4.0),
+        linear_damping: 0.02,
+        angular_damping: 0.05,
+        gravity_scale: 1.0,
+        body_type: body_type.to_u8(),
+        sleeping: 0u8,
+        sleep_timer: 0.0,
+        entity_id,
+        shape_index,
+    })
+    body_index
+}
+
+/// Adds a static axis-aligned rectangle matching `Tilemap2D` collider layout `(x, y, w, h)`
+/// where `(x, y)` is the bottom-left corner and `(w, h)` are full dimensions.
+pub fn PhysicsWorld2D.add_static_rect(
+    mut w: PhysicsWorld2D,
+    x: f32,
+    y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    entity_id: u32,
+) -> u32 {
+    let hw = std.f32.max(rect_w * 0.5, 0.001)
+    let hh = std.f32.max(rect_h * 0.5, 0.001)
+    let center = math.Vec2.new(x + hw, y + hh)
+    w.add_body(
+        .Static,
+        ColliderShape2D.Box2D { half_extents: math.Vec2.new(hw, hh) },
+        center,
+        0.0,
+        0.0,
+        0.0,
+        0.6,
+        entity_id,
+    )
+}
+
+/// Sets position, angle, linear velocity, and angular velocity for `body_index`, waking it.
+pub fn PhysicsWorld2D.set_body_state(
+    mut w: PhysicsWorld2D,
+    body_index: u32,
+    pos: math.Vec2,
+    angle: f32,
+    vel: math.Vec2,
+    ang_vel: f32,
+) {
+    let i = body_index.to_u64()
+    if i >= w.bodies.len() {
+        return
+    }
+    w.bodies.px[i] = pos.x
+    w.bodies.py[i] = pos.y
+    w.bodies.angle[i] = angle
+    w.bodies.vx[i] = vel.x
+    w.bodies.vy[i] = vel.y
+    w.bodies.ang_vel[i] = ang_vel
+    w.bodies.sleeping[i] = 0u8
+    w.bodies.sleep_timer[i] = 0.0
+    w.aabbs[i] = compute_shape_aabb_2d(w.shapes[w.bodies.shape_index[i].to_u64()], pos, angle)
+}
+
+/// Returns the world position of `body_index`.
+@inline
+pub fn PhysicsWorld2D.get_body_pos(w: PhysicsWorld2D, body_index: u32) -> math.Vec2 {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        math.Vec2.new(w.bodies.px[i], w.bodies.py[i])
+    } else {
+        math.Vec2.ZERO
+    }
+}
+
+/// Returns the world rotation angle (radians) of `body_index`.
+@inline
+pub fn PhysicsWorld2D.get_body_angle(w: PhysicsWorld2D, body_index: u32) -> f32 {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() { w.bodies.angle[i] } else { 0.0 }
+}
+
+/// Returns the linear velocity of `body_index`.
+@inline
+pub fn PhysicsWorld2D.get_body_vel(w: PhysicsWorld2D, body_index: u32) -> math.Vec2 {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        math.Vec2.new(w.bodies.vx[i], w.bodies.vy[i])
+    } else {
+        math.Vec2.ZERO
+    }
+}
+
+/// Accumulates a world-space force on a dynamic 2D body and wakes it.
+pub fn PhysicsWorld2D.apply_force(mut w: PhysicsWorld2D, body_index: u32, force: math.Vec2) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && w.bodies.body_type[i] == 1u8 && vec2_is_finite(force) {
+        w.bodies.fx[i] = w.bodies.fx[i] + force.x
+        w.bodies.fy[i] = w.bodies.fy[i] + force.y
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+/// Applies an instantaneous linear impulse to a dynamic 2D body and wakes it.
+pub fn PhysicsWorld2D.apply_impulse(mut w: PhysicsWorld2D, body_index: u32, impulse: math.Vec2) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && w.bodies.inv_mass[i] > 0.0 && vec2_is_finite(impulse) {
+        let im = w.bodies.inv_mass[i]
+        w.bodies.vx[i] = w.bodies.vx[i] + impulse.x * im
+        w.bodies.vy[i] = w.bodies.vy[i] + impulse.y * im
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+priv fn sync_aabbs_2d(mut w: PhysicsWorld2D) {
+    for i in 0..w.bodies.len() {
+        if w.bodies.body_type[i] == 0u8 || w.bodies.sleeping[i] != 0u8 {
+            continue
+        }
+        let pos = math.Vec2.new(w.bodies.px[i], w.bodies.py[i])
+        w.aabbs[i] = compute_shape_aabb_2d(w.shapes[w.bodies.shape_index[i].to_u64()], pos, w.bodies.angle[i])
+    }
+}
+
+/// Advances the 2D physics world by fixed timestep `dt` (seconds) with zero heap allocations
+/// when body capacity is pre-reserved.
+pub fn PhysicsWorld2D.step(mut w: PhysicsWorld2D, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0 {
+        return
+    }
+    let step_dt = std.f32.min(dt, 0.1)
+    let n = w.bodies.len()
+
+    w.events.clear()
+    w.warm_cache.begin_step()
+
+    // 1. SIMD velocity & position integration.
+    integrate_2d_simd(mut w.bodies, w.gravity, step_dt)
+
+    // 2. Refresh cached AABBs for active bodies.
+    sync_aabbs_2d(mut w)
+
+    // 3. Broadphase overlapping AABB pairs.
+    w.pairs.clear()
+    for i in 0..n {
+        let ti = w.bodies.body_type[i]
+        let ai = w.aabbs[i]
+        let j = i + 1u64
+        while j < n {
+            let tj = w.bodies.body_type[j]
+            if ti == 0u8 && tj == 0u8 {
+                j = j + 1u64
+                continue
+            }
+            let i_inactive = ti == 0u8 || w.bodies.sleeping[i] != 0u8
+            let j_inactive = tj == 0u8 || w.bodies.sleeping[j] != 0u8
+            if i_inactive && j_inactive {
+                j = j + 1u64
+                continue
+            }
+            if Aabb2D.intersects(ai, w.aabbs[j]) && w.pairs.len() < w.contact_cap {
+                w.pairs.push(BroadphasePair { a: i.to_u32(), b: j.to_u32() })
+            }
+            j = j + 1u64
+        }
+    }
+
+    // 4. Narrowphase 2D contact detection.
+    w.contacts.clear()
+    let c_tmp = Contact2D.empty()
+    for pi in 0..w.pairs.len() {
+        let pair = w.pairs[pi]
+        let ia = pair.a.to_u64()
+        let ib = pair.b.to_u64()
+        let sa = w.shapes[w.bodies.shape_index[ia].to_u64()]
+        let sb = w.shapes[w.bodies.shape_index[ib].to_u64()]
+        let pa = math.Vec2.new(w.bodies.px[ia], w.bodies.py[ia])
+        let pb = math.Vec2.new(w.bodies.px[ib], w.bodies.py[ib])
+        let ang_a = w.bodies.angle[ia]
+        let ang_b = w.bodies.angle[ib]
+        if collide_shapes_2d(pair.a, sa, pa, ang_a, pair.b, sb, pb, ang_b, mut c_tmp) {
+            let ta = w.bodies.body_type[ia]
+            let tb = w.bodies.body_type[ib]
+            if ta == 1u8 && w.bodies.sleeping[ia] != 0u8 && tb != 0u8 && w.bodies.sleeping[ib] == 0u8 {
+                w.bodies.sleeping[ia] = 0u8
+                w.bodies.sleep_timer[ia] = 0.0
+            }
+            if tb == 1u8 && w.bodies.sleeping[ib] != 0u8 && ta != 0u8 && w.bodies.sleeping[ia] == 0u8 {
+                w.bodies.sleeping[ib] = 0u8
+                w.bodies.sleep_timer[ib] = 0.0
+            }
+            if w.contacts.len() < w.contact_cap {
+                w.contacts.push(c_tmp)
+            }
+        }
+    }
+    w.last_contact_count = w.contacts.len()
+
+    // 5. Warm-started 2D PGS solve.
+    solve_contacts_2d(
+        mut w.bodies,
+        mut w.contacts,
+        w.solver_config,
+        mut w.warm_cache,
+        step_dt,
+        mut w.events,
+        w.event_cap,
+    )
+
+    // 6. Sync AABBs after positional correction.
+    sync_aabbs_2d(mut w)
+
+    // 7. Sleep update.
+    if w.enable_sleeping {
+        let lin_sq = w.sleep_linear_thresh * w.sleep_linear_thresh
+        let ang_thresh = w.sleep_angular_thresh
+        for i in 0..n {
+            if w.bodies.body_type[i] != 1u8 || w.bodies.sleeping[i] != 0u8 {
+                continue
+            }
+            let v_sq = w.bodies.vx[i] * w.bodies.vx[i] + w.bodies.vy[i] * w.bodies.vy[i]
+            if v_sq < lin_sq && std.f32.abs(w.bodies.ang_vel[i]) < ang_thresh {
+                w.bodies.sleep_timer[i] = w.bodies.sleep_timer[i] + step_dt
+                if w.bodies.sleep_timer[i] >= w.sleep_time_thresh {
+                    w.bodies.vx[i] = 0.0
+                    w.bodies.vy[i] = 0.0
+                    w.bodies.ang_vel[i] = 0.0
+                    w.bodies.sleeping[i] = 1u8
+                }
+            } else {
+                w.bodies.sleep_timer[i] = 0.0
+            }
+        }
+    }
+
+    // 8. Clear accumulated forces and torques.
+    for i in 0..n {
+        w.bodies.fx[i] = 0.0
+        w.bodies.fy[i] = 0.0
+        w.bodies.torque[i] = 0.0
+    }
+}
+
+/// Copies all collision events from the latest step into `out` and clears the internal buffer.
+pub fn PhysicsWorld2D.drain_events(mut w: PhysicsWorld2D, mut out: Vec<CollisionEvent>) {
+    out.clear()
+    for i in 0..w.events.len() {
+        out.push(w.events[i])
+    }
+    w.events.clear()
+}
+
+/// Returns a zero-copy view of collision events emitted during the latest step.
+@inline
+pub fn PhysicsWorld2D.events_view(w: PhysicsWorld2D) -> [CollisionEvent] {
+    w.events.view_of()
+}
+
+/// Returns the number of contacts detected in the latest step.
+@inline
+pub fn PhysicsWorld2D.contact_count(w: PhysicsWorld2D) -> u64 {
+    w.last_contact_count
+}
+
+/// Returns the total number of rigid bodies in `w`.
+@inline
+pub fn PhysicsWorld2D.body_count(w: PhysicsWorld2D) -> u64 {
+    w.bodies.len()
+}
+
+/// Returns the number of collision events buffered from the latest step.
+@inline
+pub fn PhysicsWorld2D.event_count(w: PhysicsWorld2D) -> u64 {
+    w.events.len()
+}

@@ -23,14 +23,14 @@ priv fn cols_array_to_mat4(m: [f32; 16]) -> math.Mat4 {
     )
 }
 
-test "M2 3D showcase binds all 4 OpenPBR textures, hierarchy, and 6 dynamic lights" {
+test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6 dynamic lights" {
     let scene = create_showcase_scene()
     assert scene.world.alive_count() == 7u64
     assert scene.world.meshes.len() == 7u64
     assert scene.world.hierarchy_is_valid()
     assert !scene.world.is_alive(scene.selected)
 
-    let bufs = EditorBuffers.new()
+    let bufs = EditorBuffers.with_audio_config(false)
     populate_showcase_lights(0.0, 1.0, mut bufs.lights)
     assert bufs.lights.len() == SHOWCASE_LIGHT_COUNT
     assert bufs.lights[0].kind == LIGHT_KIND_DIR
@@ -41,19 +41,25 @@ test "M2 3D showcase binds all 4 OpenPBR textures, hierarchy, and 6 dynamic ligh
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
     assert bufs.instances.len() == 7u64
     assert bufs.hierarchy.len() == 7u64
-    assert bufs.assets.len() == 15u64
+    assert bufs.assets.len() == 19u64
     assert ASSET_KIND_SCENE == 0u8
     assert ASSET_KIND_MESH == 1u8
     assert ASSET_KIND_TEXTURE == 2u8
     assert bufs.assets[0].kind == ASSET_KIND_MESH
     assert bufs.assets[7].kind == ASSET_KIND_TEXTURE
+    assert bufs.assets[15].kind == ASSET_KIND_SCRIPT
+    assert bufs.assets[18].kind == ASSET_KIND_AUDIO
 
     let seen_marble = false
     let seen_brass = false
     let seen_terrazzo = false
     let seen_oak = false
     for inst in bufs.instances {
-        assert inst.pad0 == 0u32
+        if inst.mesh_id == blood_assets.MESH_PLANE {
+            assert approx_eq(inst.uv_scale, FLOOR_UV_SCALE, 0.001)
+        } else {
+            assert approx_eq(inst.uv_scale, 1.0, 0.001)
+        }
         if inst.tex_id == blood_render.TEX_OPENPBR_MARBLE { seen_marble = true }
         if inst.tex_id == blood_render.TEX_OPENPBR_BRASS { seen_brass = true }
         if inst.tex_id == blood_render.TEX_OPENPBR_TERRAZZO { seen_terrazzo = true }
@@ -77,11 +83,13 @@ test "M2 3D showcase binds all 4 OpenPBR textures, hierarchy, and 6 dynamic ligh
     assert std.mem.size_of<blood_abi.RenderInstance>() == 112u64
     assert std.mem.size_of<blood_abi.EditorUiState>() == 144u64
     assert std.mem.size_of<blood_abi.PostProcessConfig>() == 48u64
+    assert std.mem.size_of<blood_abi.AudioMixerState>() == 96u64
+    assert std.mem.size_of<blood_abi.ScriptStudioState>() == 64u64
 }
 
 test "M2 Sequencer advances child torus rotation and floating orb bob deterministically" {
     let scene = create_showcase_scene()
-    let bufs = EditorBuffers.new()
+    let bufs = EditorBuffers.with_audio_config(false)
     bufs.seq_player.scrub(0.0)
     apply_sequence_to_scene(mut scene, mut bufs)
     let start_yaw = bufs.seq_values[0]
@@ -110,7 +118,7 @@ test "M2 Sequencer advances child torus rotation and floating orb bob determinis
 }
 
 test "M2 2D platformer emits beveled auto-tiles, ClampToEdge sprites, clouds, hills, coins, glows, and Light2Ds" {
-    let bufs = EditorBuffers.new()
+    let bufs = EditorBuffers.with_audio_config(false)
     bufs.mode_2d = 1u8
     let cam = build_platformer_2d_frame(mut bufs, 16.0 / 9.0)
     let vp = cols_array_to_mat4(cam.view_proj)
@@ -175,7 +183,7 @@ test "build_camera_frame reverse-Z projection and inverse identity" {
 
 test "extract_render_instances and extract_hierarchy omit tombstones" {
     let scene = create_showcase_scene()
-    let bufs = EditorBuffers.new()
+    let bufs = EditorBuffers.with_audio_config(false)
 
     let target = blood_ecs.EntityId.NULL
     for s in 0..scene.world.meshes.len() {
@@ -223,7 +231,7 @@ test "pack_name_32 and UTF-8 helpers never split multi-byte characters" {
 
 test "sync_scene_to_ui and apply_ui_to_scene cover M2 toggles, material preset, undo/redo, and PIE" {
     let scene = create_showcase_scene()
-    let bufs = EditorBuffers.new()
+    let bufs = EditorBuffers.with_audio_config(false)
     let gizmo_mode = GIZMO_MOVE
 
     // Verify M2 toggles propagate into PostProcessConfig flags.
@@ -369,7 +377,7 @@ priv fn run_hot_m2_frame_extract(mut scene: blood_scene.SceneDoc, mut bufs: Edit
 
 test "zero-allocation hot path: extract_render_instances, extract_hierarchy, and ClusterGrid.assign_lights" {
     let scene = create_showcase_scene()
-    let bufs = EditorBuffers.new()
+    let bufs = EditorBuffers.with_audio_config(false)
     populate_showcase_lights(0.0, 1.0, mut bufs.lights)
     extract_render_instances(mut scene, mut bufs.instances)
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
@@ -381,4 +389,151 @@ test "zero-allocation hot path: extract_render_instances, extract_hierarchy, and
     assert bufs.lights.len() == SHOWCASE_LIGHT_COUNT
     assert bufs.cluster_grid.total_assignments() > 0u64
     assert scene.world.hierarchy_is_valid()
+}
+
+test "M3 physics_3d and physics_2d settle cleanly without clipping" {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.with_audio_config(false)
+    populate_physics_3d(scene, mut bufs)
+    assert bufs.physics_3d.body_count() == 7u64
+    assert bufs.phys_body_to_entity.len() == 7u64
+    assert bufs.physics_2d.body_count() >= 4u64
+    assert bufs.phys_2d_bodies.len() == 4u64
+
+    let hero_start = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[2u64])
+    for _ in 0..45u64 {
+        step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
+    }
+    for bi in 0..bufs.phys_body_is_dynamic.len() {
+        let p = bufs.physics_3d.get_body_pos(bi.to_u32())
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+        if bufs.phys_body_is_dynamic[bi] != 0u8 {
+            assert p.y >= 0.0
+        }
+    }
+    let hero_end = bufs.physics_2d.get_body_pos(bufs.phys_2d_bodies[2u64])
+    assert hero_end.y < hero_start.y
+    assert hero_end.y >= -4.0
+    assert bufs.bp_vm.command_count() > 0u64
+}
+
+test "M3 sync_audio_to_ui, sync_script_to_ui, and apply_m3_ui round-trip DSP and script controls" {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.with_audio_config(false)
+    populate_physics_3d(scene, mut bufs)
+
+    let a_ui = sync_audio_to_ui(bufs)
+    let s_ui = sync_script_to_ui(bufs)
+    assert a_ui.dsp_preset == blood_audio.PRESET_STUDIO_FLAT
+    assert s_ui.bp_node_count == SHOWCASE_BP_NODE_COUNT
+    assert s_ui.bp_op_count > 0u32
+    assert s_ui.physics_body_count == 7u32
+    assert s_ui.physics_2d_body_count >= 4u32
+
+    a_ui.dsp_preset = blood_audio.PRESET_CATHEDRAL_HALL
+    a_ui.bus_gain[0] = 0.75
+    a_ui.bus_mute_mask = 0x04u8
+    a_ui.bus_solo_mask = 0x02u8
+    s_ui.act_bp_run = 1u8
+    s_ui.act_lua_reload = 1u8
+    s_ui.act_plugin_reload = 1u8
+    s_ui.hud_overlay_mode = 1u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+
+    assert bufs.dsp_preset == blood_audio.PRESET_CATHEDRAL_HALL
+    assert approx_eq(bufs.audio.bus_gain[0], 0.75, 0.001)
+    assert bufs.audio.bus_mute_mask == 0x04u8
+    assert bufs.audio.bus_solo_mask == 0x02u8
+    assert bufs.lua_mgr.script_count == 1u32
+    assert bufs.lua_mgr.error_count == 0u32
+    assert bufs.plugin_reload_count == 1u32
+    assert bufs.hud_overlay_mode == 1u8
+    assert bufs.bp_vm.last_steps > 0u32
+}
+
+test "parse_cli_args supports M3 hud-overlay, physics-steps, audio-qa, and plugin-test flags" {
+    let args_ok: Vec<str> = [
+        "--headless-screenshot", "/tmp/m3.png",
+        "--mode", "3d",
+        "--render-path", "deferred",
+        "--shading", "lit",
+        "--hud-overlay",
+        "--physics-steps", "45",
+        "--frames", "3",
+    ]
+    let cfg = parse_cli_args(args_ok)
+    assert cfg.error_msg.is_none()
+    assert cfg.hud_overlay
+    assert cfg.physics_steps == 45i32
+
+    let args_aqa: Vec<str> = ["--audio-qa"]
+    assert parse_cli_args(args_aqa).audio_qa
+
+    let args_plug: Vec<str> = ["--plugin-test", "/tmp/p.so", "/tmp/p.state-abi.json"]
+    let pcfg = parse_cli_args(args_plug)
+    assert pcfg.error_msg.is_none()
+    assert pcfg.plugin_so_path.is_some()
+    assert pcfg.plugin_abi_path.is_some()
+
+    let args_bad_phys: Vec<str> = ["--physics-steps", "-1"]
+    assert parse_cli_args(args_bad_phys).error_msg.is_some()
+    let args_bad_plug: Vec<str> = ["--plugin-test", "/tmp/only_one.so"]
+    assert parse_cli_args(args_bad_plug).error_msg.is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_m3_frame(mut scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) {
+    for _ in 0..5u64 {
+        step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
+        populate_showcase_lights(0.05, 1.0, mut bufs.lights)
+        extract_render_instances(mut scene, mut bufs.instances)
+        extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+        update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
+    }
+}
+
+test "M3 zero-allocation hot frame proof (lite VM): physics 3D/2D + BP VM + audio mix + extract + clusters" {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.with_audio_config(false)
+    populate_physics_3d(scene, mut bufs)
+    step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
+    populate_showcase_lights(0.0, 1.0, mut bufs.lights)
+    extract_render_instances(mut scene, mut bufs.instances)
+    extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
+
+    run_hot_m3_frame(mut scene, mut bufs)
+    assert bufs.instances.len() == 7u64
+    assert bufs.hierarchy.len() == 7u64
+    assert bufs.bp_vm.last_steps > 0u32
+}
+
+@tag("native")
+test "M3 zero-allocation hot frame proof (native 48kHz audio voices): physics + BP VM + audio mix + extract" {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.new()
+    populate_physics_3d(scene, mut bufs)
+    let _v0 = bufs.audio.play_sfx_ui(blood_audio.SFX_AMBIENT_BED, 0.35, true)
+    let _v1 = bufs.audio.play_sfx_3d(
+        blood_audio.SFX_IMPACT,
+        blood_audio.BUS_SFX,
+        math.Vec3.new(1.5, 1.0, 0.0),
+        math.Vec3.ZERO,
+        0.45,
+        1.0,
+        24.0,
+        1.0,
+        0.35,
+        false,
+    )
+    step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
+    populate_showcase_lights(0.0, 1.0, mut bufs.lights)
+    extract_render_instances(mut scene, mut bufs.instances)
+    extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
+
+    run_hot_m3_frame(mut scene, mut bufs)
+    assert bufs.instances.len() == 7u64
+    assert bufs.audio.active_voice_count() > 0u32
+    assert bufs.bp_vm.last_steps > 0u32
 }

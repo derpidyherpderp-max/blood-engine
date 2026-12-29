@@ -1,0 +1,16 @@
+/// Pure-Blood zero-allocation 4-bus studio audio mixer, DSP rack, spatial audio, SFX, WAV/FLAC & LUFS QA (Milestone 3).
+Package {
+    name: "blood_audio"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "audio.sfx", source: .Blood }
+        Dep { name: "flac", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -77,3 +77,4 @@ New-Item -ItemType Directory -Force -Path $VendorLibDir | Out-Null
 $VendorLibPath = Join-Path $VendorLibDir 'd3d12_backend.lib'
 Copy-Item -Force $LibPath $VendorLibPath
 Write-Host "[native] Copied $VendorLibPath"
+Write-Host "[native] Windows link libs: d3d12.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib ole32.lib"

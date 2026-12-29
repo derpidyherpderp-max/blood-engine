@@ -1,0 +1,517 @@
+/// Unit, zero-allocation `@budget`, and 256-seed `verify.property` tests for `blood_script`.
+namespace blood_script
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_bp_vm_zero_alloc(mut vm: BpVm, program: BpProgram) {
+    for i in 0..16u64 {
+        let elapsed = i.to_f32() * 0.1
+        try {
+            vm.exec_tick(program, 0.016, elapsed, 42u32)?
+        } catch {
+            ScriptError { .. } => assert false,
+        }
+    }
+}
+
+@budget(max_steps: 500_000)
+priv fn run_bp_vm_step_bounded(mut vm: BpVm, program: BpProgram) {
+    try {
+        vm.exec_tick(program, 0.016, 0.6, 7u32)?
+    } catch {
+        ScriptError { .. } => assert false,
+    }
+}
+
+test "showcase bob blueprint compiles, sets pos_y, and gates PlaySfx conditionally" {
+    let graph = build_showcase_bob_blueprint()
+    let program = compile_blueprint(graph)?
+    let vm = BpVm.new(32u64, 4u64, 16u64, 1024u32)
+
+    // elapsed = 0.0 -> y = 1.5 <= 2.0 -> only SetPosY emitted.
+    vm.exec_tick(program, 0.016, 0.0, 9u32)?
+    assert vm.command_count() == 1u64
+    match vm.command_view(0u64) {
+        .Some(.SetPosY { entity_id, y }) => {
+            assert entity_id == 9u32
+            assert approx_f32(y, 1.5, 0.001)
+        },
+        _ => assert false,
+    }
+
+    // elapsed = 0.6 -> sin(1.5) ~= 0.9975 -> y ~= 2.248 > 2.0 -> SetPosY and PlaySfx emitted.
+    vm.exec_tick(program, 0.016, 0.6, 9u32)?
+    assert vm.command_count() == 2u64
+    match vm.command_view(0u64) {
+        .Some(.SetPosY { entity_id, y }) => {
+            assert entity_id == 9u32
+            assert approx_f32(y, 1.5 + std.f32.sin(1.5) * 0.75, 0.001)
+        },
+        _ => assert false,
+    }
+    match vm.command_view(1u64) {
+        .Some(.PlaySfx { sfx_id, gain }) => {
+            assert sfx_id == 1u32
+            assert approx_f32(gain, 0.8, 0.001)
+        },
+        _ => assert false,
+    }
+}
+
+test "blueprint supports vars, math ops, clamp, lerp, div-by-zero safety, and action nodes" {
+    let g = BlueprintGraph.new("ops_test", 1u32)
+    g.add_node(0u32, .OnTick)
+    g.add_node(1u32, .ConstFloat { value: 10.0 })
+    g.add_node(2u32, .ConstFloat { value: 0.0 })
+    g.add_node(3u32, .Div)
+    g.add_node(4u32, .ConstFloat { value: 5.0 })
+    g.add_node(5u32, .ConstFloat { value: 2.0 })
+    g.add_node(6u32, .ConstFloat { value: 0.5 })
+    g.add_node(7u32, .Lerp)
+    g.add_node(8u32, .ConstFloat { value: 3.0 })
+    g.add_node(9u32, .Clamp)
+    g.add_node(10u32, .SetVar { slot: 0u32 })
+    g.add_node(11u32, .GetVar { slot: 0u32 })
+    g.add_node(12u32, .Cos)
+    g.add_node(13u32, .ApplyImpulse)
+    g.add_node(14u32, .EmitSignal { signal_id: 77u32 })
+    g.add_node(15u32, .LogValue { code: 3u32 })
+
+    g.add_wire(1u32, 0u8, 3u32, 0u8)
+    g.add_wire(2u32, 0u8, 3u32, 1u8)
+    g.add_wire(2u32, 0u8, 7u32, 0u8)
+    g.add_wire(4u32, 0u8, 7u32, 1u8)
+    g.add_wire(6u32, 0u8, 7u32, 2u8)
+    // lerp(0, 5, 0.5) = 2.5, clamp(2.5, 2.0, 3.0) = 2.5
+    g.add_wire(7u32, 0u8, 9u32, 0u8)
+    g.add_wire(5u32, 0u8, 9u32, 1u8)
+    g.add_wire(8u32, 0u8, 9u32, 2u8)
+    g.add_wire(9u32, 0u8, 10u32, 0u8)
+    g.add_wire(11u32, 0u8, 12u32, 0u8)
+    g.add_wire(3u32, 0u8, 13u32, 0u8)
+    g.add_wire(9u32, 0u8, 13u32, 1u8)
+    g.add_wire(12u32, 0u8, 13u32, 2u8)
+    g.add_wire(9u32, 0u8, 14u32, 0u8)
+    g.add_wire(3u32, 0u8, 15u32, 0u8)
+
+    let program = compile_blueprint(g)?
+    let vm = BpVm.new(32u64, 2u64, 16u64, 1024u32)
+    vm.exec_tick(program, 0.016, 1.0, 5u32)?
+    assert approx_f32(vm.vars[0u64], 2.5, 0.001)
+    assert vm.command_count() == 3u64
+    match vm.command_view(0u64) {
+        .Some(.ApplyImpulse { entity_id, ix, iy, iz }) => {
+            assert entity_id == 5u32
+            assert approx_f32(ix, 0.0, 0.001)
+            assert approx_f32(iy, 2.5, 0.001)
+            assert approx_f32(iz, std.f32.cos(2.5), 0.001)
+        },
+        _ => assert false,
+    }
+    match vm.command_view(1u64) {
+        .Some(.EmitSignal { signal_id, value }) => {
+            assert signal_id == 77u32
+            assert approx_f32(value, 2.5, 0.001)
+        },
+        _ => assert false,
+    }
+    match vm.command_view(2u64) {
+        .Some(.LogValue { code, value }) => {
+            assert code == 3u32
+            assert approx_f32(value, 0.0, 0.001)
+        },
+        _ => assert false,
+    }
+}
+
+test "blueprint compiler rejects cycles, duplicate ids, bad wires, and type mismatches" {
+    // 2-node cycle
+    let cyc = BlueprintGraph.new("cycle", 0u32)
+    cyc.add_node(0u32, .Add)
+    cyc.add_node(1u32, .Mul)
+    cyc.add_wire(0u32, 0u8, 1u32, 0u8)
+    cyc.add_wire(1u32, 0u8, 0u32, 0u8)
+    match try compile_blueprint(cyc) {
+        .Err(e) => assert e.kind == .CycleDetected,
+        .Ok(_) => assert false,
+    }
+
+    // Duplicate node id
+    let dup = BlueprintGraph.new("dup", 0u32)
+    dup.add_node(1u32, .ConstFloat { value: 1.0 })
+    dup.add_node(1u32, .ConstFloat { value: 2.0 })
+    match try compile_blueprint(dup) {
+        .Err(e) => assert e.kind == .InvalidGraph,
+        .Ok(_) => assert false,
+    }
+
+    // Missing destination node
+    let bad = BlueprintGraph.new("bad_wire", 0u32)
+    bad.add_node(0u32, .ConstFloat { value: 1.0 })
+    bad.add_wire(0u32, 0u8, 99u32, 0u8)
+    match try compile_blueprint(bad) {
+        .Err(e) => assert e.kind == .InvalidWire,
+        .Ok(_) => assert false,
+    }
+
+    // Type mismatch: Bool fed into Sin
+    let tm = BlueprintGraph.new("type_mismatch", 0u32)
+    tm.add_node(0u32, .ConstBool { value: true })
+    tm.add_node(1u32, .Sin)
+    tm.add_wire(0u32, 0u8, 1u32, 0u8)
+    match try compile_blueprint(tm) {
+        .Err(e) => assert e.kind == .TypeMismatch,
+        .Ok(_) => assert false,
+    }
+}
+
+test "blueprint VM enforces step budget on back-edge loop" {
+    let code: Vec<BpInstr> = Vec.new()
+    code.push(BpInstr.new(.LoadConst, 4u16, 0u16, 0u16, 0u16, 1.0, 0u32))
+    code.push(BpInstr.new(.Jump, 0u16, 0u16, 0u16, 0u16, 0.0, 1u32))
+    let program = BpProgram {
+        name: "loop",
+        code,
+        reg_count: 5u32,
+        var_count: 0u32,
+    }
+    let vm = BpVm.new(8u64, 0u64, 4u64, 32u32)
+    match try vm.exec_tick(program, 0.016, 0.0, 1u32) {
+        .Err(e) => {
+            assert e.kind == .StepBudgetExceeded
+            assert vm.last_steps == 32u32
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "zero-allocation @budget proof and step-bounded wrapper for warm BpVm.exec_tick" {
+    let program = compile_blueprint(build_showcase_bob_blueprint())?
+    let vm = BpVm.new(32u64, 4u64, 16u64, 1024u32)
+    // Warm up once before entering zero-alloc budget wrapper.
+    vm.exec_tick(program, 0.016, 0.5, 42u32)?
+    run_bp_vm_zero_alloc(mut vm, program)
+    run_bp_vm_step_bounded(mut vm, program)
+    assert vm.command_count() == 2u64
+}
+
+@tag("native")
+test "lua host executes bindings, skips unchanged hash, hot-reloads, and retains chunk on syntax error" {
+    let mgr = LuaScriptManager.new(0x1234_5678u64, 20_000u64)?
+    let v1 = "local y = blood_get_pos_y()\nlocal t = blood_get_time()\nblood_set_pos_y(y + t)\nblood_apply_impulse(0.0, 2.0, 0.0)\nblood_play_sfx(4, 0.5)\nblood_log(12, y)\nprint('ok')\n"
+    assert mgr.load_or_reload("bob", v1)
+    assert mgr.script_count == 1u32
+    assert mgr.reload_count == 0u32
+
+    // Identical source must not bump reload_count.
+    assert mgr.load_or_reload("bob", v1)
+    assert mgr.reload_count == 0u32
+
+    let cmds: Vec<ScriptCommand> = Vec.new()
+    assert mgr.run_tick(11u32, 1.5, 0.5, mut cmds)
+    assert cmds.len() == 4u64
+    match cmds[0u64] {
+        .SetPosY { entity_id, y } => {
+            assert entity_id == 11u32
+            assert approx_f32(y, 2.0, 0.001)
+        },
+        _ => assert false,
+    }
+    match cmds[1u64] {
+        .ApplyImpulse { entity_id, ix, iy, iz } => {
+            assert entity_id == 11u32
+            assert approx_f32(ix, 0.0, 0.001)
+            assert approx_f32(iy, 2.0, 0.001)
+            assert approx_f32(iz, 0.0, 0.001)
+        },
+        _ => assert false,
+    }
+    match cmds[2u64] {
+        .PlaySfx { sfx_id, gain } => {
+            assert sfx_id == 4u32
+            assert approx_f32(gain, 0.5, 0.001)
+        },
+        _ => assert false,
+    }
+    match cmds[3u64] {
+        .LogValue { code, value } => {
+            assert code == 12u32
+            assert approx_f32(value, 1.5, 0.001)
+        },
+        _ => assert false,
+    }
+    assert mgr.logs.len() == 2u64
+
+    // Broken reload increments error_count and keeps v1 working.
+    assert !mgr.load_or_reload("bob", "function broken(")
+    assert mgr.error_count == 1u32
+    assert mgr.reload_count == 0u32
+    cmds.clear()
+    assert mgr.run_tick(11u32, 3.0, 1.0, mut cmds)
+    match cmds[0u64] {
+        .SetPosY { entity_id, y } => {
+            assert entity_id == 11u32
+            assert approx_f32(y, 4.0, 0.001)
+        },
+        _ => assert false,
+    }
+
+    // Valid reload updates chunk and increments reload_count.
+    let v2 = "blood_set_pos_y(9.25)\n"
+    assert mgr.load_or_reload("bob", v2)
+    assert mgr.reload_count == 1u32
+    cmds.clear()
+    assert mgr.run_tick(2u32, 0.0, 0.0, mut cmds)
+    assert cmds.len() == 1u64
+    match cmds[0u64] {
+        .SetPosY { entity_id, y } => {
+            assert entity_id == 2u32
+            assert approx_f32(y, 9.25, 0.001)
+        },
+        _ => assert false,
+    }
+}
+
+@tag("native")
+test "lua sandbox enforces uncatchable Limit error even inside pcall" {
+    let mgr = LuaScriptManager.new(0xCAFE_BABEu64, 5_000u64)?
+    let loop_src = "local ok, err = pcall(function() while true do end end)\nblood_set_pos_y(123.0)\n"
+    assert mgr.load_or_reload("spin", loop_src)
+    let cmds: Vec<ScriptCommand> = Vec.new()
+    assert !mgr.run_tick(1u32, 0.0, 0.0, mut cmds)
+    assert mgr.last_error_is_limit
+    assert mgr.error_count == 1u32
+    assert cmds.len() == 0u64
+}
+
+test "CRC32 IEEE, FNV-1a-64, 32-byte snapshot codec, and state-abi sidecar validation" {
+    let check_bytes: [u8] = "123456789"
+    assert crc32_ieee(check_bytes) == 0xCBF4_3926u32
+    let empty_bytes: [u8] = ""
+    assert fnv1a_64(empty_bytes) == 0xCBF2_9CE4_8422_2325u64
+    let foobar_bytes: [u8] = "foobar"
+    assert fnv1a_64(foobar_bytes) == 0x8594_4171_F739_67E8u64
+
+    let snap = PluginStateSnapshot {
+        version: PLUGIN_ABI_VERSION,
+        tick_count: 10u64,
+        phase: 1.25,
+        impulse_scale: 1.5,
+        bounce_energy: 0.85,
+    }
+    let buf: Vec<u8> = Vec.with_capacity(32u64)
+    encode_plugin_snapshot(snap, mut buf)
+    assert buf.len() == 32u64
+    assert buf[0u64] == 0x42u8
+    assert buf[1u64] == 0x50u8
+    assert buf[2u64] == 0x4Cu8
+    assert buf[3u64] == 0x47u8
+    assert buf[4u64] == 3u8
+    assert buf[5u64] == 0u8
+    assert buf[6u64] == 0u8
+    assert buf[7u64] == 0u8
+
+    let decoded = decode_plugin_snapshot(buf.view_of())?
+    assert decoded.version == 3u32
+    assert decoded.tick_count == 10u64
+    assert approx_f32(decoded.phase, 1.25, 0.0001)
+    assert approx_f32(decoded.impulse_scale, 1.5, 0.0001)
+    assert approx_f32(decoded.bounce_energy, 0.85, 0.0001)
+
+    // Short buffer rejected
+    match try decode_plugin_snapshot(buf.view_of()[0u64..16u64]) {
+        .Err(e) => assert e.kind == .SnapshotError,
+        .Ok(_) => assert false,
+    }
+
+    // Bad magic rejected
+    buf[0u64] = 0x58u8
+    match try decode_plugin_snapshot(buf.view_of()) {
+        .Err(e) => assert e.kind == .SnapshotError,
+        .Ok(_) => assert false,
+    }
+    buf[0u64] = 0x42u8
+
+    // Bad version rejected
+    buf[4u64] = 2u8
+    match try decode_plugin_snapshot(buf.view_of()) {
+        .Err(e) => assert e.kind == .SnapshotError,
+        .Ok(_) => assert false,
+    }
+    buf[4u64] = 3u8
+
+    // Bad CRC rejected
+    buf[10u64] = buf[10u64] ^ 0x01u8
+    match try decode_plugin_snapshot(buf.view_of()) {
+        .Err(e) => assert e.kind == .SnapshotError,
+        .Ok(_) => assert false,
+    }
+
+    // Non-finite float with recomputed CRC rejected
+    let nan_snap = PluginStateSnapshot {
+        version: PLUGIN_ABI_VERSION,
+        tick_count: 1u64,
+        phase: std.f32.NAN,
+        impulse_scale: 1.0,
+        bounce_energy: 0.5,
+    }
+    encode_plugin_snapshot(nan_snap, mut buf)
+    match try decode_plugin_snapshot(buf.view_of()) {
+        .Err(e) => assert e.kind == .SnapshotError,
+        .Ok(_) => assert false,
+    }
+
+    // Sidecar JSON validation
+    let ok_a = parse_state_abi_sidecar(r#"{"schema":"blood.hot_state_abi.v3","hash":"0123abcdEF","state_type":"blood_plugin_sample.PluginState"}"#)?
+    let ok_b = parse_state_abi_sidecar(r#"{"schema":"blood.hot_state_abi.v3","hash":"0123abcdEF","state_type":"blood_plugin_sample.PluginState"}"#)?
+    let diff_hash = parse_state_abi_sidecar(r#"{"schema":"blood.hot_state_abi.v3","hash":"deadbeef00","state_type":"blood_plugin_sample.PluginState"}"#)?
+    assert verify_state_abi_compatible(ok_a, ok_b)
+    assert !verify_state_abi_compatible(ok_a, diff_hash)
+
+    match try parse_state_abi_sidecar(r#"{"schema":"blood.hot_state_abi.v2","hash":"0123"}"#) {
+        .Err(e) => assert e.kind == .SidecarError,
+        .Ok(_) => assert false,
+    }
+    match try parse_state_abi_sidecar(r#"{"schema":"blood.hot_state_abi.v3","hash":""}"#) {
+        .Err(e) => assert e.kind == .SidecarError,
+        .Ok(_) => assert false,
+    }
+    match try parse_state_abi_sidecar(r#"{"schema":"blood.hot_state_abi.v3","hash":"xyz123"}"#) {
+        .Err(e) => assert e.kind == .SidecarError,
+        .Ok(_) => assert false,
+    }
+    match try parse_state_abi_sidecar("{not json") {
+        .Err(e) => assert e.kind == .SidecarError,
+        .Ok(_) => assert false,
+    }
+}
+
+test "property: blueprint bytecode determinism and step-budget loop guard" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "bp_determinism_and_budget") { mut t =>
+        let base_y = t.int_span(-50i64, 50i64).to_f32() * 0.1
+        let amp = t.uint_span(1u64, 40u64).to_f32() * 0.1
+        let freq = t.uint_span(1u64, 50u64).to_f32() * 0.1
+        let thresh = t.int_span(-50i64, 50i64).to_f32() * 0.1
+        let elapsed = t.uint_span(0u64, 200u64).to_f32() * 0.05
+        let dt = t.uint_span(1u64, 33u64).to_f32() * 0.001
+        let budget = t.uint_span(1u64, 64u64).to_u32()
+
+        let prog = match try compile_blueprint(build_bob_blueprint("prop_bob", base_y, amp, freq, thresh)) {
+            .Ok(p) => p,
+            .Err(_) => return false,
+        }
+        let vm1 = BpVm.new(32u64, 4u64, 16u64, 512u32)
+        let vm2 = BpVm.new(32u64, 4u64, 16u64, 512u32)
+        let r1 = try vm1.exec_tick(prog, dt, elapsed, 3u32)
+        let r2 = try vm2.exec_tick(prog, dt, elapsed, 3u32)
+        let det_ok = match (r1, r2) {
+            (.Ok(()), .Ok(())) => {
+                if vm1.last_steps != vm2.last_steps || vm1.command_count() != vm2.command_count() {
+                    false
+                } else {
+                    let ok = vm1.command_count() >= 1u64
+                    let clen = vm1.command_count()
+                    for i in 0..clen {
+                        let c1 = vm1.commands[i]
+                        let c2 = vm2.commands[i]
+                        if !c1.is_finite() {
+                            ok = false
+                        }
+                        match (c1, c2) {
+                            (.SetPosY { entity_id: e1, y: y1 }, .SetPosY { entity_id: e2, y: y2 }) => {
+                                if e1 != e2 || std.f32.to_bits(y1) != std.f32.to_bits(y2) {
+                                    ok = false
+                                }
+                            },
+                            (.PlaySfx { sfx_id: s1, gain: g1 }, .PlaySfx { sfx_id: s2, gain: g2 }) => {
+                                if s1 != s2 || std.f32.to_bits(g1) != std.f32.to_bits(g2) {
+                                    ok = false
+                                }
+                            },
+                            _ => ok = false,
+                        }
+                    }
+                    ok
+                }
+            },
+            _ => false,
+        }
+
+        // Verify runaway back-edge program always terminates with StepBudgetExceeded.
+        let loop_code: Vec<BpInstr> = Vec.new()
+        loop_code.push(BpInstr.new(.Jump, 0u16, 0u16, 0u16, 0u16, 0.0, 0u32))
+        let loop_prog = BpProgram {
+            name: "inf",
+            code: loop_code,
+            reg_count: 4u32,
+            var_count: 0u32,
+        }
+        let vm_loop = BpVm.new(8u64, 0u64, 4u64, budget)
+        let loop_ok = match try vm_loop.exec_tick(loop_prog, dt, elapsed, 3u32) {
+            .Err(e) => e.kind == .StepBudgetExceeded && vm_loop.last_steps == budget,
+            .Ok(_) => false,
+        }
+        det_ok && loop_ok
+    }
+}
+
+test "property: snapshot round-trip, bit-flip CRC rejection, and Lua sandbox determinism" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "snapshot_crc_and_lua_determinism") { mut t =>
+        let tick = t.uint_span(0u64, 1_000_000u64)
+        let phase = t.int_span(-1000i64, 1000i64).to_f32() * 0.01
+        let scale = t.int_span(-500i64, 500i64).to_f32() * 0.01
+        let energy = t.uint_span(0u64, 500u64).to_f32() * 0.01
+        let flip_byte = t.uint_span(0u64, 31u64)
+        let flip_bit = t.uint_span(0u64, 7u64).to_u8()
+
+        let snap = PluginStateSnapshot {
+            version: PLUGIN_ABI_VERSION,
+            tick_count: tick,
+            phase,
+            impulse_scale: scale,
+            bounce_energy: energy,
+        }
+        let buf: Vec<u8> = Vec.with_capacity(32u64)
+        encode_plugin_snapshot(snap, mut buf)
+        let rt_ok = match try decode_plugin_snapshot(buf.view_of()) {
+            .Ok(d) =>
+                d.version == PLUGIN_ABI_VERSION
+                    && d.tick_count == tick
+                    && std.f32.to_bits(d.phase) == std.f32.to_bits(phase)
+                    && std.f32.to_bits(d.impulse_scale) == std.f32.to_bits(scale)
+                    && std.f32.to_bits(d.bounce_energy) == std.f32.to_bits(energy),
+            .Err(_) => false,
+        }
+
+        buf[flip_byte] = buf[flip_byte] ^ (1u8 << flip_bit)
+        let flip_ok = match try decode_plugin_snapshot(buf.view_of()) {
+            .Err(e) => e.kind == .SnapshotError,
+            .Ok(_) => false,
+        }
+
+        let a = t.int_span(-100i64, 100i64)
+        let b = t.int_span(-100i64, 100i64)
+        let lua_src = "return ($a) + ($b) * 2"
+        let want = (a + b * 2i64).to_f64()
+        let lua_ok = match (try LuaScriptManager.new(seed, 2000u64), try LuaScriptManager.new(seed, 2000u64)) {
+            (.Ok(m1), .Ok(m2)) => {
+                match (try m1.eval_value(lua_src), try m2.eval_value(lua_src)) {
+                    (.Ok(v1), .Ok(v2)) => {
+                        match (v1.as_num(), v2.as_num()) {
+                            (.Some(n1), .Some(n2)) => n1 == n2 && n1 == want,
+                            _ => false,
+                        }
+                    },
+                    _ => false,
+                }
+            },
+            _ => false,
+        }
+        rt_ok && flip_ok && lua_ok
+    }
+}

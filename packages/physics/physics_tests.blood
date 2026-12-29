@@ -1,0 +1,429 @@
+/// Unit tests, `@budget(max_heap_allocs: 0)` warm-step proofs, and 256-seed
+/// `verify.property` invariants for `blood_physics`.
+namespace blood_physics
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn make_test_heightfield() -> HeightfieldData {
+    // 9x9 flat-ish bowl terrain centered around (0, 0) with gentle slope.
+    let hf = HeightfieldData.new(9u32, 9u32, 1.0, 1.0, math.Vec3.new(-4.0, 0.0, -4.0))
+    for gz in 0u32..9u32 {
+        for gx in 0u32..9u32 {
+            let dx = gx.to_f32() - 4.0
+            let dz = gz.to_f32() - 4.0
+            let h = 0.05 * (dx * dx + dz * dz)
+            hf.set_height(gx, gz, h)
+        }
+    }
+    hf
+}
+
+test "shapes, AABBs, heightfield sampling, and support functions" {
+    let a = Aabb3D.from_center_half(math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.new(1.0, 1.0, 1.0))
+    let b = Aabb3D.from_center_half(math.Vec3.new(1.5, 1.0, 0.0), math.Vec3.new(1.0, 1.0, 1.0))
+    assert Aabb3D.intersects(a, b)
+    assert !Aabb3D.contains_aabb(a, b)
+    assert Aabb3D.contains_aabb(a.fatten(2.0), b)
+    assert approx_eq(a.surface_area(), 24.0, 0.001)
+
+    let r2 = Aabb2D.from_rect(2.0, 3.0, 4.0, 2.0)
+    assert approx_eq(r2.center().x, 4.0, 0.001)
+    assert approx_eq(r2.center().y, 4.0, 0.001)
+    assert r2.contains_point(math.Vec2.new(3.0, 3.5))
+
+    let hf = make_test_heightfield()
+    assert hf.contains_xz(0.0, 0.0)
+    assert !hf.contains_xz(20.0, 0.0)
+    assert approx_eq(hf.sample_height(0.0, 0.0), 0.0, 0.001)
+    assert hf.sample_height(2.0, 0.0) > 0.15
+    let n_center = hf.sample_normal(0.0, 0.0)
+    assert approx_eq(n_center.y, 1.0, 0.01)
+    let n_slope = hf.sample_normal(2.0, 0.0)
+    assert n_slope.x < -0.05 && n_slope.y > 0.9
+
+    let sup_s = support_3d(ColliderShape3D.Sphere { radius: 2.0 }, math.Vec3.new(1.0, 0.0, 0.0), math.Quat.IDENTITY, math.Vec3.X)
+    assert approx_eq(sup_s.x, 3.0, 0.001)
+    let sup_b = support_3d(ColliderShape3D.Box { half_extents: math.Vec3.new(1.0, 2.0, 3.0) }, math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.new(1.0, -1.0, 1.0))
+    assert approx_eq(sup_b.x, 1.0, 0.001)
+    assert approx_eq(sup_b.y, -2.0, 0.001)
+    assert approx_eq(sup_b.z, 3.0, 0.001)
+    assert BodyType.from_u8(BodyType.Kinematic.to_u8()) == .Kinematic
+    assert compute_inv_inertia_3d(ColliderShape3D.Sphere { radius: 1.0 }, 2.0).x > 0.0
+    assert compute_inv_inertia_2d(ColliderShape2D.Circle { radius: 1.0 }, 2.0) > 0.0
+}
+
+test "dynamic BVH insert, update, remove, validate, and zero-alloc queries" {
+    let bvh = BvhTree.with_capacity(32u64)
+    for i in 0u32..12u32 {
+        let fx = (i % 4u32).to_f32() * 1.5
+        let fy = (i / 4u32).to_f32() * 4.0
+        let box_i = Aabb3D.from_center_half(math.Vec3.new(fx, fy, 0.0), math.Vec3.splat(1.0))
+        let _l = bvh.insert(i, box_i)
+    }
+    assert bvh.active_leaf_count() == 12u64
+    assert bvh.validate()
+
+    let pairs: Vec<BroadphasePair> = Vec.with_capacity(64u64)
+    let stack: Vec<u32> = Vec.with_capacity(64u64)
+    bvh.query_pairs(mut pairs, mut stack)
+    assert pairs.len() >= 9u64
+    for p in pairs {
+        assert p.a < p.b
+    }
+
+    // Small movement within fat margin causes no reinsertion.
+    let small_box = Aabb3D.from_center_half(math.Vec3.new(0.02, 0.0, 0.0), math.Vec3.splat(1.0))
+    assert !bvh.update(0u32, small_box, math.Vec3.ZERO)
+
+    // Large move triggers reinsertion while keeping tree valid.
+    let moved_box = Aabb3D.from_center_half(math.Vec3.new(25.0, 0.0, 0.0), math.Vec3.splat(1.0))
+    assert bvh.update(0u32, moved_box, math.Vec3.new(2.0, 0.0, 0.0))
+    assert bvh.validate()
+
+    let hits: Vec<u32> = Vec.with_capacity(32u64)
+    bvh.query_aabb(Aabb3D.from_center_half(math.Vec3.new(25.0, 0.0, 0.0), math.Vec3.splat(0.5)), mut hits, mut stack)
+    assert hits.len() == 1u64 && hits[0] == 0u32
+
+    bvh.query_ray(math.Vec3.new(25.0, 10.0, 0.0), math.Vec3.NEG_Y, 20.0, mut hits, mut stack)
+    assert hits.len() == 1u64 && hits[0] == 0u32
+
+    assert bvh.remove(0u32)
+    assert !bvh.remove(0u32)
+    assert bvh.active_leaf_count() == 11u64
+    assert bvh.validate()
+}
+
+test "3D narrowphase: analytic, SAT, heightfield, and GJK+EPA convex fallback" {
+    let empty_hf: Vec<HeightfieldData> = Vec.with_capacity(1u64)
+    let m = ContactManifold3D.empty()
+
+    // Sphere-Sphere
+    let sa = ColliderShape3D.Sphere { radius: 1.0 }
+    assert collide_shapes_3d(0u32, sa, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, sa, math.Vec3.new(1.5, 0.0, 0.0), math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.5, 0.001)
+    assert approx_eq(m.normal.x, 1.0, 0.001)
+
+    // Sphere-Plane (normal points from A -> B = -Y)
+    let plane = ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 }
+    assert collide_shapes_3d(0u32, sa, math.Vec3.new(0.0, 0.7, 0.0), math.Quat.IDENTITY, 1u32, plane, math.Vec3.ZERO, math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.3, 0.001)
+    assert approx_eq(m.normal.y, -1.0, 0.001)
+
+    // Sphere-Capsule & Capsule-Plane
+    let cap = ColliderShape3D.Capsule { radius: 0.5, half_height: 1.0 }
+    assert collide_shapes_3d(0u32, sa, math.Vec3.new(1.2, 0.5, 0.0), math.Quat.IDENTITY, 1u32, cap, math.Vec3.ZERO, math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert m.penetration > 0.25
+    assert collide_shapes_3d(0u32, cap, math.Vec3.new(0.0, 1.2, 0.0), math.Quat.IDENTITY, 1u32, plane, math.Vec3.ZERO, math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.3, 0.01)
+
+    // Box-Plane (4 bottom corners)
+    let box_s = ColliderShape3D.Box { half_extents: math.Vec3.new(1.0, 1.0, 1.0) }
+    assert collide_shapes_3d(0u32, box_s, math.Vec3.new(0.0, 0.85, 0.0), math.Quat.IDENTITY, 1u32, plane, math.Vec3.ZERO, math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert m.point_count == 4u32
+    assert approx_eq(m.penetration, 0.15, 0.001)
+
+    // SAT Box-Box (aligned & rotated)
+    let rot_45 = math.Quat.from_rotation_y(std.f32.PI * 0.25)
+    assert collide_shapes_3d(0u32, box_s, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, box_s, math.Vec3.new(1.6, 0.0, 0.0), math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.4, 0.01)
+    assert collide_shapes_3d(0u32, box_s, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, box_s, math.Vec3.new(2.1, 0.0, 0.0), rot_45, empty_hf.view_of(), mut m)
+    assert m.penetration > 0.2
+
+    // Box-Sphere & Box-Capsule
+    assert collide_shapes_3d(0u32, box_s, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, sa, math.Vec3.new(1.8, 0.0, 0.0), math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.2, 0.01)
+    assert collide_shapes_3d(0u32, box_s, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, cap, math.Vec3.new(1.3, 0.0, 0.0), math.Quat.IDENTITY, empty_hf.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.2, 0.01)
+
+    // GJK + EPA direct checks (Capsule-Capsule, Box-Box, Sphere-Sphere)
+    assert gjk_intersect_3d(cap, math.Vec3.ZERO, math.Quat.IDENTITY, cap, math.Vec3.new(0.8, 0.0, 0.0), math.Quat.IDENTITY)
+    assert !gjk_intersect_3d(cap, math.Vec3.ZERO, math.Quat.IDENTITY, cap, math.Vec3.new(3.0, 0.0, 0.0), math.Quat.IDENTITY)
+    assert gjk_epa_3d(0u32, sa, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, sa, math.Vec3.new(1.5, 0.0, 0.0), math.Quat.IDENTITY, mut m)
+    assert approx_eq(m.penetration, 0.5, 0.05)
+    assert gjk_epa_3d(0u32, box_s, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, box_s, math.Vec3.new(1.6, 0.0, 0.0), math.Quat.IDENTITY, mut m)
+    assert approx_eq(m.penetration, 0.4, 0.05)
+    assert gjk_epa_3d(0u32, cap, math.Vec3.ZERO, math.Quat.IDENTITY, 1u32, cap, math.Vec3.new(0.7, 0.2, 0.0), rot_45, mut m)
+    assert m.penetration > 0.1 && vec3_is_finite(m.normal)
+
+    // Heightfield collisions (Sphere, Box, Capsule)
+    let hfs: Vec<HeightfieldData> = Vec.with_capacity(1u64)
+    hfs.push(make_test_heightfield())
+    let hf_shape = ColliderShape3D.Heightfield { hf_index: 0u32 }
+    assert collide_shapes_3d(0u32, sa, math.Vec3.new(0.0, 0.6, 0.0), math.Quat.IDENTITY, 1u32, hf_shape, math.Vec3.ZERO, math.Quat.IDENTITY, hfs.view_of(), mut m)
+    assert approx_eq(m.penetration, 0.4, 0.02)
+    assert collide_shapes_3d(0u32, box_s, math.Vec3.new(0.0, 0.8, 0.0), math.Quat.IDENTITY, 1u32, hf_shape, math.Vec3.ZERO, math.Quat.IDENTITY, hfs.view_of(), mut m)
+    assert m.penetration > 0.1
+    assert collide_shapes_3d(0u32, cap, math.Vec3.new(0.0, 1.0, 0.0), math.Quat.IDENTITY, 1u32, hf_shape, math.Vec3.ZERO, math.Quat.IDENTITY, hfs.view_of(), mut m)
+    assert m.penetration > 0.4
+}
+
+test "2D narrowphase and Tilemap2D rect collisions" {
+    let c = Contact2D.empty()
+    let cir = ColliderShape2D.Circle { radius: 0.5 }
+    let box2 = ColliderShape2D.Box2D { half_extents: math.Vec2.new(1.0, 0.5) }
+    let cap2 = ColliderShape2D.Capsule2D { radius: 0.4, half_height: 0.6 }
+
+    assert collide_shapes_2d(0u32, cir, math.Vec2.ZERO, 0.0, 1u32, cir, math.Vec2.new(0.8, 0.0), 0.0, mut c)
+    assert approx_eq(c.penetration, 0.2, 0.001)
+    assert collide_shapes_2d(0u32, cir, math.Vec2.new(1.2, 0.0), 0.0, 1u32, box2, math.Vec2.ZERO, 0.0, mut c)
+    assert approx_eq(c.penetration, 0.3, 0.001)
+    assert collide_shapes_2d(0u32, box2, math.Vec2.ZERO, 0.0, 1u32, box2, math.Vec2.new(0.0, 0.8), 0.0, mut c)
+    assert approx_eq(c.penetration, 0.2, 0.001)
+    assert collide_shapes_2d(0u32, cap2, math.Vec2.new(0.0, 1.2), 0.0, 1u32, box2, math.Vec2.ZERO, 0.0, mut c)
+    assert approx_eq(c.penetration, 0.3, 0.01)
+    assert collide_shapes_2d(0u32, cap2, math.Vec2.ZERO, 0.0, 1u32, cir, math.Vec2.new(0.7, 0.3), 0.0, mut c)
+    assert c.penetration > 0.1
+
+    // Drop dynamic circle onto a static Tilemap2D floor rect (x=-5, y=-1, w=10, h=1 -> top at y=0).
+    let w2 = PhysicsWorld2D.with_capacity(16u64)
+    let _floor = w2.add_static_rect(-5.0, -1.0, 10.0, 1.0, 100u32)
+    let ball = w2.add_body(.Dynamic, ColliderShape2D.Circle { radius: 0.5 }, math.Vec2.new(0.0, 2.0), 0.0, 1.0, 0.2, 0.5, 200u32)
+    for _ in 0u32..90u32 {
+        w2.step(1.0 / 60.0)
+    }
+    let pos = w2.get_body_pos(ball)
+    assert pos.y >= 0.45 && pos.y <= 0.65
+    assert w2.body_count() == 2u64
+}
+
+test "3D PGS solver: warm-start stacking, restitution bounce, friction, heightfield bounce, sleep & wakeup" {
+    // 1. Box stacking stability.
+    let w = PhysicsWorld3D.with_capacity(16u64)
+    let _ground = w.add_body(.Static, ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.0, 0.7, 1u32)
+    let box_half = math.Vec3.new(0.5, 0.5, 0.5)
+    let b0 = w.add_body(.Dynamic, ColliderShape3D.Box { half_extents: box_half }, math.Vec3.new(0.0, 0.5, 0.0), math.Quat.IDENTITY, 1.0, 0.0, 0.8, 10u32)
+    let b1 = w.add_body(.Dynamic, ColliderShape3D.Box { half_extents: box_half }, math.Vec3.new(0.0, 1.52, 0.0), math.Quat.IDENTITY, 1.0, 0.0, 0.8, 11u32)
+    let b2 = w.add_body(.Dynamic, ColliderShape3D.Box { half_extents: box_half }, math.Vec3.new(0.0, 2.54, 0.0), math.Quat.IDENTITY, 1.0, 0.0, 0.8, 12u32)
+    for _ in 0u32..120u32 {
+        w.step(1.0 / 60.0)
+    }
+    assert w.get_body_pos(b0).y >= 0.45 && w.get_body_pos(b0).y <= 0.60
+    assert w.get_body_pos(b1).y >= 1.35 && w.get_body_pos(b1).y <= 1.65
+    assert w.get_body_pos(b2).y >= 2.25 && w.get_body_pos(b2).y <= 2.75
+    // Resting stack sleeps after sleep_time_thresh.
+    assert w.is_sleeping(b0) || w.is_sleeping(b2)
+
+    // Wakeup via impulse!
+    w.apply_impulse(b2, math.Vec3.new(0.0, 6.0, 0.0))
+    assert !w.is_sleeping(b2)
+    for _ in 0u32..10u32 {
+        w.step(1.0 / 60.0)
+    }
+    assert w.get_body_pos(b2).y > 2.75
+
+    // 2. Restitution bounce check.
+    let wb = PhysicsWorld3D.with_capacity(8u64)
+    let _g2 = wb.add_body(.Static, ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.0, 0.2, 1u32)
+    let bouncy = wb.add_body(.Dynamic, ColliderShape3D.Sphere { radius: 0.5 }, math.Vec3.new(0.0, 4.0, 0.0), math.Quat.IDENTITY, 1.0, 0.85, 0.1, 2u32)
+    let bounced_up = false
+    let peak_after_bounce = 0.0
+    for _ in 0u32..120u32 {
+        wb.step(1.0 / 60.0)
+        let vy = wb.get_body_vel(bouncy).y
+        let py = wb.get_body_pos(bouncy).y
+        if vy > 1.5 {
+            bounced_up = true
+        }
+        if bounced_up && py > peak_after_bounce {
+            peak_after_bounce = py
+        }
+    }
+    assert bounced_up && peak_after_bounce > 1.8
+
+    // 3. Heightfield bounce.
+    let wh = PhysicsWorld3D.with_capacity(8u64)
+    let hf_idx = wh.set_heightfield(make_test_heightfield())
+    let _hf_body = wh.add_body(.Static, ColliderShape3D.Heightfield { hf_index: hf_idx }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.3, 0.5, 1u32)
+    let hball = wh.add_body(.Dynamic, ColliderShape3D.Sphere { radius: 0.5 }, math.Vec3.new(1.5, 3.0, 0.0), math.Quat.IDENTITY, 1.0, 0.5, 0.3, 2u32)
+    let saw_hf_event = false
+    let evs: Vec<CollisionEvent> = Vec.with_capacity(16u64)
+    for _ in 0u32..90u32 {
+        wh.step(1.0 / 60.0)
+        wh.drain_events(mut evs)
+        if evs.len() > 0u64 {
+            saw_hf_event = true
+        }
+    }
+    assert saw_hf_event
+    assert wh.get_body_pos(hball).y > 0.45
+    // Slope pushes ball inward toward bowl center x < 1.5.
+    assert wh.get_body_pos(hball).x < 1.48
+}
+
+test "spatial queries: raycast_3d, sphere_cast_3d, overlap_aabb_3d, raycast_2d" {
+    let w = PhysicsWorld3D.with_capacity(16u64)
+    let hf_idx = w.set_heightfield(make_test_heightfield())
+    let _plane = w.add_body(.Static, ColliderShape3D.Plane { normal: math.Vec3.Y, offset: -5.0 }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.0, 0.5, 1u32)
+    let s_id = w.add_body(.Dynamic, ColliderShape3D.Sphere { radius: 1.0 }, math.Vec3.new(0.0, 3.0, 0.0), math.Quat.IDENTITY, 1.0, 0.5, 0.5, 11u32)
+    let b_id = w.add_body(.Static, ColliderShape3D.Box { half_extents: math.Vec3.new(1.0, 1.0, 1.0) }, math.Vec3.new(5.0, 3.0, 0.0), math.Quat.IDENTITY, 0.0, 0.0, 0.5, 22u32)
+    let c_id = w.add_body(.Static, ColliderShape3D.Capsule { radius: 0.5, half_height: 1.0 }, math.Vec3.new(10.0, 3.0, 0.0), math.Quat.IDENTITY, 0.0, 0.0, 0.5, 33u32)
+    let _hf = w.add_body(.Static, ColliderShape3D.Heightfield { hf_index: hf_idx }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.0, 0.5, 44u32)
+
+    let stack: Vec<u32> = Vec.with_capacity(64u64)
+    let cands: Vec<u32> = Vec.with_capacity(64u64)
+
+    let hit_s = raycast_3d(w, math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+    assert hit_s is .Some(hs) && hs.body_index == s_id && hs.entity_id == 11u32 && approx_eq(hs.t, 6.0, 0.05)
+
+    let hit_b = raycast_3d(w, math.Vec3.new(5.0, 10.0, 0.0), math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+    assert hit_b is .Some(hb) && hb.body_index == b_id && approx_eq(hb.t, 6.0, 0.05)
+
+    let hit_c = raycast_3d(w, math.Vec3.new(10.0, 10.0, 0.0), math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+    assert hit_c is .Some(hc) && hc.body_index == c_id && approx_eq(hc.t, 5.5, 0.05)
+
+    // Sphere cast with radius 0.5 hits sphere 0.5 earlier than raycast.
+    let sc_s = sphere_cast_3d(w, math.Vec3.new(0.0, 10.0, 0.0), 0.5, math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+    assert sc_s is .Some(scs) && scs.body_index == s_id && approx_eq(scs.t, 5.5, 0.05)
+
+    // Raycast against heightfield.
+    let hit_hf = raycast_3d(w, math.Vec3.new(-2.0, 10.0, -2.0), math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+    assert hit_hf is .Some(hhf) && hhf.entity_id == 44u32 && hhf.point.y >= 0.0
+
+    // Overlap AABB finds sphere + heightfield.
+    let found: Vec<u32> = Vec.with_capacity(32u64)
+    overlap_aabb_3d(w, Aabb3D.from_center_half(math.Vec3.new(0.0, 3.0, 0.0), math.Vec3.splat(1.2)), mut found, mut stack)
+    assert found.len() >= 1u64
+
+    // 2D raycast against Circle, rotated Box2D, Capsule2D.
+    let w2 = PhysicsWorld2D.with_capacity(8u64)
+    let c2 = w2.add_body(.Static, ColliderShape2D.Circle { radius: 1.0 }, math.Vec2.new(0.0, 0.0), 0.0, 0.0, 0.0, 0.5, 1u32)
+    let b2 = w2.add_static_rect(4.0, -1.0, 2.0, 2.0, 2u32)
+    let cap2 = w2.add_body(.Static, ColliderShape2D.Capsule2D { radius: 0.5, half_height: 1.0 }, math.Vec2.new(9.0, 0.0), 0.0, 0.0, 0.0, 0.5, 3u32)
+    assert raycast_2d(w2, math.Vec2.new(-5.0, 0.0), math.Vec2.X, 20.0) is .Some(r_c) && r_c.body_index == c2 && approx_eq(r_c.t, 4.0, 0.05)
+    assert raycast_2d(w2, math.Vec2.new(5.0, 5.0), math.Vec2.NEG_Y, 10.0) is .Some(r_b) && r_b.body_index == b2 && approx_eq(r_b.t, 4.0, 0.05)
+    assert raycast_2d(w2, math.Vec2.new(9.0, 5.0), math.Vec2.NEG_Y, 10.0) is .Some(r_cap) && r_cap.body_index == cap2 && approx_eq(r_cap.t, 3.5, 0.05)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_world3d_step_budget(mut w: PhysicsWorld3D) {
+    for _ in 0u64..16u64 {
+        w.step(1.0 / 60.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_world2d_step_budget(mut w: PhysicsWorld2D) {
+    for _ in 0u64..16u64 {
+        w.step(1.0 / 60.0)
+    }
+}
+
+test "zero-allocation hot path: PhysicsWorld3D.step and PhysicsWorld2D.step" {
+    // 3D colliding dynamic + static bodies (planes, boxes, spheres, capsules).
+    let w3 = PhysicsWorld3D.with_capacity(64u64)
+    let _g = w3.add_body(.Static, ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.2, 0.6, 1u32)
+    let _wall = w3.add_body(.Static, ColliderShape3D.Box { half_extents: math.Vec3.new(0.5, 3.0, 5.0) }, math.Vec3.new(4.0, 3.0, 0.0), math.Quat.IDENTITY, 0.0, 0.2, 0.6, 2u32)
+    for i in 0u32..8u32 {
+        let fx = (i % 4u32).to_f32() * 1.1 - 1.5
+        let fy = 1.0 + (i / 4u32).to_f32() * 1.4
+        let _s = w3.add_body(.Dynamic, ColliderShape3D.Sphere { radius: 0.45 }, math.Vec3.new(fx, fy, 0.0), math.Quat.IDENTITY, 1.0, 0.4, 0.5, 10u32 + i)
+        let _b = w3.add_body(.Dynamic, ColliderShape3D.Box { half_extents: math.Vec3.splat(0.4) }, math.Vec3.new(fx, fy, 1.2), math.Quat.IDENTITY, 1.2, 0.1, 0.6, 30u32 + i)
+        let _c = w3.add_body(.Dynamic, ColliderShape3D.Capsule { radius: 0.3, half_height: 0.4 }, math.Vec3.new(fx, fy, -1.2), math.Quat.IDENTITY, 1.0, 0.2, 0.5, 50u32 + i)
+    }
+    // Warm once so BVH/manifolds/warm cache are in steady state.
+    w3.step(1.0 / 60.0)
+    run_world3d_step_budget(mut w3)
+    assert w3.body_count() == 26u64
+
+    // 2D colliding dynamic bodies vs static Tilemap2D rects.
+    let w2 = PhysicsWorld2D.with_capacity(64u64)
+    let _r0 = w2.add_static_rect(-10.0, -1.0, 20.0, 1.0, 1u32)
+    let _r1 = w2.add_static_rect(-6.0, 0.0, 1.0, 4.0, 2u32)
+    let _r2 = w2.add_static_rect(5.0, 0.0, 1.0, 4.0, 3u32)
+    for i in 0u32..10u32 {
+        let fx = i.to_f32() * 0.8 - 3.6
+        let _ci = w2.add_body(.Dynamic, ColliderShape2D.Circle { radius: 0.35 }, math.Vec2.new(fx, 0.5 + (i % 3u32).to_f32() * 0.6), 0.0, 1.0, 0.3, 0.5, 10u32 + i)
+        let _bx = w2.add_body(.Dynamic, ColliderShape2D.Box2D { half_extents: math.Vec2.new(0.3, 0.3) }, math.Vec2.new(fx, 2.2), 0.0, 1.0, 0.1, 0.6, 30u32 + i)
+    }
+    w2.step(1.0 / 60.0)
+    run_world2d_step_budget(mut w2)
+    assert w2.body_count() == 23u64
+}
+
+test "property: finite non-NaN and energy stability across random drops and shapes" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "physics_finite_energy_stability") { mut t =>
+        let w = PhysicsWorld3D.with_capacity(16u64)
+        let _g = w.add_body(.Static, ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.0, 0.5, 0u32)
+        let count = t.uint_span(2u64, 6u64)
+        let init_energy = 0.0
+        for i in 0..count {
+            let kind = t.uint_span(0u64, 2u64)
+            let radius = t.uint_span(20u64, 80u64).to_f32() * 0.01
+            let shape = if kind == 0u64 {
+                ColliderShape3D.Sphere { radius }
+            } else if kind == 1u64 {
+                ColliderShape3D.Box { half_extents: math.Vec3.splat(radius) }
+            } else {
+                ColliderShape3D.Capsule { radius: radius * 0.6, half_height: radius * 0.5 }
+            }
+            let mass = t.uint_span(5u64, 50u64).to_f32() * 0.1
+            let rest = t.uint_span(0u64, 90u64).to_f32() * 0.01
+            let fric = t.uint_span(0u64, 100u64).to_f32() * 0.01
+            let px = (i.to_f32() - 2.5) * 1.4
+            let py = t.uint_span(15u64, 60u64).to_f32() * 0.1
+            let vx = t.int_span(-40i64, 40i64).to_f32() * 0.1
+            let vy = t.int_span(-20i64, 20i64).to_f32() * 0.1
+            let bi = w.add_body(.Dynamic, shape, math.Vec3.new(px, py, 0.0), math.Quat.IDENTITY, mass, rest, fric, i.to_u32() + 1u32)
+            w.set_body_state(bi, math.Vec3.new(px, py, 0.0), math.Quat.IDENTITY, math.Vec3.new(vx, vy, 0.0), math.Vec3.ZERO)
+            init_energy = init_energy + mass * (9.81 * py + 0.5 * (vx * vx + vy * vy))
+        }
+        let ok = true
+        for _ in 0u32..45u32 {
+            w.step(1.0 / 60.0)
+        }
+        let final_energy = 0.0
+        for i in 1u64..w.body_count() {
+            let p = w.get_body_pos(i.to_u32())
+            let v = w.get_body_vel(i.to_u32())
+            let q = w.get_body_rot(i.to_u32())
+            if !vec3_is_finite(p) || !vec3_is_finite(v) || !math.Quat.is_finite(q) {
+                ok = false
+            }
+            let spd_sq = math.Vec3.length_sq(v)
+            if spd_sq > 2500.0 || p.y < -1.0 || p.y > 40.0 {
+                ok = false
+            }
+            let m = 1.0 / std.f32.max(w.bodies.inv_mass[i], 0.001)
+            final_energy = final_energy + m * (9.81 * std.f32.max(p.y, 0.0) + 0.5 * spd_sq)
+        }
+        // Allow modest Baumgarte slop margin, forbid runaway energy explosion.
+        if final_energy > init_energy * 2.0 + 50.0 {
+            ok = false
+        }
+        ok
+    }
+}
+
+test "property: zero-tunneling ground drop and raycast/sphere-cast consistency" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "zero_tunneling_and_ray_consistency") { mut t =>
+        let w = PhysicsWorld3D.with_capacity(8u64)
+        let _ground = w.add_body(.Static, ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 }, math.Vec3.ZERO, math.Quat.IDENTITY, 0.0, 0.0, 0.5, 1u32)
+        let radius = t.uint_span(25u64, 100u64).to_f32() * 0.01
+        let drop_y = radius + t.uint_span(5u64, 45u64).to_f32() * 0.1
+        let ball = w.add_body(.Dynamic, ColliderShape3D.Sphere { radius }, math.Vec3.new(0.0, drop_y, 0.0), math.Quat.IDENTITY, 1.0, 0.3, 0.5, 2u32)
+        for _ in 0u32..50u32 {
+            w.step(1.0 / 60.0)
+        }
+        let p = w.get_body_pos(ball)
+        if !vec3_is_finite(p) || p.y < radius - 0.15 {
+            return false
+        }
+        let stack: Vec<u32> = Vec.with_capacity(32u64)
+        let cands: Vec<u32> = Vec.with_capacity(32u64)
+        let cast_r = t.uint_span(10u64, 40u64).to_f32() * 0.01
+        let origin = math.Vec3.new(0.0, p.y + radius + 5.0, 0.0)
+        let ray_h = raycast_3d(w, origin, math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+        let sph_h = sphere_cast_3d(w, origin, cast_r, math.Vec3.NEG_Y, 20.0, mut stack, mut cands)
+        match (ray_h, sph_h) {
+            (.Some(rh), .Some(sh)) => {
+                let ray_ok = approx_eq(rh.t, 5.0, 0.05) && rh.body_index == ball
+                let sph_ok = approx_eq(sh.t, 5.0 - cast_r, 0.05) && sh.t <= rh.t + 0.01 && sh.body_index == ball
+                ray_ok && sph_ok
+            }
+            _ => false
+        }
+    }
+}

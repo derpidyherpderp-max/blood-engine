@@ -1,0 +1,493 @@
+/// Unit, property (256-seed), and zero-allocation `@budget` tests for `blood_audio`.
+namespace blood_audio
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn compute_rms(samples: [f32]) -> f32 {
+    if samples.len() == 0u64 {
+        return 0.0
+    }
+    let sum_sq: f64 = 0.0
+    for i in 0..samples.len() {
+        let s = samples[i].to_f64()
+        sum_sq = sum_sq + s * s
+    }
+    std.f64.sqrt(sum_sq / samples.len().to_f64()).to_f32()
+}
+
+priv fn make_sine_mono(frames: u64, hz: f64, amp: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    let tau_sr = 6.283185307179586 / audio.SR_F64
+    for i in 0..frames {
+        let phase = i.to_f64() * hz * tau_sr
+        out.push((std.f64.sin(phase) * amp).to_f32())
+    }
+    out
+}
+
+priv fn make_test_tone_buffer(sr: u32, frames: u64, hz: f32, amp: f32) -> audio.Buffer {
+    let mono = make_sine_mono(frames, hz.to_f64(), amp.to_f64())
+    let stereo: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for i in 0..frames {
+        let s = mono[i]
+        stereo.push(s)
+        stereo.push(s * 0.85)
+    }
+    audio.Buffer { sample_rate: sr, samples: stereo }
+}
+
+priv fn make_silent_vec(len: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        v.push(0.0)
+    }
+    v
+}
+
+test "dsp rack presets, EQ, Ladder vs SVF LPF, Reverb tail, and finite ceiling" {
+    let sr = audio.SR_F32
+    let presets: [u8; 4] = [
+        PRESET_STUDIO_FLAT,
+        PRESET_CATHEDRAL_HALL,
+        PRESET_RADIO_LOFI,
+        PRESET_UNDERWATER_MUFFLED,
+    ]
+    let tone_hi = make_sine_mono(2048u64, 6000.0, 0.35)
+    let flat_hi_rms: f32 = 0.0
+    let underwater_hi_rms: f32 = 0.0
+    let cathedral_tail_rms: f32 = 0.0
+
+    for pi in 0..4u64 {
+        let p = presets[pi]
+        let rack = BusDspRack.new(sr)
+        rack.apply_preset(p)
+        assert rack.current_preset() == p
+
+        let out_hi: Vec<f32> = Vec.with_capacity(tone_hi.len())
+        for i in 0..tone_hi.len() {
+            let s = tone_hi[i]
+            let (l, r) = rack.process_stereo(s, s)
+            assert std.f32.is_finite(l) && std.f32.is_finite(r)
+            assert std.f32.abs(l) <= 1.0 && std.f32.abs(r) <= 1.0
+            out_hi.push(l)
+        }
+        let rms = compute_rms(out_hi.view_of())
+        if p == PRESET_STUDIO_FLAT {
+            flat_hi_rms = rms
+        } else if p == PRESET_UNDERWATER_MUFFLED {
+            underwater_hi_rms = rms
+        }
+
+        // Measure reverb tail after impulse/tone stops.
+        let tail: Vec<f32> = Vec.with_capacity(1024u64)
+        for _ in 0..1024u64 {
+            let (tl, tr) = rack.process_stereo(0.0, 0.0)
+            assert std.f32.is_finite(tl) && std.f32.is_finite(tr)
+            assert std.f32.abs(tl) <= 1.0 && std.f32.abs(tr) <= 1.0
+            tail.push(tl)
+        }
+        if p == PRESET_CATHEDRAL_HALL {
+            cathedral_tail_rms = compute_rms(tail.view_of())
+        }
+
+        // Extreme / non-finite injection must stay finite and bounded.
+        let (nl, nr) = rack.process_stereo(999.0, -999.0)
+        assert std.f32.is_finite(nl) && std.f32.is_finite(nr)
+        assert std.f32.abs(nl) <= 1.0 && std.f32.abs(nr) <= 1.0
+        let nan_v: f32 = 0.0 / 0.0
+        let inf_v: f32 = 1.0 / 0.0
+        let (fl, fr) = rack.process_stereo(nan_v, inf_v)
+        assert std.f32.is_finite(fl) && std.f32.is_finite(fr)
+    }
+
+    assert flat_hi_rms > underwater_hi_rms * 2.5
+    assert cathedral_tail_rms > 0.001
+
+    // Explicit EQ low boost & Ladder vs SVF switching.
+    let eq_rack = BusDspRack.new(sr)
+    let flat_params = BusDspParams.for_preset(PRESET_STUDIO_FLAT)
+    let low_boost = BusDspParams {
+        eq_low_db: 10.0,
+        eq_mid_db: 0.0,
+        eq_high_db: -6.0,
+        lpf_cutoff_hz: 1600.0,
+        lpf_resonance: 0.35,
+        use_ladder_lpf: true,
+        reverb_wet: 0.0,
+        reverb_decay_s: 0.6,
+        preset: PRESET_RADIO_LOFI,
+    }
+    let tone_lo = make_sine_mono(1024u64, 120.0, 0.25)
+    eq_rack.set_params(flat_params)
+    let ref_lo: Vec<f32> = Vec.with_capacity(1024u64)
+    for i in 0..1024u64 {
+        let (l, _r) = eq_rack.process_stereo(tone_lo[i], tone_lo[i])
+        ref_lo.push(l)
+    }
+    eq_rack.reset()
+    eq_rack.set_params(low_boost)
+    let bst_lo: Vec<f32> = Vec.with_capacity(1024u64)
+    for i in 0..1024u64 {
+        let (l, _r) = eq_rack.process_stereo(tone_lo[i], tone_lo[i])
+        bst_lo.push(l)
+    }
+    assert compute_rms(bst_lo.view_of()) > compute_rms(ref_lo.view_of()) * 1.15
+    assert eq_rack.gain_reduction_lin() > 0.0 && eq_rack.gain_reduction_lin() <= 1.25
+}
+
+test "spatial 3D and 2D attenuation, panning, and Doppler pitch shift" {
+    let listener = AudioListener.default()
+    let near = compute_spatial_3d(listener, math.Vec3.new(0.0, 0.0, -1.0), math.Vec3.ZERO, 1.0, 50.0, 1.0, 1.0)
+    let far = compute_spatial_3d(listener, math.Vec3.new(0.0, 0.0, -25.0), math.Vec3.ZERO, 1.0, 50.0, 1.0, 1.0)
+    assert approx_f32(near.gain, 1.0, 0.001)
+    assert approx_f32(near.pan, 0.0, 0.001)
+    assert near.gain > far.gain
+    assert far.gain > 0.0 && far.gain < 0.1
+
+    let right = compute_spatial_3d(listener, math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.ZERO, 1.0, 50.0, 1.0, 1.0)
+    let left = compute_spatial_3d(listener, math.Vec3.new(-5.0, 0.0, 0.0), math.Vec3.ZERO, 1.0, 50.0, 1.0, 1.0)
+    assert right.right_gain > right.left_gain * 5.0
+    assert left.left_gain > left.right_gain * 5.0
+
+    // Source approaching along -X toward listener at origin (pos=+10, vel=-40).
+    let approach = compute_spatial_3d(listener, math.Vec3.new(10.0, 0.0, 0.0), math.Vec3.new(-40.0, 0.0, 0.0), 1.0, 50.0, 1.0, 1.0)
+    let recede = compute_spatial_3d(listener, math.Vec3.new(10.0, 0.0, 0.0), math.Vec3.new(40.0, 0.0, 0.0), 1.0, 50.0, 1.0, 1.0)
+    assert approach.pitch_mul > 1.05 && approach.pitch_mul <= MAX_DOPPLER_PITCH
+    assert recede.pitch_mul < 0.95 && recede.pitch_mul >= MIN_DOPPLER_PITCH
+
+    // Extreme velocity clamps cleanly.
+    let extreme = compute_spatial_3d(listener, math.Vec3.new(10.0, 0.0, 0.0), math.Vec3.new(-5000.0, 0.0, 0.0), 1.0, 50.0, 1.0, 2.0)
+    assert extreme.pitch_mul <= MAX_DOPPLER_PITCH && std.f32.is_finite(extreme.pitch_mul)
+
+    // 2D spatial parity (+X right).
+    let s2_r = compute_spatial_2d(math.Vec2.ZERO, math.Vec2.new(8.0, 0.0), 1.0, 40.0, 1.0)
+    assert s2_r.right_gain > s2_r.left_gain * 5.0
+    assert approx_f32(s2_r.pitch_mul, 1.0, 0.0001)
+}
+
+@tag("native")
+test "procedural SFX bank produces 5 non-silent finite stereo clips" {
+    let bank = bake_default_sfx_bank(audio.SR)
+    assert bank.len() == SFX_COUNT
+    for i in 0..SFX_COUNT {
+        assert sfx_name(i.to_u32()) != "unknown"
+        let clip_opt = bank.get_view(i)
+        match clip_opt {
+            Option.Some(clip) => {
+                assert clip.sample_rate == audio.SR
+                assert clip.frames() > 8000u64
+                assert clip.all_finite()
+                assert compute_rms(clip.samples.view_of()) > 0.005
+            },
+            Option.None => {
+                assert false
+            },
+        }
+    }
+    assert sfx_name(99u32) == "unknown"
+}
+
+@tag("native")
+test "4-bus mixer mute, solo, gain, metering, voice steal, and stop_all" {
+    let eng = AudioEngine.new(audio.SR, 512u64)
+    let v_sfx = eng.play_sfx_3d(
+        SFX_IMPACT,
+        BUS_SFX,
+        math.Vec3.new(1.0, 0.0, -2.0),
+        math.Vec3.ZERO,
+        0.9,
+        1.0,
+        50.0,
+        1.0,
+        1.0,
+        true,
+    )
+    let v_mus = eng.play_sfx_2d(
+        SFX_AMBIENT_BED,
+        BUS_MUSIC,
+        math.Vec2.new(0.0, 1.0),
+        0.8,
+        1.0,
+        50.0,
+        0.5,
+        true,
+    )
+    let v_ui = eng.play_sfx_ui(SFX_CHIME, 0.85, true)
+    assert v_sfx.is_some() && v_mus.is_some() && v_ui.is_some()
+    assert eng.active_voice_count() == 3u32
+
+    let block = make_silent_vec(1024u64)
+    // Warm past impact/chime pre-onset silence.
+    for _ in 0..8u64 {
+        let blk_mut = block.view_of_mut()
+        eng.mix_block(mut blk_mut)
+    }
+    assert eng.bus_peak[BUS_SFX.to_u64()] > 0.01
+    assert eng.bus_peak[BUS_MUSIC.to_u64()] > 0.005
+    assert eng.bus_peak[BUS_UI.to_u64()] > 0.005
+    assert eng.bus_rms[BUS_MASTER.to_u64()] > 0.001
+
+    // Mute SFX bus -> zero SFX meter, Music & UI remain audible.
+    eng.set_bus_mute(BUS_SFX, true)
+    let blk_m1 = block.view_of_mut()
+    eng.mix_block(mut blk_m1)
+    assert eng.bus_peak[BUS_SFX.to_u64()] == 0.0
+    assert eng.bus_rms[BUS_SFX.to_u64()] == 0.0
+    assert eng.bus_peak[BUS_UI.to_u64()] > 0.0
+
+    // Solo MUSIC bus -> SFX & UI suppressed.
+    eng.set_bus_mute(BUS_SFX, false)
+    eng.set_bus_solo(BUS_MUSIC, true)
+    let blk_m2 = block.view_of_mut()
+    eng.mix_block(mut blk_m2)
+    assert eng.bus_peak[BUS_SFX.to_u64()] == 0.0
+    assert eng.bus_peak[BUS_UI.to_u64()] == 0.0
+    assert eng.bus_peak[BUS_MUSIC.to_u64()] > 0.0
+
+    // Master mute silences output.
+    eng.set_bus_solo(BUS_MUSIC, false)
+    eng.set_bus_gain(BUS_UI, 0.5)
+    eng.set_bus_mute(BUS_MASTER, true)
+    let blk_m3 = block.view_of_mut()
+    eng.mix_block(mut blk_m3)
+    assert eng.bus_peak[BUS_MASTER.to_u64()] == 0.0
+    assert compute_rms(block.view_of()) == 0.0
+
+    // Voice stealing keeps active count bounded at MAX_VOICES (32).
+    eng.set_bus_mute(BUS_MASTER, false)
+    for _ in 0..40u64 {
+        let _ = eng.play_sfx_ui(SFX_COIN, 0.2, true)
+    }
+    assert eng.active_voice_count() == MAX_VOICES.to_u32()
+
+    eng.stop_all()
+    assert eng.active_voice_count() == 0u32
+    assert eng.bus_peak[BUS_MASTER.to_u64()] == 0.0
+}
+
+test "WAV i16/f32 and FLAC 16-bit lossless round-trip" {
+    let tone = make_test_tone_buffer(audio.SR, 2048u64, 440.0, 0.45)
+
+    // WAV i16 round-trip.
+    let wav16 = encode_wav_i16(tone)?
+    assert wav16.len() > 44u64
+    let dec16 = decode_wav(wav16.view_of())?
+    assert dec16.sample_rate == audio.SR
+    assert dec16.frames() == tone.frames()
+    for i in 0..tone.samples.len() {
+        assert approx_f32(dec16.samples[i], tone.samples[i], 0.0002)
+    }
+
+    // WAV f32 round-trip.
+    let wav32 = encode_wav_f32(tone)?
+    assert wav32.len() > 44u64
+    let dec32 = decode_wav(wav32.view_of())?
+    assert dec32.frames() == tone.frames()
+    for i in 0..tone.samples.len() {
+        assert approx_f32(dec32.samples[i], tone.samples[i], 0.00001)
+    }
+
+    // FLAC 16-bit lossless round-trip (exact byte-for-byte PCM16 match!).
+    let pcm_in = buffer_to_pcm16_le(tone)?
+    assert pcm_in.len() == tone.samples.len() * 2u64
+    let flac_bytes = encode_flac_i16(tone)?
+    assert flac_bytes.len() > 42u64
+    let flac_raw = decode_flac_pcm16(flac_bytes.view_of(), 65536u64)?
+    assert flac_raw.format.sample_rate == audio.SR
+    assert flac_raw.format.channels == 2u8
+    assert flac_raw.format.bits_per_sample == 16u8
+    assert flac_raw.pcm_le.len() == pcm_in.len()
+    for i in 0..pcm_in.len() {
+        assert flac_raw.pcm_le[i] == pcm_in[i]
+    }
+    let flac_buf = decode_flac_i16(flac_bytes.view_of(), 65536u64)?
+    assert flac_buf.frames() == tone.frames()
+    for i in 0..tone.samples.len() {
+        assert approx_f32(flac_buf.samples[i], tone.samples[i], 0.0001)
+    }
+
+    // Corrupt FLAC must fail cleanly.
+    let bad: [u8; 4] = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    let failed = try {
+        let _ = decode_flac_i16(bad, 4096u64)?
+        false
+    } catch {
+        AudioError { kind: _, msg } => msg.len() > 0u64,
+    }
+    assert failed
+}
+
+@tag("native")
+test "BS.1770-4 LUFS QA passes on mastered procedural SFX mix" {
+    let impact = bake_sfx_clip(SFX_IMPACT, audio.SR)
+    let qa_clip = analyze_mix_qa(impact, -14.0, 4.0, -0.5)
+    assert qa_clip.all_finite
+    assert qa_clip.clipped_samples == 0u64
+    assert qa_clip.true_peak_dbtp <= -0.5
+    assert qa_clip.integrated_lufs > -24.0 && qa_clip.integrated_lufs < -8.0
+
+    let eng = AudioEngine.new(audio.SR, 512u64)
+    eng.set_dsp_preset(PRESET_STUDIO_FLAT)
+    let _ = eng.play_sfx_ui(SFX_CHIME, 0.9, true)
+    let _ = eng.play_sfx_2d(SFX_AMBIENT_BED, BUS_MUSIC, math.Vec2.new(0.0, 0.5), 0.85, 1.0, 50.0, 0.5, true)
+    let _ = eng.play_sfx_3d(SFX_IMPACT, BUS_SFX, math.Vec3.new(0.5, 0.0, -1.5), math.Vec3.ZERO, 0.75, 1.0, 50.0, 1.0, 1.0, true)
+    let rendered = eng.mix_to_buffer(28800u64)
+    let stats = eng.measure_recent_lufs()
+    assert std.f32.is_finite(stats.integrated_lufs)
+    assert std.f32.is_finite(stats.true_peak_dbtp)
+    assert approx_f32(eng.last_lufs, stats.integrated_lufs, 0.001)
+    assert approx_f32(eng.last_dbtp, stats.true_peak_dbtp, 0.001)
+    assert rendered.all_finite()
+    assert stats.clipped_samples == 0u64
+    let qa_mix = analyze_mix_qa(rendered, -14.0, 12.0, 0.0)
+    assert qa_mix.all_finite
+    assert qa_mix.clipped_samples == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_mix_block_zero_alloc(mut eng: AudioEngine, mut out_stereo: [f32]) {
+    // Full DSP rack (3-band EQ + SVF LPF + FDN Reverb + Glue Compressor) with active 3D+2D+UI voices.
+    eng.mix_block(mut out_stereo)
+    eng.mix_block(mut out_stereo)
+    // Exercise Ladder LPF preset path as well (zero heap allocations).
+    eng.set_dsp_preset(PRESET_RADIO_LOFI)
+    eng.mix_block(mut out_stereo)
+}
+
+@tag("native")
+test "zero-alloc budget: AudioEngine.mix_block with spatial 3D+2D+UI voices and full DSP rack" {
+    let eng = AudioEngine.new(audio.SR, 256u64)
+    eng.set_dsp_preset(PRESET_CATHEDRAL_HALL)
+    let _ = eng.play_sfx_3d(
+        SFX_IMPACT,
+        BUS_SFX,
+        math.Vec3.new(2.0, 0.5, -3.0),
+        math.Vec3.new(-4.0, 0.0, 1.0),
+        0.85,
+        1.0,
+        50.0,
+        1.0,
+        1.0,
+        true,
+    )
+    let _ = eng.play_sfx_2d(
+        SFX_AMBIENT_BED,
+        BUS_MUSIC,
+        math.Vec2.new(-1.5, 0.5),
+        0.70,
+        1.0,
+        50.0,
+        0.8,
+        true,
+    )
+    let _ = eng.play_sfx_ui(SFX_COIN, 0.65, true)
+    let out = make_silent_vec(512u64)
+    // Warm one block before proving steady-state zero heap allocations.
+    let out_view = out.view_of_mut()
+    eng.mix_block(mut out_view)
+    run_mix_block_zero_alloc(mut eng, mut out_view)
+    assert compute_rms(out.view_of()) > 0.0
+    assert eng.bus_peak[BUS_MASTER.to_u64()] <= 1.0
+}
+
+test "property: spatial attenuation monotonicity, bounds, and equal-power pan energy" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "spatial_attenuation_and_pan_energy") { mut t =>
+        let rd = t.uint_span(1u64, 50u64).to_f32() * 0.2
+        let span = t.uint_span(1u64, 200u64).to_f32() * 0.5
+        let md = rd + span
+        let ro = t.uint_span(1u64, 40u64).to_f32() * 0.1
+        let d1 = t.uint_span(0u64, 300u64).to_f32() * 0.4
+        let d2 = d1 + t.uint_span(0u64, 200u64).to_f32() * 0.4
+        let angle = t.int_span(-100i64, 100i64).to_f32() * 0.0314159
+
+        let listener = AudioListener.default()
+        let sx = std.f32.cos(angle)
+        let sz = -std.f32.sin(angle)
+        let p1 = math.Vec3.new(sx * d1, 0.0, sz * d1)
+        let p2 = math.Vec3.new(sx * d2, 0.0, sz * d2)
+        let vel = math.Vec3.new(
+            t.int_span(-200i64, 200i64).to_f32(),
+            t.int_span(-50i64, 50i64).to_f32(),
+            t.int_span(-200i64, 200i64).to_f32(),
+        )
+        let ds = t.uint_span(0u64, 20u64).to_f32() * 0.1
+
+        let s1 = compute_spatial_3d(listener, p1, vel, rd, md, ro, ds)
+        let s2 = compute_spatial_3d(listener, p2, vel, rd, md, ro, ds)
+        let pan_in = t.int_span(-100i64, 100i64).to_f32() * 0.01
+        let (pl, pr) = equal_power_pan_unit(pan_in)
+        let unit_energy = pl * pl + pr * pr
+        let (raw_l, raw_r) = audio.equal_power_pan(pan_in)
+        let raw_energy = raw_l * raw_l + raw_r * raw_r
+        let spatial_energy = s1.left_gain * s1.left_gain + s1.right_gain * s1.right_gain
+
+        s1.gain >= 0.0 && s1.gain <= 1.0
+            && s2.gain >= 0.0 && s2.gain <= 1.0
+            && s1.gain + 0.0001 >= s2.gain
+            && s1.pan >= -1.0 && s1.pan <= 1.0
+            && s1.pitch_mul >= MIN_DOPPLER_PITCH && s1.pitch_mul <= MAX_DOPPLER_PITCH
+            && std.f32.is_finite(s1.left_gain) && std.f32.is_finite(s1.right_gain)
+            && approx_f32(unit_energy, 1.0, 0.01)
+            && approx_f32(raw_energy, 2.0, 0.02)
+            && approx_f32(spatial_energy, s1.gain * s1.gain, 0.01)
+    }
+}
+
+test "property: WAV/FLAC round-trip and DSP rack finite bounded output across presets" (seed: u64) {
+    verify.property(seed: seed, trials: 2u64, name: "codec_roundtrip_and_dsp_bounds") { mut t =>
+        let preset = t.uint_span(0u64, 3u64).to_u8()
+        let frames = 64u64
+        let samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+        for _ in 0..frames {
+            let l = t.int_span(-9500i64, 9500i64).to_f32() / 10000.0
+            let r = t.int_span(-9500i64, 9500i64).to_f32() / 10000.0
+            samples.push(l)
+            samples.push(r)
+        }
+        let buf = audio.Buffer { sample_rate: audio.SR, samples: samples }
+        let rack = BusDspRack.new(audio.SR_F32)
+        rack.apply_preset(preset)
+
+        let dsp_ok = true
+        for f in 0..frames {
+            let o = f * 2u64
+            let (dl, dr) = rack.process_stereo(buf.samples[o], buf.samples[o + 1u64])
+            if !std.f32.is_finite(dl) || !std.f32.is_finite(dr)
+                || std.f32.abs(dl) > 1.0 || std.f32.abs(dr) > 1.0
+            {
+                dsp_ok = false
+            }
+        }
+
+        let codecs_ok = try {
+            let pcm_in = buffer_to_pcm16_le(buf)?
+            let wav_bytes = encode_wav_i16(buf)?
+            let wav_dec = decode_wav(wav_bytes.view_of())?
+            let flac_bytes = encode_flac_i16(buf)?
+            let flac_dec = decode_flac_pcm16(flac_bytes.view_of(), 16384u64)?
+            let ok = wav_dec.frames() == frames
+                && flac_dec.format.sample_rate == audio.SR
+                && flac_dec.format.channels == 2u8
+                && flac_dec.pcm_le.len() == pcm_in.len()
+            if ok {
+                for i in 0..pcm_in.len() {
+                    if flac_dec.pcm_le[i] != pcm_in[i] {
+                        ok = false
+                    }
+                }
+                for i in 0..buf.samples.len() {
+                    if !approx_f32(wav_dec.samples[i], buf.samples[i], 0.0005) {
+                        ok = false
+                    }
+                }
+            }
+            ok
+        } catch {
+            AudioError { kind: _, msg: _ } => false,
+        }
+
+        dsp_ok && codecs_ok
+    }
+}

@@ -1,0 +1,1277 @@
+/// Zero-allocation 3D and 2D narrowphase collision detection:
+/// analytic primitives, Heightfield terrain, SAT Box-Box / Box-Sphere / Box-Capsule,
+/// fixed-capacity GJK + EPA convex-convex fallback, and 2D Tilemap-compatible contacts.
+namespace blood_physics
+
+priv const GJK_MAX_ITERS: u32 = 32u32
+priv const EPA_MAX_ITERS: u32 = 32u32
+priv const EPA_MAX_VERTS: u64 = 48u64
+priv const EPA_MAX_FACES: u64 = 96u64
+
+priv fn swap_manifold(mut m: ContactManifold3D) {
+    let tmp = m.body_a
+    m.body_a = m.body_b
+    m.body_b = tmp
+    m.normal = math.Vec3.neg(m.normal)
+}
+
+priv fn swap_contact_2d(mut c: Contact2D) {
+    let tmp = c.body_a
+    c.body_a = c.body_b
+    c.body_b = tmp
+    c.normal = math.Vec2.neg(c.normal)
+}
+
+priv fn box_corner_world(pos: math.Vec3, rot: math.Quat, half: math.Vec3, idx: u32) -> math.Vec3 {
+    let sx = if (idx & 1u32) != 0u32 { half.x } else { -half.x }
+    let sy = if (idx & 2u32) != 0u32 { half.y } else { -half.y }
+    let sz = if (idx & 4u32) != 0u32 { half.z } else { -half.z }
+    math.Vec3.add(pos, math.Quat.mul_vec3(rot, math.Vec3.new(sx, sy, sz)))
+}
+
+priv fn capsule_endpoints_3d(pos: math.Vec3, rot: math.Quat, half_height: f32) -> (math.Vec3, math.Vec3) {
+    let up = math.Quat.mul_vec3(rot, math.Vec3.Y)
+    let hh = std.f32.max(half_height, 0.0)
+    (
+        math.Vec3.sub(pos, math.Vec3.scale(up, hh)),
+        math.Vec3.add(pos, math.Vec3.scale(up, hh)),
+    )
+}
+
+priv fn closest_point_on_seg_3d(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let ab = math.Vec3.sub(b, a)
+    let len_sq = math.Vec3.length_sq(ab)
+    if len_sq <= 1.0e-12 {
+        return a
+    }
+    let t = clamp_f32(math.Vec3.dot(math.Vec3.sub(p, a), ab) / len_sq, 0.0, 1.0)
+    math.Vec3.add(a, math.Vec3.scale(ab, t))
+}
+
+priv fn closest_point_on_obb(p: math.Vec3, box_pos: math.Vec3, box_rot: math.Quat, half: math.Vec3) -> (math.Vec3, math.Vec3, bool) {
+    let local = math.Quat.mul_vec3(math.Quat.conjugate(box_rot), math.Vec3.sub(p, box_pos))
+    let clamped = math.Vec3.new(
+        clamp_f32(local.x, -half.x, half.x),
+        clamp_f32(local.y, -half.y, half.y),
+        clamp_f32(local.z, -half.z, half.z),
+    )
+    let inside = local.x >= -half.x && local.x <= half.x
+        && local.y >= -half.y && local.y <= half.y
+        && local.z >= -half.z && local.z <= half.z
+    let world_closest = math.Vec3.add(box_pos, math.Quat.mul_vec3(box_rot, clamped))
+    (local, world_closest, inside)
+}
+
+priv fn sphere_sphere_3d(
+    a_idx: u32, pa: math.Vec3, ra: f32,
+    b_idx: u32, pb: math.Vec3, rb: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let d = math.Vec3.sub(pb, pa)
+    let dist_sq = math.Vec3.length_sq(d)
+    let r_sum = std.f32.max(ra, 0.0) + std.f32.max(rb, 0.0)
+    if dist_sq > r_sum * r_sum {
+        return false
+    }
+    let dist = std.f32.sqrt(dist_sq)
+    let n = if dist > 1.0e-6 {
+        math.Vec3.scale(d, 1.0 / dist)
+    } else {
+        math.Vec3.Y
+    }
+    let pen = r_sum - dist
+    let cp = math.Vec3.add(pa, math.Vec3.scale(n, ra - pen * 0.5))
+    out = ContactManifold3D.single(a_idx, b_idx, n, cp, pen, 1u32)
+    true
+}
+
+priv fn sphere_plane_3d(
+    s_idx: u32, ps: math.Vec3, r: f32,
+    p_idx: u32, plane_n_raw: math.Vec3, offset: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let pn = safe_normalize_3d(plane_n_raw, math.Vec3.Y)
+    let signed_dist = math.Vec3.dot(ps, pn) - offset
+    let rad = std.f32.max(r, 0.0)
+    if signed_dist > rad {
+        return false
+    }
+    let pen = rad - signed_dist
+    let cp = math.Vec3.sub(ps, math.Vec3.scale(pn, signed_dist))
+    // Normal points from sphere (A) toward plane (B) = -plane_normal.
+    out = ContactManifold3D.single(s_idx, p_idx, math.Vec3.neg(pn), cp, pen, 2u32)
+    true
+}
+
+priv fn capsule_sphere_3d(
+    c_idx: u32, pc: math.Vec3, rc: math.Quat, radius_c: f32, hh_c: f32,
+    s_idx: u32, ps: math.Vec3, radius_s: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let ends = capsule_endpoints_3d(pc, rc, hh_c)
+    let q = closest_point_on_seg_3d(ps, ends.0, ends.1)
+    sphere_sphere_3d(c_idx, q, radius_c, s_idx, ps, radius_s, mut out)
+}
+
+priv fn capsule_plane_3d(
+    c_idx: u32, pc: math.Vec3, rc: math.Quat, radius: f32, hh: f32,
+    p_idx: u32, plane_n_raw: math.Vec3, offset: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let pn = safe_normalize_3d(plane_n_raw, math.Vec3.Y)
+    let rad = std.f32.max(radius, 0.0)
+    let ends = capsule_endpoints_3d(pc, rc, hh)
+    let d0 = math.Vec3.dot(ends.0, pn) - offset
+    let d1 = math.Vec3.dot(ends.1, pn) - offset
+    if d0 > rad && d1 > rad {
+        return false
+    }
+    out = ContactManifold3D.empty()
+    out.body_a = c_idx
+    out.body_b = p_idx
+    out.normal = math.Vec3.neg(pn)
+    out.penetration = 0.0
+    if d0 <= rad {
+        let cp0 = math.Vec3.sub(ends.0, math.Vec3.scale(pn, d0))
+        out.push_point(cp0, rad - d0, 10u32)
+    }
+    if d1 <= rad {
+        let cp1 = math.Vec3.sub(ends.1, math.Vec3.scale(pn, d1))
+        out.push_point(cp1, rad - d1, 11u32)
+    }
+    out.point_count > 0u32
+}
+
+priv fn box_plane_3d(
+    b_idx: u32, pb: math.Vec3, rb: math.Quat, half: math.Vec3,
+    p_idx: u32, plane_n_raw: math.Vec3, offset: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let pn = safe_normalize_3d(plane_n_raw, math.Vec3.Y)
+    out = ContactManifold3D.empty()
+    out.body_a = b_idx
+    out.body_b = p_idx
+    out.normal = math.Vec3.neg(pn)
+    out.penetration = 0.0
+    for i in 0u32..8u32 {
+        let corner = box_corner_world(pb, rb, half, i)
+        let d = math.Vec3.dot(corner, pn) - offset
+        if d <= 0.0 {
+            let cp = math.Vec3.sub(corner, math.Vec3.scale(pn, d * 0.5))
+            out.push_point(cp, -d, 20u32 + i)
+        }
+    }
+    out.point_count > 0u32
+}
+
+priv fn box_sphere_3d(
+    b_idx: u32, pb: math.Vec3, rb: math.Quat, half: math.Vec3,
+    s_idx: u32, ps: math.Vec3, r: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let rad = std.f32.max(r, 0.0)
+    let res = closest_point_on_obb(ps, pb, rb, half)
+    let local = res.0
+    let closest = res.1
+    let inside = res.2
+
+    if !inside {
+        let delta = math.Vec3.sub(ps, closest)
+        let dist_sq = math.Vec3.length_sq(delta)
+        if dist_sq > rad * rad {
+            return false
+        }
+        let dist = std.f32.sqrt(dist_sq)
+        let n = if dist > 1.0e-6 {
+            math.Vec3.scale(delta, 1.0 / dist)
+        } else {
+            math.Vec3.Y
+        }
+        let pen = rad - dist
+        out = ContactManifold3D.single(b_idx, s_idx, n, closest, pen, 30u32)
+        return true
+    }
+
+    // Center lies inside the box: eject along shallowest face axis.
+    let dx = half.x - std.f32.abs(local.x)
+    let dy = half.y - std.f32.abs(local.y)
+    let dz = half.z - std.f32.abs(local.z)
+    let local_n = math.Vec3.Y
+    let pen = dy + rad
+    let face_local = local
+    if dx <= dy && dx <= dz {
+        local_n = math.Vec3.new(if local.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+        pen = dx + rad
+        face_local = math.Vec3.new(if local.x >= 0.0 { half.x } else { -half.x }, local.y, local.z)
+    } else if dy <= dz {
+        local_n = math.Vec3.new(0.0, if local.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+        pen = dy + rad
+        face_local = math.Vec3.new(local.x, if local.y >= 0.0 { half.y } else { -half.y }, local.z)
+    } else {
+        local_n = math.Vec3.new(0.0, 0.0, if local.z >= 0.0 { 1.0 } else { -1.0 })
+        pen = dz + rad
+        face_local = math.Vec3.new(local.x, local.y, if local.z >= 0.0 { half.z } else { -half.z })
+    }
+    let wn = math.Quat.mul_vec3(rb, local_n)
+    let wp = math.Vec3.add(pb, math.Quat.mul_vec3(rb, face_local))
+    out = ContactManifold3D.single(b_idx, s_idx, wn, wp, pen, 31u32)
+    true
+}
+
+priv fn obb_radius_on_axis(ax: math.Vec3, ay: math.Vec3, az: math.Vec3, half: math.Vec3, axis: math.Vec3) -> f32 {
+    std.f32.abs(math.Vec3.dot(ax, axis)) * half.x
+        + std.f32.abs(math.Vec3.dot(ay, axis)) * half.y
+        + std.f32.abs(math.Vec3.dot(az, axis)) * half.z
+}
+
+priv fn box_box_sat_3d(
+    a_idx: u32, pa: math.Vec3, ra: math.Quat, ha: math.Vec3,
+    b_idx: u32, pb: math.Vec3, rb: math.Quat, hb: math.Vec3,
+    mut out: ContactManifold3D,
+) -> bool {
+    let ma = math.Mat3.from_quat(ra)
+    let mb = math.Mat3.from_quat(rb)
+    let axes_a = [ma.x_axis, ma.y_axis, ma.z_axis]
+    let axes_b = [mb.x_axis, mb.y_axis, mb.z_axis]
+    let d = math.Vec3.sub(pb, pa)
+
+    let min_pen = std.f32.INFINITY
+    let best_axis = math.Vec3.Y
+    let best_code = 0u32
+    let best_is_face_a = true
+
+    // Test 3 face axes of A.
+    for i in 0u64..3u64 {
+        let axis = axes_a[i]
+        let ra_proj = obb_radius_on_axis(axes_a[0], axes_a[1], axes_a[2], ha, axis)
+        let rb_proj = obb_radius_on_axis(axes_b[0], axes_b[1], axes_b[2], hb, axis)
+        let dist = std.f32.abs(math.Vec3.dot(d, axis))
+        let pen = ra_proj + rb_proj - dist
+        if pen < 0.0 {
+            return false
+        }
+        if pen < min_pen {
+            min_pen = pen
+            best_axis = axis
+            best_code = 40u32 + i.to_u32()
+            best_is_face_a = true
+        }
+    }
+
+    // Test 3 face axes of B.
+    for i in 0u64..3u64 {
+        let axis = axes_b[i]
+        let ra_proj = obb_radius_on_axis(axes_a[0], axes_a[1], axes_a[2], ha, axis)
+        let rb_proj = obb_radius_on_axis(axes_b[0], axes_b[1], axes_b[2], hb, axis)
+        let dist = std.f32.abs(math.Vec3.dot(d, axis))
+        let pen = ra_proj + rb_proj - dist
+        if pen < 0.0 {
+            return false
+        }
+        if pen < min_pen * 0.995 {
+            min_pen = pen
+            best_axis = axis
+            best_code = 50u32 + i.to_u32()
+            best_is_face_a = false
+        }
+    }
+
+    // Test 9 edge-edge cross axes with slight bias preferring face axes to prevent jitter.
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let raw = math.Vec3.cross(axes_a[i], axes_b[j])
+            let lsq = math.Vec3.length_sq(raw)
+            if lsq < 1.0e-6 {
+                continue
+            }
+            let axis = math.Vec3.scale(raw, 1.0 / std.f32.sqrt(lsq))
+            let ra_proj = obb_radius_on_axis(axes_a[0], axes_a[1], axes_a[2], ha, axis)
+            let rb_proj = obb_radius_on_axis(axes_b[0], axes_b[1], axes_b[2], hb, axis)
+            let dist = std.f32.abs(math.Vec3.dot(d, axis))
+            let pen = ra_proj + rb_proj - dist
+            if pen < 0.0 {
+                return false
+            }
+            if pen < min_pen * 0.95 {
+                min_pen = pen
+                best_axis = axis
+                best_code = 60u32 + (i * 3u64 + j).to_u32()
+                best_is_face_a = true
+            }
+        }
+    }
+
+    // Orient normal from A toward B.
+    let n = if math.Vec3.dot(d, best_axis) < 0.0 {
+        math.Vec3.neg(best_axis)
+    } else {
+        best_axis
+    }
+
+    out = ContactManifold3D.empty()
+    out.body_a = a_idx
+    out.body_b = b_idx
+    out.normal = n
+    out.penetration = min_pen
+
+    // Collect penetrating vertices of the incident box against the reference box face.
+    if best_code < 60u32 {
+        if best_is_face_a {
+            let ref_support = math.Vec3.dot(pa, n) + obb_radius_on_axis(axes_a[0], axes_a[1], axes_a[2], ha, n)
+            for k in 0u32..8u32 {
+                let c = box_corner_world(pb, rb, hb, k)
+                let sep = math.Vec3.dot(c, n) - ref_support
+                if sep <= 0.015 {
+                    let local_a = math.Quat.mul_vec3(math.Quat.conjugate(ra), math.Vec3.sub(c, pa))
+                    if std.f32.abs(local_a.x) <= ha.x + 0.05
+                        && std.f32.abs(local_a.y) <= ha.y + 0.05
+                        && std.f32.abs(local_a.z) <= ha.z + 0.05
+                    {
+                        out.push_point(c, std.f32.max(-sep, min_pen * 0.5), 100u32 + k)
+                    }
+                }
+            }
+        } else {
+            let ref_support = math.Vec3.dot(pb, math.Vec3.neg(n)) + obb_radius_on_axis(axes_b[0], axes_b[1], axes_b[2], hb, n)
+            for k in 0u32..8u32 {
+                let c = box_corner_world(pa, ra, ha, k)
+                let sep = math.Vec3.dot(c, math.Vec3.neg(n)) - ref_support
+                if sep <= 0.015 {
+                    let local_b = math.Quat.mul_vec3(math.Quat.conjugate(rb), math.Vec3.sub(c, pb))
+                    if std.f32.abs(local_b.x) <= hb.x + 0.05
+                        && std.f32.abs(local_b.y) <= hb.y + 0.05
+                        && std.f32.abs(local_b.z) <= hb.z + 0.05
+                    {
+                        out.push_point(c, std.f32.max(-sep, min_pen * 0.5), 120u32 + k)
+                    }
+                }
+            }
+        }
+    }
+
+    if out.point_count == 0u32 {
+        let sa = support_3d(ColliderShape3D.Box { half_extents: ha }, pa, ra, n)
+        let sb = support_3d(ColliderShape3D.Box { half_extents: hb }, pb, rb, math.Vec3.neg(n))
+        let mid = math.Vec3.scale(math.Vec3.add(sa, sb), 0.5)
+        out = ContactManifold3D.single(a_idx, b_idx, n, mid, min_pen, best_code)
+    }
+    true
+}
+
+priv fn box_capsule_3d(
+    b_idx: u32, pb: math.Vec3, rb: math.Quat, half: math.Vec3,
+    c_idx: u32, pc: math.Vec3, rc: math.Quat, radius: f32, hh: f32,
+    mut out: ContactManifold3D,
+) -> bool {
+    let ends = capsule_endpoints_3d(pc, rc, hh)
+    // Sample endpoints and midpoint plus refined closest point against the OBB.
+    let best_dist_sq = std.f32.INFINITY
+    let best_q = pc
+    for step in 0u32..5u32 {
+        let t = step.to_f32() * 0.25
+        let s = math.Vec3.lerp(ends.0, ends.1, t)
+        let r = closest_point_on_obb(s, pb, rb, half)
+        if r.2 {
+            best_q = s
+            best_dist_sq = 0.0
+            break
+        }
+        let dsq = math.Vec3.distance_sq(s, r.1)
+        if dsq < best_dist_sq {
+            best_dist_sq = dsq
+            best_q = s
+        }
+    }
+    // Check one refinement pass against the closest OBB surface point.
+    let obb_res = closest_point_on_obb(best_q, pb, rb, half)
+    let refined_q = closest_point_on_seg_3d(obb_res.1, ends.0, ends.1)
+    let hit = box_sphere_3d(b_idx, pb, rb, half, c_idx, refined_q, radius, mut out)
+    if !hit {
+        return false
+    }
+    // Add secondary endpoint contact when the capsule rests flat against a box face.
+    let rad = std.f32.max(radius, 0.0)
+    let tmp = ContactManifold3D.empty()
+    if box_sphere_3d(b_idx, pb, rb, half, c_idx, ends.0, rad, mut tmp) && tmp.point_count > 0u32 {
+        if math.Vec3.dot(tmp.normal, out.normal) > 0.85 && math.Vec3.distance_sq(tmp.points[0].point, out.points[0].point) > 0.01 {
+            out.push_point(tmp.points[0].point, tmp.points[0].penetration, 140u32)
+        }
+    }
+    if box_sphere_3d(b_idx, pb, rb, half, c_idx, ends.1, rad, mut tmp) && tmp.point_count > 0u32 {
+        if math.Vec3.dot(tmp.normal, out.normal) > 0.85 && math.Vec3.distance_sq(tmp.points[0].point, out.points[0].point) > 0.01 {
+            out.push_point(tmp.points[0].point, tmp.points[0].penetration, 141u32)
+        }
+    }
+    true
+}
+
+priv fn sphere_heightfield_3d(
+    s_idx: u32, ps: math.Vec3, r: f32,
+    hf_idx: u32, hf: HeightfieldData,
+    mut out: ContactManifold3D,
+) -> bool {
+    let rad = std.f32.max(r, 0.0)
+    let max_x = hf.origin.x + (hf.width - 1u32).to_f32() * hf.cell_size_x
+    let max_z = hf.origin.z + (hf.depth - 1u32).to_f32() * hf.cell_size_z
+    if ps.x + rad < hf.origin.x || ps.x - rad > max_x || ps.z + rad < hf.origin.z || ps.z - rad > max_z {
+        return false
+    }
+    let sx = clamp_f32(ps.x, hf.origin.x, max_x)
+    let sz = clamp_f32(ps.z, hf.origin.z, max_z)
+    let hy = hf.sample_height(sx, sz)
+    let hn = hf.sample_normal(sx, sz)
+    let surf = math.Vec3.new(sx, hy, sz)
+    let signed_dist = math.Vec3.dot(math.Vec3.sub(ps, surf), hn)
+    if signed_dist > rad {
+        return false
+    }
+    let pen = rad - signed_dist
+    out = ContactManifold3D.single(s_idx, hf_idx, math.Vec3.neg(hn), surf, pen, 200u32)
+    true
+}
+
+priv fn box_heightfield_3d(
+    b_idx: u32, pb: math.Vec3, rb: math.Quat, half: math.Vec3,
+    hf_idx: u32, hf: HeightfieldData,
+    mut out: ContactManifold3D,
+) -> bool {
+    out = ContactManifold3D.empty()
+    out.body_a = b_idx
+    out.body_b = hf_idx
+    let avg_n = math.Vec3.ZERO
+    let hits = 0u32
+    for i in 0u32..8u32 {
+        let c = box_corner_world(pb, rb, half, i)
+        if hf.contains_xz(c.x, c.z) {
+            let hy = hf.sample_height(c.x, c.z)
+            if c.y <= hy {
+                let hn = hf.sample_normal(c.x, c.z)
+                let pen = (hy - c.y) * std.f32.max(hn.y, 0.25)
+                avg_n = math.Vec3.add(avg_n, hn)
+                hits = hits + 1u32
+                out.push_point(math.Vec3.new(c.x, hy, c.z), pen, 210u32 + i)
+            }
+        }
+    }
+    if hf.contains_xz(pb.x, pb.z) {
+        let cy = hf.sample_height(pb.x, pb.z)
+        if pb.y - half.y <= cy && hits == 0u32 {
+            let hn = hf.sample_normal(pb.x, pb.z)
+            let pen = cy - (pb.y - half.y)
+            avg_n = hn
+            hits = 1u32
+            out.push_point(math.Vec3.new(pb.x, cy, pb.z), pen, 220u32)
+        }
+    }
+    if hits == 0u32 {
+        return false
+    }
+    let up_n = safe_normalize_3d(avg_n, math.Vec3.Y)
+    out.normal = math.Vec3.neg(up_n)
+    true
+}
+
+priv fn capsule_heightfield_3d(
+    c_idx: u32, pc: math.Vec3, rc: math.Quat, radius: f32, hh: f32,
+    hf_idx: u32, hf: HeightfieldData,
+    mut out: ContactManifold3D,
+) -> bool {
+    let rad = std.f32.max(radius, 0.0)
+    let ends = capsule_endpoints_3d(pc, rc, hh)
+    out = ContactManifold3D.empty()
+    out.body_a = c_idx
+    out.body_b = hf_idx
+    let avg_n = math.Vec3.ZERO
+    let hits = 0u32
+    let samples = [ends.0, pc, ends.1]
+    for i in 0u64..3u64 {
+        let p = samples[i]
+        if hf.contains_xz(p.x, p.z) {
+            let hy = hf.sample_height(p.x, p.z)
+            let hn = hf.sample_normal(p.x, p.z)
+            let surf = math.Vec3.new(p.x, hy, p.z)
+            let d = math.Vec3.dot(math.Vec3.sub(p, surf), hn)
+            if d <= rad {
+                avg_n = math.Vec3.add(avg_n, hn)
+                hits = hits + 1u32
+                out.push_point(surf, rad - d, 230u32 + i.to_u32())
+            }
+        }
+    }
+    if hits == 0u32 {
+        return false
+    }
+    out.normal = math.Vec3.neg(safe_normalize_3d(avg_n, math.Vec3.Y))
+    true
+}
+
+// =============================================================================
+// Zero-allocation GJK + EPA convex-convex narrowphase fallback
+// =============================================================================
+
+@derive(Copy)
+priv struct GjkVertex {
+    pub p: math.Vec3
+    pub a: math.Vec3
+    pub b: math.Vec3
+}
+
+priv fn gjk_vertex_zero() -> GjkVertex {
+    GjkVertex { p: math.Vec3.ZERO, a: math.Vec3.ZERO, b: math.Vec3.ZERO }
+}
+
+priv fn minkowski_support(
+    shape_a: ColliderShape3D, pa: math.Vec3, ra: math.Quat,
+    shape_b: ColliderShape3D, pb: math.Vec3, rb: math.Quat,
+    dir: math.Vec3,
+) -> GjkVertex {
+    let sa = support_3d(shape_a, pa, ra, dir)
+    let sb = support_3d(shape_b, pb, rb, math.Vec3.neg(dir))
+    GjkVertex { p: math.Vec3.sub(sa, sb), a: sa, b: sb }
+}
+
+priv fn same_dir(a: math.Vec3, b: math.Vec3) -> bool {
+    math.Vec3.dot(a, b) > 0.0
+}
+
+priv fn simplex_line(mut s: [GjkVertex; 4], mut count: u32, mut dir: math.Vec3) -> bool {
+    let a = s[0].p
+    let b = s[1].p
+    let ab = math.Vec3.sub(b, a)
+    let ao = math.Vec3.neg(a)
+    if same_dir(ab, ao) {
+        dir = math.Vec3.cross(math.Vec3.cross(ab, ao), ab)
+        if math.Vec3.length_sq(dir) < 1.0e-10 {
+            let perp = orthonormal_basis(safe_normalize_3d(ab, math.Vec3.Y))
+            dir = perp.0
+        }
+    } else {
+        count = 1u32
+        dir = ao
+    }
+    false
+}
+
+priv fn simplex_triangle(mut s: [GjkVertex; 4], mut count: u32, mut dir: math.Vec3) -> bool {
+    let a = s[0]
+    let b = s[1]
+    let c = s[2]
+    let ab = math.Vec3.sub(b.p, a.p)
+    let ac = math.Vec3.sub(c.p, a.p)
+    let ao = math.Vec3.neg(a.p)
+    let abc = math.Vec3.cross(ab, ac)
+
+    if same_dir(math.Vec3.cross(abc, ac), ao) {
+        if same_dir(ac, ao) {
+            s[1] = c
+            count = 2u32
+            dir = math.Vec3.cross(math.Vec3.cross(ac, ao), ac)
+            if math.Vec3.length_sq(dir) < 1.0e-10 {
+                dir = orthonormal_basis(safe_normalize_3d(ac, math.Vec3.Y)).0
+            }
+        } else {
+            count = 2u32
+            return simplex_line(mut s, mut count, mut dir)
+        }
+    } else if same_dir(math.Vec3.cross(ab, abc), ao) {
+        count = 2u32
+        return simplex_line(mut s, mut count, mut dir)
+    } else if same_dir(abc, ao) {
+        dir = abc
+    } else {
+        s[1] = c
+        s[2] = b
+        dir = math.Vec3.neg(abc)
+    }
+    false
+}
+
+priv fn simplex_tetra(mut s: [GjkVertex; 4], mut count: u32, mut dir: math.Vec3) -> bool {
+    let a = s[0]
+    let b = s[1]
+    let c = s[2]
+    let d = s[3]
+    let ab = math.Vec3.sub(b.p, a.p)
+    let ac = math.Vec3.sub(c.p, a.p)
+    let ad = math.Vec3.sub(d.p, a.p)
+    let ao = math.Vec3.neg(a.p)
+
+    let abc = math.Vec3.cross(ab, ac)
+    let acd = math.Vec3.cross(ac, ad)
+    let adb = math.Vec3.cross(ad, ab)
+
+    if same_dir(abc, ao) {
+        count = 3u32
+        return simplex_triangle(mut s, mut count, mut dir)
+    }
+    if same_dir(acd, ao) {
+        s[1] = c
+        s[2] = d
+        count = 3u32
+        return simplex_triangle(mut s, mut count, mut dir)
+    }
+    if same_dir(adb, ao) {
+        s[1] = d
+        s[2] = b
+        count = 3u32
+        return simplex_triangle(mut s, mut count, mut dir)
+    }
+    true
+}
+
+priv fn ensure_tetrahedron(
+    mut s: [GjkVertex; 4],
+    mut count: u32,
+    shape_a: ColliderShape3D, pa: math.Vec3, ra: math.Quat,
+    shape_b: ColliderShape3D, pb: math.Vec3, rb: math.Quat,
+) {
+    let search = [
+        math.Vec3.X, math.Vec3.NEG_X,
+        math.Vec3.Y, math.Vec3.NEG_Y,
+        math.Vec3.Z, math.Vec3.NEG_Z,
+    ]
+    let idx = 0u64
+    while count < 4u32 && idx < 6u64 {
+        let v = minkowski_support(shape_a, pa, ra, shape_b, pb, rb, search[idx])
+        let dup = false
+        for k in 0u32..count {
+            if math.Vec3.distance_sq(v.p, s[k.to_u64()].p) < 1.0e-6 {
+                dup = true
+            }
+        }
+        if !dup {
+            s[count.to_u64()] = v
+            count = count + 1u32
+        }
+        idx = idx + 1u64
+    }
+    // Guarantee positive outward orientation for all 4 faces.
+    if count == 4u32 {
+        let ab = math.Vec3.sub(s[1].p, s[0].p)
+        let ac = math.Vec3.sub(s[2].p, s[0].p)
+        let ad = math.Vec3.sub(s[3].p, s[0].p)
+        if math.Vec3.dot(math.Vec3.cross(ab, ac), ad) > 0.0 {
+            let tmp = s[1]
+            s[1] = s[2]
+            s[2] = tmp
+        }
+    }
+}
+
+/// Runs GJK intersection test on any two convex 3D shapes (`Sphere`, `Box`, `Capsule`).
+pub fn gjk_intersect_3d(
+    shape_a: ColliderShape3D, pa: math.Vec3, ra: math.Quat,
+    shape_b: ColliderShape3D, pb: math.Vec3, rb: math.Quat,
+) -> bool {
+    let z = gjk_vertex_zero()
+    let simplex = [z, z, z, z]
+    let dir = safe_normalize_3d(math.Vec3.sub(pb, pa), math.Vec3.X)
+    let first = minkowski_support(shape_a, pa, ra, shape_b, pb, rb, dir)
+    simplex[0] = first
+    let count = 1u32
+    dir = math.Vec3.neg(first.p)
+    if math.Vec3.length_sq(dir) < 1.0e-10 {
+        return true
+    }
+
+    for _ in 0u32..GJK_MAX_ITERS {
+        let sup = minkowski_support(shape_a, pa, ra, shape_b, pb, rb, dir)
+        if math.Vec3.dot(sup.p, dir) < 0.0 {
+            return false
+        }
+        if count == 4u32 {
+            return true
+        }
+        // Shift existing vertices right and place newest vertex at slot 0.
+        simplex[3] = simplex[2]
+        simplex[2] = simplex[1]
+        simplex[1] = simplex[0]
+        simplex[0] = sup
+        count = count + 1u32
+
+        let hit = if count == 2u32 {
+            simplex_line(mut simplex, mut count, mut dir)
+        } else if count == 3u32 {
+            simplex_triangle(mut simplex, mut count, mut dir)
+        } else {
+            simplex_tetra(mut simplex, mut count, mut dir)
+        }
+        if hit {
+            return true
+        }
+        if math.Vec3.length_sq(dir) < 1.0e-10 {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct EpaFace {
+    pub i0: u64
+    pub i1: u64
+    pub i2: u64
+    pub normal: math.Vec3
+    pub dist: f32
+    pub alive: u8
+}
+
+@derive(Copy)
+priv struct EpaEdge {
+    pub a: u64
+    pub b: u64
+}
+
+priv fn make_epa_face(verts: [GjkVertex; 48], i0: u64, i1: u64, i2: u64) -> EpaFace {
+    let a = verts[i0].p
+    let b = verts[i1].p
+    let c = verts[i2].p
+    let n_raw = math.Vec3.cross(math.Vec3.sub(b, a), math.Vec3.sub(c, a))
+    let n = safe_normalize_3d(n_raw, math.Vec3.Y)
+    let dist = math.Vec3.dot(n, a)
+    if dist < 0.0 {
+        EpaFace { i0: i0, i1: i2, i2: i1, normal: math.Vec3.neg(n), dist: -dist, alive: 1u8 }
+    } else {
+        EpaFace { i0: i0, i1: i1, i2: i2, normal: n, dist, alive: 1u8 }
+    }
+}
+
+priv fn barycentric_contact(v0: GjkVertex, v1: GjkVertex, v2: GjkVertex, n: math.Vec3, dist: f32) -> math.Vec3 {
+    let p = math.Vec3.scale(n, dist)
+    let v0v1 = math.Vec3.sub(v1.p, v0.p)
+    let v0v2 = math.Vec3.sub(v2.p, v0.p)
+    let v0p = math.Vec3.sub(p, v0.p)
+    let d00 = math.Vec3.dot(v0v1, v0v1)
+    let d01 = math.Vec3.dot(v0v1, v0v2)
+    let d11 = math.Vec3.dot(v0v2, v0v2)
+    let d20 = math.Vec3.dot(v0p, v0v1)
+    let d21 = math.Vec3.dot(v0p, v0v2)
+    let denom = d00 * d11 - d01 * d01
+    if std.f32.abs(denom) < 1.0e-10 {
+        return math.Vec3.scale(math.Vec3.add(v0.a, v0.b), 0.5)
+    }
+    let v = (d11 * d20 - d01 * d21) / denom
+    let w = (d00 * d21 - d01 * d20) / denom
+    let u = 1.0 - v - w
+    let wa = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.a, u), math.Vec3.scale(v1.a, v)), math.Vec3.scale(v2.a, w))
+    let wb = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.b, u), math.Vec3.scale(v1.b, v)), math.Vec3.scale(v2.b, w))
+    math.Vec3.scale(math.Vec3.add(wa, wb), 0.5)
+}
+
+/// Runs zero-allocation GJK + EPA narrowphase for any two convex 3D shapes (`Sphere`, `Box`, `Capsule`).
+pub fn gjk_epa_3d(
+    a_idx: u32, shape_a: ColliderShape3D, pa: math.Vec3, ra: math.Quat,
+    b_idx: u32, shape_b: ColliderShape3D, pb: math.Vec3, rb: math.Quat,
+    mut out: ContactManifold3D,
+) -> bool {
+    let z = gjk_vertex_zero()
+    let simplex = [z, z, z, z]
+    let dir = safe_normalize_3d(math.Vec3.sub(pb, pa), math.Vec3.X)
+    let first = minkowski_support(shape_a, pa, ra, shape_b, pb, rb, dir)
+    simplex[0] = first
+    let count = 1u32
+    dir = math.Vec3.neg(first.p)
+    if math.Vec3.length_sq(dir) < 1.0e-10 {
+        dir = math.Vec3.Y
+    }
+
+    let hit = for _ in 0u32..GJK_MAX_ITERS {
+        let sup = minkowski_support(shape_a, pa, ra, shape_b, pb, rb, dir)
+        if math.Vec3.dot(sup.p, dir) < 0.0 {
+            return false
+        }
+        if count == 4u32 {
+            break true
+        }
+        simplex[3] = simplex[2]
+        simplex[2] = simplex[1]
+        simplex[1] = simplex[0]
+        simplex[0] = sup
+        count = count + 1u32
+
+        let done = if count == 2u32 {
+            simplex_line(mut simplex, mut count, mut dir)
+        } else if count == 3u32 {
+            simplex_triangle(mut simplex, mut count, mut dir)
+        } else {
+            simplex_tetra(mut simplex, mut count, mut dir)
+        }
+        if done || math.Vec3.length_sq(dir) < 1.0e-10 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !hit {
+        return false
+    }
+
+    ensure_tetrahedron(mut simplex, mut count, shape_a, pa, ra, shape_b, pb, rb)
+    if count < 4u32 {
+        let n_fb = safe_normalize_3d(math.Vec3.sub(pb, pa), math.Vec3.Y)
+        out = ContactManifold3D.single(a_idx, b_idx, n_fb, math.Vec3.scale(math.Vec3.add(pa, pb), 0.5), 0.01, 300u32)
+        return true
+    }
+
+    let verts = [z; 48]
+    verts[0] = simplex[0]
+    verts[1] = simplex[1]
+    verts[2] = simplex[2]
+    verts[3] = simplex[3]
+    let v_count = 4u64
+
+    let zf = EpaFace { i0: 0u64, i1: 0u64, i2: 0u64, normal: math.Vec3.Y, dist: std.f32.INFINITY, alive: 0u8 }
+    let faces = [zf; 96]
+    faces[0] = make_epa_face(verts, 0u64, 1u64, 2u64)
+    faces[1] = make_epa_face(verts, 0u64, 3u64, 1u64)
+    faces[2] = make_epa_face(verts, 0u64, 2u64, 3u64)
+    faces[3] = make_epa_face(verts, 1u64, 3u64, 2u64)
+    let f_count = 4u64
+
+    let ze = EpaEdge { a: 0u64, b: 0u64 }
+    let edges = [ze; 96]
+
+    let best_face = 0u64
+    for _ in 0u32..EPA_MAX_ITERS {
+        let min_d = std.f32.INFINITY
+        best_face = 0u64
+        let found = false
+        for fi in 0..f_count {
+            if faces[fi].alive != 0u8 && faces[fi].dist < min_d {
+                min_d = faces[fi].dist
+                best_face = fi
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+
+        let fn_vec = faces[best_face].normal
+        let sup = minkowski_support(shape_a, pa, ra, shape_b, pb, rb, fn_vec)
+        let s_dist = math.Vec3.dot(sup.p, fn_vec)
+        if s_dist - min_d <= 0.001 || v_count >= EPA_MAX_VERTS || f_count + 12u64 >= EPA_MAX_FACES {
+            break
+        }
+
+        let new_v = v_count
+        verts[new_v] = sup
+        v_count = v_count + 1u64
+
+        let e_count = 0u64
+        for fi in 0..f_count {
+            if faces[fi].alive == 0u8 {
+                continue
+            }
+            let fc = faces[fi]
+            if math.Vec3.dot(fc.normal, math.Vec3.sub(sup.p, verts[fc.i0].p)) > 0.0 {
+                faces[fi].alive = 0u8
+                let tri_edges = [
+                    EpaEdge { a: fc.i0, b: fc.i1 },
+                    EpaEdge { a: fc.i1, b: fc.i2 },
+                    EpaEdge { a: fc.i2, b: fc.i0 },
+                ]
+                for ei in 0u64..3u64 {
+                    let e = tri_edges[ei]
+                    let cancelled = for k in 0..e_count {
+                        if edges[k].a == e.b && edges[k].b == e.a {
+                            edges[k] = edges[e_count - 1u64]
+                            e_count = e_count - 1u64
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !cancelled && e_count < 96u64 {
+                        edges[e_count] = e
+                        e_count = e_count + 1u64
+                    }
+                }
+            }
+        }
+
+        for k in 0..e_count {
+            if f_count < EPA_MAX_FACES {
+                faces[f_count] = make_epa_face(verts, edges[k].a, edges[k].b, new_v)
+                f_count = f_count + 1u64
+            }
+        }
+    }
+
+    let bf = faces[best_face]
+    let n = safe_normalize_3d(bf.normal, safe_normalize_3d(math.Vec3.sub(pb, pa), math.Vec3.Y))
+    let pen = std.f32.max(bf.dist, 0.0)
+    let cp = barycentric_contact(verts[bf.i0], verts[bf.i1], verts[bf.i2], n, bf.dist)
+    out = ContactManifold3D.single(a_idx, b_idx, n, cp, pen, 300u32)
+    true
+}
+
+/// Dispatches 3D narrowphase collision detection between any pair of [[ColliderShape3D]].
+///
+/// Uses exact analytic tests, SAT for Box-Box, heightfield queries, and GJK+EPA for Capsule-Capsule.
+pub fn collide_shapes_3d(
+    a_idx: u32, shape_a: ColliderShape3D, pa: math.Vec3, ra: math.Quat,
+    b_idx: u32, shape_b: ColliderShape3D, pb: math.Vec3, rb: math.Quat,
+    heightfields: [HeightfieldData],
+    mut out: ContactManifold3D,
+) -> bool {
+    match shape_a {
+        .Sphere { radius: r_a } => match shape_b {
+            .Sphere { radius: r_b } => sphere_sphere_3d(a_idx, pa, r_a, b_idx, pb, r_b, mut out)
+            .Plane { normal, offset } => sphere_plane_3d(a_idx, pa, r_a, b_idx, normal, offset, mut out)
+            .Capsule { radius: r_b, half_height: hh_b } => {
+                let hit = capsule_sphere_3d(b_idx, pb, rb, r_b, hh_b, a_idx, pa, r_a, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Box { half_extents: hb } => {
+                let hit = box_sphere_3d(b_idx, pb, rb, hb, a_idx, pa, r_a, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Heightfield { hf_index } => {
+                let idx = hf_index.to_u64()
+                if idx < heightfields.len() {
+                    sphere_heightfield_3d(a_idx, pa, r_a, b_idx, heightfields[idx], mut out)
+                } else {
+                    false
+                }
+            }
+        }
+        .Box { half_extents: ha } => match shape_b {
+            .Sphere { radius: r_b } => box_sphere_3d(a_idx, pa, ra, ha, b_idx, pb, r_b, mut out)
+            .Box { half_extents: hb } => box_box_sat_3d(a_idx, pa, ra, ha, b_idx, pb, rb, hb, mut out)
+            .Plane { normal, offset } => box_plane_3d(a_idx, pa, ra, ha, b_idx, normal, offset, mut out)
+            .Capsule { radius: r_b, half_height: hh_b } => box_capsule_3d(a_idx, pa, ra, ha, b_idx, pb, rb, r_b, hh_b, mut out)
+            .Heightfield { hf_index } => {
+                let idx = hf_index.to_u64()
+                if idx < heightfields.len() {
+                    box_heightfield_3d(a_idx, pa, ra, ha, b_idx, heightfields[idx], mut out)
+                } else {
+                    false
+                }
+            }
+        }
+        .Capsule { radius: r_a, half_height: hh_a } => match shape_b {
+            .Sphere { radius: r_b } => capsule_sphere_3d(a_idx, pa, ra, r_a, hh_a, b_idx, pb, r_b, mut out)
+            .Plane { normal, offset } => capsule_plane_3d(a_idx, pa, ra, r_a, hh_a, b_idx, normal, offset, mut out)
+            .Box { half_extents: hb } => {
+                let hit = box_capsule_3d(b_idx, pb, rb, hb, a_idx, pa, ra, r_a, hh_a, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Capsule { .. } => gjk_epa_3d(a_idx, shape_a, pa, ra, b_idx, shape_b, pb, rb, mut out)
+            .Heightfield { hf_index } => {
+                let idx = hf_index.to_u64()
+                if idx < heightfields.len() {
+                    capsule_heightfield_3d(a_idx, pa, ra, r_a, hh_a, b_idx, heightfields[idx], mut out)
+                } else {
+                    false
+                }
+            }
+        }
+        .Plane { normal, offset } => match shape_b {
+            .Plane { .. } => false
+            .Heightfield { .. } => false
+            .Sphere { .. } => {
+                let hit = collide_shapes_3d(b_idx, shape_b, pb, rb, a_idx, shape_a, pa, ra, heightfields, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Box { .. } => {
+                let hit = collide_shapes_3d(b_idx, shape_b, pb, rb, a_idx, shape_a, pa, ra, heightfields, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Capsule { .. } => {
+                let hit = collide_shapes_3d(b_idx, shape_b, pb, rb, a_idx, shape_a, pa, ra, heightfields, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+        }
+        .Heightfield { .. } => match shape_b {
+            .Plane { .. } => false
+            .Heightfield { .. } => false
+            .Sphere { .. } => {
+                let hit = collide_shapes_3d(b_idx, shape_b, pb, rb, a_idx, shape_a, pa, ra, heightfields, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Box { .. } => {
+                let hit = collide_shapes_3d(b_idx, shape_b, pb, rb, a_idx, shape_a, pa, ra, heightfields, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+            .Capsule { .. } => {
+                let hit = collide_shapes_3d(b_idx, shape_b, pb, rb, a_idx, shape_a, pa, ra, heightfields, mut out)
+                if hit { swap_manifold(mut out) }
+                hit
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 2D Narrowphase (Circle, Box2D / Tilemap rect, Capsule2D)
+// =============================================================================
+
+priv fn capsule_endpoints_2d(pos: math.Vec2, angle: f32, half_height: f32) -> (math.Vec2, math.Vec2) {
+    let sc = std.f32.sin_cos(angle)
+    let up = math.Vec2.new(-sc.0, sc.1)
+    let hh = std.f32.max(half_height, 0.0)
+    (
+        math.Vec2.sub(pos, math.Vec2.scale(up, hh)),
+        math.Vec2.add(pos, math.Vec2.scale(up, hh)),
+    )
+}
+
+priv fn closest_point_on_seg_2d(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> math.Vec2 {
+    let ab = math.Vec2.sub(b, a)
+    let lsq = math.Vec2.length_sq(ab)
+    if lsq <= 1.0e-12 {
+        return a
+    }
+    let t = clamp_f32(math.Vec2.dot(math.Vec2.sub(p, a), ab) / lsq, 0.0, 1.0)
+    math.Vec2.add(a, math.Vec2.scale(ab, t))
+}
+
+priv fn circle_circle_2d(
+    a_idx: u32, pa: math.Vec2, ra: f32,
+    b_idx: u32, pb: math.Vec2, rb: f32,
+    mut out: Contact2D,
+) -> bool {
+    let d = math.Vec2.sub(pb, pa)
+    let dist_sq = math.Vec2.length_sq(d)
+    let r_sum = std.f32.max(ra, 0.0) + std.f32.max(rb, 0.0)
+    if dist_sq > r_sum * r_sum {
+        return false
+    }
+    let dist = std.f32.sqrt(dist_sq)
+    let n = if dist > 1.0e-6 { math.Vec2.scale(d, 1.0 / dist) } else { math.Vec2.Y }
+    let pen = r_sum - dist
+    out = Contact2D {
+        body_a: a_idx
+        body_b: b_idx
+        normal: n
+        point: math.Vec2.add(pa, math.Vec2.scale(n, ra - pen * 0.5))
+        penetration: pen
+        normal_impulse: 0.0
+        tangent_impulse: 0.0
+        rest_bias: 0.0
+    }
+    true
+}
+
+priv fn box_circle_2d(
+    b_idx: u32, pb: math.Vec2, angle_b: f32, half: math.Vec2,
+    c_idx: u32, pc: math.Vec2, r: f32,
+    mut out: Contact2D,
+) -> bool {
+    let sc = std.f32.sin_cos(angle_b)
+    let local = inv_rotate_vec2(math.Vec2.sub(pc, pb), sc.1, sc.0)
+    let clamped = math.Vec2.new(
+        clamp_f32(local.x, -half.x, half.x),
+        clamp_f32(local.y, -half.y, half.y),
+    )
+    let inside = local.x >= -half.x && local.x <= half.x && local.y >= -half.y && local.y <= half.y
+    let rad = std.f32.max(r, 0.0)
+
+    if !inside {
+        let delta = math.Vec2.sub(local, clamped)
+        let dsq = math.Vec2.length_sq(delta)
+        if dsq > rad * rad {
+            return false
+        }
+        let dist = std.f32.sqrt(dsq)
+        let ln = if dist > 1.0e-6 { math.Vec2.scale(delta, 1.0 / dist) } else { math.Vec2.Y }
+        let wn = rotate_vec2(ln, sc.1, sc.0)
+        let wp = math.Vec2.add(pb, rotate_vec2(clamped, sc.1, sc.0))
+        out = Contact2D {
+            body_a: b_idx
+            body_b: c_idx
+            normal: wn
+            point: wp
+            penetration: rad - dist
+            normal_impulse: 0.0
+            tangent_impulse: 0.0
+            rest_bias: 0.0
+        }
+        return true
+    }
+
+    let dx = half.x - std.f32.abs(local.x)
+    let dy = half.y - std.f32.abs(local.y)
+    let ln = if dx < dy {
+        math.Vec2.new(if local.x >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+    } else {
+        math.Vec2.new(0.0, if local.y >= 0.0 { 1.0 } else { -1.0 })
+    }
+    let pen = (if dx < dy { dx } else { dy }) + rad
+    let face_local = if dx < dy {
+        math.Vec2.new(if local.x >= 0.0 { half.x } else { -half.x }, local.y)
+    } else {
+        math.Vec2.new(local.x, if local.y >= 0.0 { half.y } else { -half.y })
+    }
+    out = Contact2D {
+        body_a: b_idx
+        body_b: c_idx
+        normal: rotate_vec2(ln, sc.1, sc.0)
+        point: math.Vec2.add(pb, rotate_vec2(face_local, sc.1, sc.0))
+        penetration: pen
+        normal_impulse: 0.0
+        tangent_impulse: 0.0
+        rest_bias: 0.0
+    }
+    true
+}
+
+priv fn obb2d_radius(ax: math.Vec2, ay: math.Vec2, half: math.Vec2, axis: math.Vec2) -> f32 {
+    std.f32.abs(math.Vec2.dot(ax, axis)) * half.x + std.f32.abs(math.Vec2.dot(ay, axis)) * half.y
+}
+
+priv fn box_box_2d(
+    a_idx: u32, pa: math.Vec2, angle_a: f32, ha: math.Vec2,
+    b_idx: u32, pb: math.Vec2, angle_b: f32, hb: math.Vec2,
+    mut out: Contact2D,
+) -> bool {
+    let sca = std.f32.sin_cos(angle_a)
+    let scb = std.f32.sin_cos(angle_b)
+    let a0 = math.Vec2.new(sca.1, sca.0)
+    let a1 = math.Vec2.new(-sca.0, sca.1)
+    let b0 = math.Vec2.new(scb.1, scb.0)
+    let b1 = math.Vec2.new(-scb.0, scb.1)
+    let axes = [a0, a1, b0, b1]
+    let d = math.Vec2.sub(pb, pa)
+
+    let min_pen = std.f32.INFINITY
+    let best_axis = math.Vec2.Y
+    for i in 0u64..4u64 {
+        let axis = axes[i]
+        let ra = obb2d_radius(a0, a1, ha, axis)
+        let rb = obb2d_radius(b0, b1, hb, axis)
+        let dist = std.f32.abs(math.Vec2.dot(d, axis))
+        let pen = ra + rb - dist
+        if pen < 0.0 {
+            return false
+        }
+        if pen < min_pen {
+            min_pen = pen
+            best_axis = axis
+        }
+    }
+    let n = if math.Vec2.dot(d, best_axis) < 0.0 { math.Vec2.neg(best_axis) } else { best_axis }
+    let ra_s = obb2d_radius(a0, a1, ha, n)
+    let rb_s = obb2d_radius(b0, b1, hb, n)
+    let cp_a = math.Vec2.add(pa, math.Vec2.scale(n, ra_s))
+    let cp_b = math.Vec2.sub(pb, math.Vec2.scale(n, rb_s))
+    out = Contact2D {
+        body_a: a_idx
+        body_b: b_idx
+        normal: n
+        point: math.Vec2.scale(math.Vec2.add(cp_a, cp_b), 0.5)
+        penetration: min_pen
+        normal_impulse: 0.0
+        tangent_impulse: 0.0
+        rest_bias: 0.0
+    }
+    true
+}
+
+priv fn capsule_circle_2d(
+    cap_idx: u32, pc: math.Vec2, angle_c: f32, r_c: f32, hh_c: f32,
+    cir_idx: u32, ps: math.Vec2, r_s: f32,
+    mut out: Contact2D,
+) -> bool {
+    let ends = capsule_endpoints_2d(pc, angle_c, hh_c)
+    let q = closest_point_on_seg_2d(ps, ends.0, ends.1)
+    circle_circle_2d(cap_idx, q, r_c, cir_idx, ps, r_s, mut out)
+}
+
+priv fn capsule_box_2d(
+    cap_idx: u32, pc: math.Vec2, angle_c: f32, r_c: f32, hh_c: f32,
+    box_idx: u32, pb: math.Vec2, angle_b: f32, hb: math.Vec2,
+    mut out: Contact2D,
+) -> bool {
+    let ends = capsule_endpoints_2d(pc, angle_c, hh_c)
+    let sc = std.f32.sin_cos(angle_b)
+    let best_pen = -1.0
+    let best = Contact2D.empty()
+    let tmp = Contact2D.empty()
+    for step in 0u32..5u32 {
+        let s = math.Vec2.lerp(ends.0, ends.1, step.to_f32() * 0.25)
+        if box_circle_2d(box_idx, pb, angle_b, hb, cap_idx, s, r_c, mut tmp) {
+            if tmp.penetration > best_pen {
+                best_pen = tmp.penetration
+                best = tmp
+            }
+        }
+    }
+    // Check capsule center projection onto box surface for diagonal grazing.
+    let local_c = inv_rotate_vec2(math.Vec2.sub(pc, pb), sc.1, sc.0)
+    let clamped = math.Vec2.new(clamp_f32(local_c.x, -hb.x, hb.x), clamp_f32(local_c.y, -hb.y, hb.y))
+    let wp = math.Vec2.add(pb, rotate_vec2(clamped, sc.1, sc.0))
+    let q = closest_point_on_seg_2d(wp, ends.0, ends.1)
+    if box_circle_2d(box_idx, pb, angle_b, hb, cap_idx, q, r_c, mut tmp) && tmp.penetration > best_pen {
+        best_pen = tmp.penetration
+        best = tmp
+    }
+    if best_pen < 0.0 {
+        return false
+    }
+    swap_contact_2d(mut best)
+    out = best
+    true
+}
+
+priv fn capsule_capsule_2d(
+    a_idx: u32, pa: math.Vec2, angle_a: f32, ra: f32, hha: f32,
+    b_idx: u32, pb: math.Vec2, angle_b: f32, rb: f32, hhb: f32,
+    mut out: Contact2D,
+) -> bool {
+    let ea = capsule_endpoints_2d(pa, angle_a, hha)
+    let eb = capsule_endpoints_2d(pb, angle_b, hhb)
+    let cp = math.closest_seg_seg(
+        math.Vec2.extend(ea.0, 0.0),
+        math.Vec2.extend(ea.1, 0.0),
+        math.Vec2.extend(eb.0, 0.0),
+        math.Vec2.extend(eb.1, 0.0),
+    )
+    circle_circle_2d(a_idx, math.Vec3.truncate(cp.point_a), ra, b_idx, math.Vec3.truncate(cp.point_b), rb, mut out)
+}
+
+/// Dispatches 2D narrowphase collision detection between any pair of [[ColliderShape2D]].
+pub fn collide_shapes_2d(
+    a_idx: u32, shape_a: ColliderShape2D, pa: math.Vec2, angle_a: f32,
+    b_idx: u32, shape_b: ColliderShape2D, pb: math.Vec2, angle_b: f32,
+    mut out: Contact2D,
+) -> bool {
+    match shape_a {
+        .Circle { radius: ra } => match shape_b {
+            .Circle { radius: rb } => circle_circle_2d(a_idx, pa, ra, b_idx, pb, rb, mut out)
+            .Box2D { half_extents: hb } => {
+                let hit = box_circle_2d(b_idx, pb, angle_b, hb, a_idx, pa, ra, mut out)
+                if hit { swap_contact_2d(mut out) }
+                hit
+            }
+            .Capsule2D { radius: rb, half_height: hhb } => {
+                let hit = capsule_circle_2d(b_idx, pb, angle_b, rb, hhb, a_idx, pa, ra, mut out)
+                if hit { swap_contact_2d(mut out) }
+                hit
+            }
+        }
+        .Box2D { half_extents: ha } => match shape_b {
+            .Circle { radius: rb } => box_circle_2d(a_idx, pa, angle_a, ha, b_idx, pb, rb, mut out)
+            .Box2D { half_extents: hb } => box_box_2d(a_idx, pa, angle_a, ha, b_idx, pb, angle_b, hb, mut out)
+            .Capsule2D { radius: rb, half_height: hhb } => {
+                let hit = capsule_box_2d(b_idx, pb, angle_b, rb, hhb, a_idx, pa, angle_a, ha, mut out)
+                if hit { swap_contact_2d(mut out) }
+                hit
+            }
+        }
+        .Capsule2D { radius: ra, half_height: hha } => match shape_b {
+            .Circle { radius: rb } => capsule_circle_2d(a_idx, pa, angle_a, ra, hha, b_idx, pb, rb, mut out)
+            .Box2D { half_extents: hb } => capsule_box_2d(a_idx, pa, angle_a, ra, hha, b_idx, pb, angle_b, hb, mut out)
+            .Capsule2D { radius: rb, half_height: hhb } => capsule_capsule_2d(a_idx, pa, angle_a, ra, hha, b_idx, pb, angle_b, rb, hhb, mut out)
+        }
+    }
+}

@@ -1,0 +1,638 @@
+/// Zero-allocation BVH-accelerated spatial queries:
+/// `raycast_3d`, `sphere_cast_3d`, `overlap_aabb_3d`, and `raycast_2d`.
+namespace blood_physics
+
+priv fn ray_sphere_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    center: math.Vec3,
+    radius: f32,
+) -> Option<(f32, math.Vec3)> {
+    let r = std.f32.max(radius, 0.0)
+    let oc = math.Vec3.sub(origin, center)
+    let b = math.Vec3.dot(oc, dir)
+    let c = math.Vec3.dot(oc, oc) - r * r
+    if c <= 0.0 {
+        let n = safe_normalize_3d(oc, math.Vec3.neg(dir))
+        return .Some((0.0, n))
+    }
+    if b > 0.0 {
+        return .None
+    }
+    let disc = b * b - c
+    if disc < 0.0 {
+        return .None
+    }
+    let t = -b - std.f32.sqrt(disc)
+    if t < 0.0 || t > max_t {
+        return .None
+    }
+    let hit_p = math.Vec3.add(origin, math.Vec3.scale(dir, t))
+    let n = safe_normalize_3d(math.Vec3.sub(hit_p, center), math.Vec3.neg(dir))
+    .Some((t, n))
+}
+
+priv fn ray_obb_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    pos: math.Vec3,
+    rot: math.Quat,
+    half: math.Vec3,
+) -> Option<(f32, math.Vec3)> {
+    let inv_q = math.Quat.conjugate(rot)
+    let lo = math.Quat.mul_vec3(inv_q, math.Vec3.sub(origin, pos))
+    let ld = math.Quat.mul_vec3(inv_q, dir)
+    let tmin = 0.0
+    let tmax = max_t
+    let hit_ln = math.Vec3.neg(ld)
+
+    // X slab
+    if std.f32.abs(ld.x) < 1.0e-8 {
+        if lo.x < -half.x || lo.x > half.x { return .None }
+    } else {
+        let inv = 1.0 / ld.x
+        let t0 = (-half.x - lo.x) * inv
+        let t1 = (half.x - lo.x) * inv
+        let n_enter = math.Vec3.new(-1.0, 0.0, 0.0)
+        if t0 > t1 {
+            let tmp = t0
+            t0 = t1
+            t1 = tmp
+            n_enter = math.Vec3.new(1.0, 0.0, 0.0)
+        }
+        if t0 > tmin {
+            tmin = t0
+            hit_ln = n_enter
+        }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return .None }
+    }
+
+    // Y slab
+    if std.f32.abs(ld.y) < 1.0e-8 {
+        if lo.y < -half.y || lo.y > half.y { return .None }
+    } else {
+        let inv = 1.0 / ld.y
+        let t0 = (-half.y - lo.y) * inv
+        let t1 = (half.y - lo.y) * inv
+        let n_enter = math.Vec3.new(0.0, -1.0, 0.0)
+        if t0 > t1 {
+            let tmp = t0
+            t0 = t1
+            t1 = tmp
+            n_enter = math.Vec3.new(0.0, 1.0, 0.0)
+        }
+        if t0 > tmin {
+            tmin = t0
+            hit_ln = n_enter
+        }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return .None }
+    }
+
+    // Z slab
+    if std.f32.abs(ld.z) < 1.0e-8 {
+        if lo.z < -half.z || lo.z > half.z { return .None }
+    } else {
+        let inv = 1.0 / ld.z
+        let t0 = (-half.z - lo.z) * inv
+        let t1 = (half.z - lo.z) * inv
+        let n_enter = math.Vec3.new(0.0, 0.0, -1.0)
+        if t0 > t1 {
+            let tmp = t0
+            t0 = t1
+            t1 = tmp
+            n_enter = math.Vec3.new(0.0, 0.0, 1.0)
+        }
+        if t0 > tmin {
+            tmin = t0
+            hit_ln = n_enter
+        }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return .None }
+    }
+
+    if tmin < 0.0 || tmin > max_t {
+        return .None
+    }
+    let wn = safe_normalize_3d(math.Quat.mul_vec3(rot, hit_ln), math.Vec3.neg(dir))
+    .Some((tmin, wn))
+}
+
+priv fn ray_plane_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    plane_n_raw: math.Vec3,
+    offset: f32,
+) -> Option<(f32, math.Vec3)> {
+    let n = safe_normalize_3d(plane_n_raw, math.Vec3.Y)
+    let denom = math.Vec3.dot(n, dir)
+    if std.f32.abs(denom) < 1.0e-7 {
+        return .None
+    }
+    let t = (offset - math.Vec3.dot(n, origin)) / denom
+    if t < 0.0 || t > max_t {
+        return .None
+    }
+    let out_n = if denom < 0.0 { n } else { math.Vec3.neg(n) }
+    .Some((t, out_n))
+}
+
+priv fn ray_capsule_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    pos: math.Vec3,
+    rot: math.Quat,
+    radius: f32,
+    half_height: f32,
+) -> Option<(f32, math.Vec3)> {
+    let inv_q = math.Quat.conjugate(rot)
+    let lo = math.Quat.mul_vec3(inv_q, math.Vec3.sub(origin, pos))
+    let ld = math.Quat.mul_vec3(inv_q, dir)
+    let r = std.f32.max(radius, 0.0)
+    let hh = std.f32.max(half_height, 0.0)
+
+    let best_t = max_t + 1.0
+    let best_n = math.Vec3.Y
+    let found = false
+
+    // Infinite cylinder wall along local Y, clipped to [-hh, hh].
+    let a = ld.x * ld.x + ld.z * ld.z
+    if a > 1.0e-8 {
+        let b = lo.x * ld.x + lo.z * ld.z
+        let c = lo.x * lo.x + lo.z * lo.z - r * r
+        let disc = b * b - a * c
+        if disc >= 0.0 {
+            let t = (-b - std.f32.sqrt(disc)) / a
+            if t >= 0.0 && t <= max_t && t < best_t {
+                let y = lo.y + ld.y * t
+                if y >= -hh && y <= hh {
+                    let hx = lo.x + ld.x * t
+                    let hz = lo.z + ld.z * t
+                    best_t = t
+                    best_n = safe_normalize_3d(math.Quat.mul_vec3(rot, math.Vec3.new(hx, 0.0, hz)), math.Vec3.neg(dir))
+                    found = true
+                }
+            }
+        }
+    }
+
+    // Endcap spheres at (0, +hh, 0) and (0, -hh, 0).
+    let up = math.Quat.mul_vec3(rot, math.Vec3.Y)
+    let top_c = math.Vec3.add(pos, math.Vec3.scale(up, hh))
+    let bot_c = math.Vec3.sub(pos, math.Vec3.scale(up, hh))
+    if ray_sphere_3d(origin, dir, max_t, top_c, r) is .Some(h_top) {
+        if h_top.0 < best_t {
+            best_t = h_top.0
+            best_n = h_top.1
+            found = true
+        }
+    }
+    if ray_sphere_3d(origin, dir, max_t, bot_c, r) is .Some(h_bot) {
+        if h_bot.0 < best_t {
+            best_t = h_bot.0
+            best_n = h_bot.1
+            found = true
+        }
+    }
+
+    if found { .Some((best_t, best_n)) } else { .None }
+}
+
+priv fn ray_heightfield_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    hf: HeightfieldData,
+    inflate: f32,
+) -> Option<(f32, math.Vec3)> {
+    let step_len = std.f32.max(std.f32.min(hf.cell_size_x, hf.cell_size_z) * 0.5, 0.1)
+    let prev_t = 0.0
+    let prev_above = true
+    let t = 0.0
+    let started = false
+    while t <= max_t {
+        let p = math.Vec3.add(origin, math.Vec3.scale(dir, t))
+        if hf.contains_xz(p.x, p.z) {
+            let h = hf.sample_height(p.x, p.z) + inflate
+            let above = p.y > h
+            if started && prev_above && !above {
+                // Binary search refinement between prev_t and t.
+                let lo = prev_t
+                let hi = t
+                for _ in 0u32..8u32 {
+                    let mid = (lo + hi) * 0.5
+                    let mp = math.Vec3.add(origin, math.Vec3.scale(dir, mid))
+                    let mh = hf.sample_height(mp.x, mp.z) + inflate
+                    if mp.y > mh {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                let hit_p = math.Vec3.add(origin, math.Vec3.scale(dir, hi))
+                return .Some((hi, hf.sample_normal(hit_p.x, hit_p.z)))
+            }
+            if !started && !above {
+                return .Some((t, hf.sample_normal(p.x, p.z)))
+            }
+            prev_above = above
+            prev_t = t
+            started = true
+        }
+        t = t + step_len
+    }
+    .None
+}
+
+priv fn test_ray_body_3d(
+    w: PhysicsWorld3D,
+    body_index: u32,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    inflate: f32,
+) -> Option<(f32, math.Vec3)> {
+    let i = body_index.to_u64()
+    if i >= w.bodies.len() {
+        return .None
+    }
+    let shape = w.shapes[w.bodies.shape_index[i].to_u64()]
+    let pos = math.Vec3.new(w.bodies.px[i], w.bodies.py[i], w.bodies.pz[i])
+    let rot = math.Quat.from_xyzw(w.bodies.rx[i], w.bodies.ry[i], w.bodies.rz[i], w.bodies.rw[i]).normalize_or_identity()
+    match shape {
+        .Sphere { radius } => ray_sphere_3d(origin, dir, max_t, pos, radius + inflate)
+        .Box { half_extents } => ray_obb_3d(origin, dir, max_t, pos, rot, math.Vec3.add(half_extents, math.Vec3.splat(inflate)))
+        .Capsule { radius, half_height } => ray_capsule_3d(origin, dir, max_t, pos, rot, radius + inflate, half_height)
+        .Plane { normal, offset } => {
+            let n = safe_normalize_3d(normal, math.Vec3.Y)
+            ray_plane_3d(origin, dir, max_t, n, offset + inflate)
+        }
+        .Heightfield { hf_index } => {
+            let idx = hf_index.to_u64()
+            if idx < w.heightfields.len() {
+                ray_heightfield_3d(origin, dir, max_t, w.heightfields[idx], inflate)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// BVH-accelerated zero-allocation 3D raycast returning the closest hit along `[0, max_t]`.
+pub fn raycast_3d(
+    w: PhysicsWorld3D,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    mut stack: Vec<u32>,
+    mut candidates: Vec<u32>,
+) -> Option<RayHit3D> {
+    if !vec3_is_finite(origin) || !vec3_is_finite(dir) || !std.f32.is_finite(max_t) || max_t <= 0.0 {
+        return .None
+    }
+    let dir_lsq = math.Vec3.length_sq(dir)
+    if dir_lsq < 1.0e-12 {
+        return .None
+    }
+    let ndir = math.Vec3.scale(dir, 1.0 / std.f32.sqrt(dir_lsq))
+    w.bvh.query_ray(origin, ndir, max_t, mut candidates, mut stack)
+
+    let best = RayHit3D.miss()
+    let best_t = max_t + 1.0
+
+    for ci in 0..candidates.len() {
+        let body_idx = candidates[ci]
+        if test_ray_body_3d(w, body_idx, origin, ndir, max_t, 0.0) is .Some(h) {
+            if h.0 < best_t {
+                best_t = h.0
+                best = RayHit3D {
+                    hit: true
+                    body_index: body_idx
+                    entity_id: w.bodies.entity_id[body_idx.to_u64()]
+                    t: h.0
+                    point: math.Vec3.add(origin, math.Vec3.scale(ndir, h.0))
+                    normal: h.1
+                }
+            }
+        }
+    }
+
+    for pi in 0..w.plane_bodies.len() {
+        let body_idx = w.plane_bodies[pi]
+        if test_ray_body_3d(w, body_idx, origin, ndir, max_t, 0.0) is .Some(h) {
+            if h.0 < best_t {
+                best_t = h.0
+                best = RayHit3D {
+                    hit: true
+                    body_index: body_idx
+                    entity_id: w.bodies.entity_id[body_idx.to_u64()]
+                    t: h.0
+                    point: math.Vec3.add(origin, math.Vec3.scale(ndir, h.0))
+                    normal: h.1
+                }
+            }
+        }
+    }
+
+    if best.hit { .Some(best) } else { .None }
+}
+
+/// BVH-accelerated zero-allocation swept sphere cast along `[0, max_t]`.
+///
+/// Uses Minkowski-inflated BVH AABB sweep and exact analytic shape tests.
+pub fn sphere_cast_3d(
+    w: PhysicsWorld3D,
+    origin: math.Vec3,
+    radius: f32,
+    dir: math.Vec3,
+    max_t: f32,
+    mut stack: Vec<u32>,
+    mut candidates: Vec<u32>,
+) -> Option<RayHit3D> {
+    if !vec3_is_finite(origin) || !vec3_is_finite(dir) || !std.f32.is_finite(max_t) || max_t <= 0.0 {
+        return .None
+    }
+    let dir_lsq = math.Vec3.length_sq(dir)
+    if dir_lsq < 1.0e-12 {
+        return .None
+    }
+    let r = std.f32.max(radius, 0.0)
+    let ndir = math.Vec3.scale(dir, 1.0 / std.f32.sqrt(dir_lsq))
+    let end_p = math.Vec3.add(origin, math.Vec3.scale(ndir, max_t))
+    let sweep_aabb = Aabb3D {
+        min: math.Vec3.sub(math.Vec3.min(origin, end_p), math.Vec3.splat(r))
+        max: math.Vec3.add(math.Vec3.max(origin, end_p), math.Vec3.splat(r))
+    }
+
+    candidates.clear()
+    w.bvh.query_aabb(sweep_aabb, mut candidates, mut stack)
+
+    let best = RayHit3D.miss()
+    let best_t = max_t + 1.0
+
+    for ci in 0..candidates.len() {
+        let body_idx = candidates[ci]
+        if test_ray_body_3d(w, body_idx, origin, ndir, max_t, r) is .Some(h) {
+            if h.0 < best_t {
+                best_t = h.0
+                best = RayHit3D {
+                    hit: true
+                    body_index: body_idx
+                    entity_id: w.bodies.entity_id[body_idx.to_u64()]
+                    t: h.0
+                    point: math.Vec3.add(origin, math.Vec3.scale(ndir, h.0))
+                    normal: h.1
+                }
+            }
+        }
+    }
+
+    for pi in 0..w.plane_bodies.len() {
+        let body_idx = w.plane_bodies[pi]
+        if test_ray_body_3d(w, body_idx, origin, ndir, max_t, r) is .Some(h) {
+            if h.0 < best_t {
+                best_t = h.0
+                best = RayHit3D {
+                    hit: true
+                    body_index: body_idx
+                    entity_id: w.bodies.entity_id[body_idx.to_u64()]
+                    t: h.0
+                    point: math.Vec3.add(origin, math.Vec3.scale(ndir, h.0))
+                    normal: h.1
+                }
+            }
+        }
+    }
+
+    if best.hit { .Some(best) } else { .None }
+}
+
+/// BVH-accelerated zero-allocation AABB overlap query returning all overlapping body indices.
+pub fn overlap_aabb_3d(
+    w: PhysicsWorld3D,
+    query_box: Aabb3D,
+    mut out_bodies: Vec<u32>,
+    mut stack: Vec<u32>,
+) {
+    out_bodies.clear()
+    w.bvh.query_aabb(query_box, mut out_bodies, mut stack)
+    for pi in 0..w.plane_bodies.len() {
+        let body_idx = w.plane_bodies[pi]
+        let i = body_idx.to_u64()
+        let shape = w.shapes[w.bodies.shape_index[i].to_u64()]
+        match shape {
+            .Plane { normal, offset } => {
+                let n = safe_normalize_3d(normal, math.Vec3.Y)
+                // Check if the query box's lowest corner along normal touches or crosses the plane.
+                let min_corner = math.Vec3.new(
+                    if n.x >= 0.0 { query_box.min.x } else { query_box.max.x },
+                    if n.y >= 0.0 { query_box.min.y } else { query_box.max.y },
+                    if n.z >= 0.0 { query_box.min.z } else { query_box.max.z },
+                )
+                if math.Vec3.dot(min_corner, n) <= offset {
+                    out_bodies.push(body_idx)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn ray_circle_2d(
+    origin: math.Vec2,
+    dir: math.Vec2,
+    max_t: f32,
+    center: math.Vec2,
+    radius: f32,
+) -> Option<(f32, math.Vec2)> {
+    let r = std.f32.max(radius, 0.0)
+    let oc = math.Vec2.sub(origin, center)
+    let b = math.Vec2.dot(oc, dir)
+    let c = math.Vec2.dot(oc, oc) - r * r
+    if c <= 0.0 {
+        return .Some((0.0, safe_normalize_2d(oc, math.Vec2.neg(dir))))
+    }
+    if b > 0.0 {
+        return .None
+    }
+    let disc = b * b - c
+    if disc < 0.0 {
+        return .None
+    }
+    let t = -b - std.f32.sqrt(disc)
+    if t < 0.0 || t > max_t {
+        return .None
+    }
+    let hit_p = math.Vec2.add(origin, math.Vec2.scale(dir, t))
+    .Some((t, safe_normalize_2d(math.Vec2.sub(hit_p, center), math.Vec2.neg(dir))))
+}
+
+priv fn ray_box_2d(
+    origin: math.Vec2,
+    dir: math.Vec2,
+    max_t: f32,
+    pos: math.Vec2,
+    angle: f32,
+    half: math.Vec2,
+) -> Option<(f32, math.Vec2)> {
+    let sc = std.f32.sin_cos(angle)
+    let lo = inv_rotate_vec2(math.Vec2.sub(origin, pos), sc.1, sc.0)
+    let ld = inv_rotate_vec2(dir, sc.1, sc.0)
+    let tmin = 0.0
+    let tmax = max_t
+    let hit_ln = math.Vec2.neg(ld)
+
+    if std.f32.abs(ld.x) < 1.0e-8 {
+        if lo.x < -half.x || lo.x > half.x { return .None }
+    } else {
+        let inv = 1.0 / ld.x
+        let t0 = (-half.x - lo.x) * inv
+        let t1 = (half.x - lo.x) * inv
+        let n_enter = math.Vec2.new(-1.0, 0.0)
+        if t0 > t1 {
+            let tmp = t0
+            t0 = t1
+            t1 = tmp
+            n_enter = math.Vec2.new(1.0, 0.0)
+        }
+        if t0 > tmin {
+            tmin = t0
+            hit_ln = n_enter
+        }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return .None }
+    }
+
+    if std.f32.abs(ld.y) < 1.0e-8 {
+        if lo.y < -half.y || lo.y > half.y { return .None }
+    } else {
+        let inv = 1.0 / ld.y
+        let t0 = (-half.y - lo.y) * inv
+        let t1 = (half.y - lo.y) * inv
+        let n_enter = math.Vec2.new(0.0, -1.0)
+        if t0 > t1 {
+            let tmp = t0
+            t0 = t1
+            t1 = tmp
+            n_enter = math.Vec2.new(0.0, 1.0)
+        }
+        if t0 > tmin {
+            tmin = t0
+            hit_ln = n_enter
+        }
+        if t1 < tmax { tmax = t1 }
+        if tmax < tmin { return .None }
+    }
+
+    if tmin < 0.0 || tmin > max_t {
+        return .None
+    }
+    .Some((tmin, safe_normalize_2d(rotate_vec2(hit_ln, sc.1, sc.0), math.Vec2.neg(dir))))
+}
+
+priv fn ray_capsule_2d(
+    origin: math.Vec2,
+    dir: math.Vec2,
+    max_t: f32,
+    pos: math.Vec2,
+    angle: f32,
+    radius: f32,
+    half_height: f32,
+) -> Option<(f32, math.Vec2)> {
+    let sc = std.f32.sin_cos(angle)
+    let lo = inv_rotate_vec2(math.Vec2.sub(origin, pos), sc.1, sc.0)
+    let ld = inv_rotate_vec2(dir, sc.1, sc.0)
+    let r = std.f32.max(radius, 0.0)
+    let hh = std.f32.max(half_height, 0.0)
+
+    let best_t = max_t + 1.0
+    let best_n = math.Vec2.Y
+    let found = false
+
+    // Side rails x = +/- r for y in [-hh, hh].
+    if std.f32.abs(ld.x) > 1.0e-8 {
+        let t_left = (-r - lo.x) / ld.x
+        let y_left = lo.y + ld.y * t_left
+        if t_left >= 0.0 && t_left <= max_t && t_left < best_t && y_left >= -hh && y_left <= hh {
+            best_t = t_left
+            best_n = rotate_vec2(math.Vec2.new(-1.0, 0.0), sc.1, sc.0)
+            found = true
+        }
+        let t_right = (r - lo.x) / ld.x
+        let y_right = lo.y + ld.y * t_right
+        if t_right >= 0.0 && t_right <= max_t && t_right < best_t && y_right >= -hh && y_right <= hh {
+            best_t = t_right
+            best_n = rotate_vec2(math.Vec2.new(1.0, 0.0), sc.1, sc.0)
+            found = true
+        }
+    }
+
+    let up = math.Vec2.new(-sc.0, sc.1)
+    let top_c = math.Vec2.add(pos, math.Vec2.scale(up, hh))
+    let bot_c = math.Vec2.sub(pos, math.Vec2.scale(up, hh))
+    if ray_circle_2d(origin, dir, max_t, top_c, r) is .Some(h_top) {
+        if h_top.0 < best_t {
+            best_t = h_top.0
+            best_n = h_top.1
+            found = true
+        }
+    }
+    if ray_circle_2d(origin, dir, max_t, bot_c, r) is .Some(h_bot) {
+        if h_bot.0 < best_t {
+            best_t = h_bot.0
+            best_n = h_bot.1
+            found = true
+        }
+    }
+    if found { .Some((best_t, best_n)) } else { .None }
+}
+
+/// Zero-allocation 2D raycast across all bodies in [[PhysicsWorld2D]].
+pub fn raycast_2d(
+    w: PhysicsWorld2D,
+    origin: math.Vec2,
+    dir: math.Vec2,
+    max_t: f32,
+) -> Option<RayHit2D> {
+    if !vec2_is_finite(origin) || !vec2_is_finite(dir) || !std.f32.is_finite(max_t) || max_t <= 0.0 {
+        return .None
+    }
+    let dsq = math.Vec2.length_sq(dir)
+    if dsq < 1.0e-12 {
+        return .None
+    }
+    let ndir = math.Vec2.scale(dir, 1.0 / std.f32.sqrt(dsq))
+    let best = RayHit2D.miss()
+    let best_t = max_t + 1.0
+
+    for i in 0..w.bodies.len() {
+        let shape = w.shapes[w.bodies.shape_index[i].to_u64()]
+        let pos = math.Vec2.new(w.bodies.px[i], w.bodies.py[i])
+        let angle = w.bodies.angle[i]
+        let hit = match shape {
+            .Circle { radius } => ray_circle_2d(origin, ndir, max_t, pos, radius)
+            .Box2D { half_extents } => ray_box_2d(origin, ndir, max_t, pos, angle, half_extents)
+            .Capsule2D { radius, half_height } => ray_capsule_2d(origin, ndir, max_t, pos, angle, radius, half_height)
+        }
+        if hit is .Some(h) {
+            if h.0 < best_t {
+                best_t = h.0
+                best = RayHit2D {
+                    hit: true
+                    body_index: i.to_u32()
+                    entity_id: w.bodies.entity_id[i]
+                    t: h.0
+                    point: math.Vec2.add(origin, math.Vec2.scale(ndir, h.0))
+                    normal: h.1
+                }
+            }
+        }
+    }
+
+    if best.hit { .Some(best) } else { .None }
+}

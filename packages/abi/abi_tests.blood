@@ -1,7 +1,7 @@
-/// Layout and header-generation tests for `blood_abi` (M2).
+/// Layout and header-generation tests for `blood_abi` (M3).
 namespace blood_abi
 
-test "M2 FFI struct sizes and alignments match the native contract" {
+test "M3 FFI struct sizes and alignments match the native contract" {
     assert std.mem.size_of<MeshVertex>() == 32
     assert std.mem.align_of<MeshVertex>() == 4
 
@@ -37,9 +37,15 @@ test "M2 FFI struct sizes and alignments match the native contract" {
 
     assert std.mem.size_of<ConsoleEntry>() == 132
     assert std.mem.align_of<ConsoleEntry>() == 1
+
+    assert std.mem.size_of<AudioMixerState>() == 96
+    assert std.mem.align_of<AudioMixerState>() == 4
+
+    assert std.mem.size_of<ScriptStudioState>() == 64
+    assert std.mem.align_of<ScriptStudioState>() == 4
 }
 
-test "gen_c_header emits include guard, all 12 structs, layout asserts, and all 8 gfx prototypes" {
+test "gen_c_header emits include guard, all 14 structs, layout asserts, and all 17 extern C prototypes" {
     let h = gen_c_header()
     assert h.contains("#ifndef BLOOD_ENGINE_ABI_H")
     assert h.contains("#define BLOOD_ENGINE_ABI_H")
@@ -58,7 +64,8 @@ test "gen_c_header emits include guard, all 12 structs, layout asserts, and all 
     assert h.contains("_Static_assert(offsetof(RenderInstance, tex_id) == 96, \"RenderInstance.tex_id: offset\");")
     assert h.contains("_Static_assert(offsetof(RenderInstance, material_id) == 100, \"RenderInstance.material_id: offset\");")
     assert h.contains("_Static_assert(offsetof(RenderInstance, flags) == 104, \"RenderInstance.flags: offset\");")
-    assert h.contains("_Static_assert(offsetof(RenderInstance, pad0) == 108, \"RenderInstance.pad0: offset\");")
+    assert h.contains("_Static_assert(offsetof(RenderInstance, uv_scale) == 108, \"RenderInstance.uv_scale: offset\");")
+    assert !h.contains("RenderInstance.pad0")
 
     assert h.contains("typedef struct CameraFrame {")
     assert h.contains("_Static_assert(sizeof(CameraFrame) == 160, \"CameraFrame: size\");")
@@ -130,14 +137,68 @@ test "gen_c_header emits include guard, all 12 structs, layout asserts, and all 
     assert h.contains("_Static_assert(_Alignof(ConsoleEntry) == 1, \"ConsoleEntry: align\");")
     assert h.contains("_Static_assert(offsetof(ConsoleEntry, text) == 4, \"ConsoleEntry.text: offset\");")
 
+    assert h.contains("typedef struct AudioMixerState {")
+    assert h.contains("_Static_assert(sizeof(AudioMixerState) == 96, \"AudioMixerState: size\");")
+    assert h.contains("_Static_assert(_Alignof(AudioMixerState) == 4, \"AudioMixerState: align\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, bus_gain) == 0, \"AudioMixerState.bus_gain: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, bus_peak) == 16, \"AudioMixerState.bus_peak: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, bus_rms) == 32, \"AudioMixerState.bus_rms: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, eq_low_db) == 48, \"AudioMixerState.eq_low_db: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, eq_mid_db) == 52, \"AudioMixerState.eq_mid_db: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, eq_high_db) == 56, \"AudioMixerState.eq_high_db: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, lpf_cutoff_hz) == 60, \"AudioMixerState.lpf_cutoff_hz: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, lpf_resonance) == 64, \"AudioMixerState.lpf_resonance: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, reverb_wet) == 68, \"AudioMixerState.reverb_wet: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, reverb_decay_s) == 72, \"AudioMixerState.reverb_decay_s: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, integrated_lufs) == 76, \"AudioMixerState.integrated_lufs: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, true_peak_dbtp) == 80, \"AudioMixerState.true_peak_dbtp: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, bus_mute_mask) == 84, \"AudioMixerState.bus_mute_mask: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, bus_solo_mask) == 85, \"AudioMixerState.bus_solo_mask: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, dsp_preset) == 86, \"AudioMixerState.dsp_preset: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, act_trigger_sfx) == 87, \"AudioMixerState.act_trigger_sfx: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, active_voices) == 88, \"AudioMixerState.active_voices: offset\");")
+    assert h.contains("_Static_assert(offsetof(AudioMixerState, captured_frames) == 92, \"AudioMixerState.captured_frames: offset\");")
+
+    assert h.contains("typedef struct ScriptStudioState {")
+    assert h.contains("_Static_assert(sizeof(ScriptStudioState) == 64, \"ScriptStudioState: size\");")
+    assert h.contains("_Static_assert(_Alignof(ScriptStudioState) == 4, \"ScriptStudioState: align\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, bp_node_count) == 0, \"ScriptStudioState.bp_node_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, bp_op_count) == 4, \"ScriptStudioState.bp_op_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, bp_last_steps) == 8, \"ScriptStudioState.bp_last_steps: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, bp_step_budget) == 12, \"ScriptStudioState.bp_step_budget: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, lua_script_count) == 16, \"ScriptStudioState.lua_script_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, lua_last_steps) == 20, \"ScriptStudioState.lua_last_steps: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, lua_reload_count) == 24, \"ScriptStudioState.lua_reload_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, lua_error_count) == 28, \"ScriptStudioState.lua_error_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, plugin_loaded) == 32, \"ScriptStudioState.plugin_loaded: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, plugin_abi_version) == 36, \"ScriptStudioState.plugin_abi_version: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, plugin_reload_count) == 40, \"ScriptStudioState.plugin_reload_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, plugin_snapshot_bytes) == 44, \"ScriptStudioState.plugin_snapshot_bytes: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, physics_body_count) == 48, \"ScriptStudioState.physics_body_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, physics_contact_count) == 52, \"ScriptStudioState.physics_contact_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, physics_2d_body_count) == 56, \"ScriptStudioState.physics_2d_body_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, act_bp_run) == 60, \"ScriptStudioState.act_bp_run: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, act_lua_reload) == 61, \"ScriptStudioState.act_lua_reload: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, act_plugin_reload) == 62, \"ScriptStudioState.act_plugin_reload: offset\");")
+    assert h.contains("_Static_assert(offsetof(ScriptStudioState, hud_overlay_mode) == 63, \"ScriptStudioState.hud_overlay_mode: offset\");")
+
     assert h.contains("int32_t gfx_init(const char* title, int32_t width, int32_t height);")
     assert h.contains("int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);")
     assert h.contains("int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len);")
     assert h.contains("void gfx_poll_input(InputSnapshot* out);")
-    assert h.contains("void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post, const GpuLight* lights, size_t light_count, const RenderInstance* instances, size_t inst_count, const Sprite2DInstance* sprites, size_t sprite_count, const Light2DInstance* lights2d, size_t light2d_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);")
+    assert h.contains("void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post, const GpuLight* lights, size_t light_count, const RenderInstance* instances, size_t inst_count, const Sprite2DInstance* sprites, size_t sprite_count, const Light2DInstance* lights2d, size_t light2d_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui, AudioMixerState* audio_ui, ScriptStudioState* script_ui);")
     assert h.contains("uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y);")
     assert h.contains("int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int32_t height);")
     assert h.contains("void gfx_shutdown(void);")
+    assert h.contains("int32_t audio_init(uint32_t sample_rate, uint32_t block_frames);")
+    assert h.contains("int32_t audio_submit_pcm(const float* stereo_interleaved, size_t sample_count);")
+    assert h.contains("int32_t audio_read_captured_pcm(float* out_stereo, size_t sample_count);")
+    assert h.contains("void audio_shutdown(void);")
+    assert h.contains("int32_t plugin_load(const char* path);")
+    assert h.contains("int32_t plugin_step(int32_t handle, float dt, uint32_t entity_count, float* out_impulse_y);")
+    assert h.contains("int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written);")
+    assert h.contains("int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len);")
+    assert h.contains("void plugin_unload(int32_t handle);")
 }
 
 test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU structs" {
@@ -154,7 +215,8 @@ test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU struc
     assert h.contains("float model_c0[4]; // offset 0")
     assert h.contains("uint entity_id; // offset 92")
     assert h.contains("uint tex_id; // offset 96")
-    assert h.contains("uint pad0; // offset 108")
+    assert h.contains("float uv_scale; // offset 108")
+    assert !h.contains("uint pad0; // offset 108")
 
     assert h.contains("struct CameraFrame {")
     assert h.contains("// abi: size=160 align=4")
@@ -187,4 +249,6 @@ test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU struc
     assert !h.contains("struct HierarchyItem {")
     assert !h.contains("struct AssetEntry {")
     assert !h.contains("struct ConsoleEntry {")
+    assert !h.contains("struct AudioMixerState {")
+    assert !h.contains("struct ScriptStudioState {")
 }

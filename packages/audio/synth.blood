@@ -1,0 +1,67 @@
+/// Deterministic procedural SFX synthesis built on `audio.sfx.Track`.
+namespace blood_audio
+
+pub const SFX_IMPACT: u32 = 0u32
+pub const SFX_CHIME: u32 = 1u32
+pub const SFX_JUMP: u32 = 2u32
+pub const SFX_COIN: u32 = 3u32
+pub const SFX_AMBIENT_BED: u32 = 4u32
+pub const SFX_COUNT: u64 = 5u64
+
+pub fn sfx_name(sfx_id: u32) -> str {
+    if sfx_id == SFX_IMPACT {
+        "impact"
+    } else if sfx_id == SFX_CHIME {
+        "chime"
+    } else if sfx_id == SFX_JUMP {
+        "jump"
+    } else if sfx_id == SFX_COIN {
+        "coin"
+    } else if sfx_id == SFX_AMBIENT_BED {
+        "ambient_bed"
+    } else {
+        "unknown"
+    }
+}
+
+/// Pre-bakes a compact deterministic stereo SFX clip at `sample_rate` (default 48 kHz)
+/// using `audio.sfx.Track` and BS.1770-4 loudness mastering (`master_clean`).
+pub fn bake_sfx_clip(sfx_id: u32, sample_rate: u32) -> audio.Buffer {
+    let sr = if sample_rate < 8000u32 { audio.SR } else { sample_rate }
+    if sfx_id == SFX_IMPACT {
+        let tr = audio.sfx.Track.new(audio.ms_to_ns(600.0), sr)
+        tr.add_cinema_impact(0.04, 1.0, -3.0)
+        tr.lock_hit(audio.ms_to_ns(40.0), 110.0, 0.0, audio.sfx.FoleyLevel.Hero)
+        tr.master_clean(-14.0, -1.0)
+    } else if sfx_id == SFX_CHIME {
+        let tr = audio.sfx.Track.new(audio.ms_to_ns(550.0), sr)
+        tr.verify_chime(audio.ms_to_ns(20.0), audio.sfx.FoleyLevel.Hero)
+        tr.add_harmonic_tick(0.02, audio.sfx.HARMONIC_A5, 0.0, -8.0)
+        tr.master_clean(-14.0, -1.0)
+    } else if sfx_id == SFX_JUMP {
+        let tr = audio.sfx.Track.new(audio.ms_to_ns(450.0), sr)
+        tr.whoosh(audio.ms_to_ns(12.0), 180.0, 220.0, 780.0, -0.1, 0.1, audio.sfx.FoleyLevel.Accent)
+        tr.lock_hit(audio.ms_to_ns(12.0), 260.0, 0.0, audio.sfx.FoleyLevel.Tactile)
+        tr.master_clean(-14.0, -1.0)
+    } else if sfx_id == SFX_COIN {
+        let tr = audio.sfx.Track.new(audio.ms_to_ns(450.0), sr)
+        tr.add_harmonic_tick(0.015, audio.sfx.HARMONIC_D5, -0.12, -3.0)
+        tr.add_harmonic_tick(0.095, audio.sfx.HARMONIC_D6, 0.12, -2.0)
+        tr.master_clean(-14.0, -1.0)
+    } else {
+        let tr = audio.sfx.Track.new(audio.ms_to_ns(850.0), sr)
+        tr.add_studio_bed(0.85, 110.0, -9.0)
+        tr.add_harmonic_tick(0.12, audio.sfx.HARMONIC_A5, -0.15, -14.0)
+        tr.add_harmonic_tick(0.46, audio.sfx.HARMONIC_D5, 0.15, -14.0)
+        tr.master_clean(-16.0, -1.0)
+    }
+}
+
+/// Pre-bakes all 5 standard procedural SFX clips in ID order (`0..SFX_COUNT`).
+pub fn bake_default_sfx_bank(sample_rate: u32) -> Vec<audio.Buffer> {
+    let clips: Vec<audio.Buffer> = Vec.with_capacity(SFX_COUNT)
+    for id in 0..SFX_COUNT {
+        clips.push(bake_sfx_clip(id.to_u32(), sample_rate))
+    }
+    clips
+}

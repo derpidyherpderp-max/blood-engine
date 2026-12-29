@@ -1,0 +1,161 @@
+/// WAV (i16/f32) and FLAC (16-bit lossless stereo PCM) codec wrappers around `pkg/audio` and `pkg/flac`.
+namespace blood_audio
+
+priv fn flac_err_msg(err: flac.Error) -> str {
+    match err {
+        flac.Error.Truncated => "flac input truncated",
+        flac.Error.Malformed => "flac stream malformed",
+        flac.Error.ChecksumMismatch => "flac checksum mismatch",
+        flac.Error.Unsupported => "flac format unsupported",
+        flac.Error.OutputTooLarge => "flac output exceeds max_bytes",
+        flac.Error.InvalidInput => "flac invalid input",
+    }
+}
+
+pub fn encode_wav_i16(buf: audio.Buffer) -> Vec<u8> fails { AudioError } {
+    try {
+        audio.encode_wav_i16(buf)?
+    } catch {
+        audio.Error { detail } => {
+            fail AudioError.new(AudioErrorKind.CodecFailed, detail)
+        },
+    }
+}
+
+pub fn encode_wav_f32(buf: audio.Buffer) -> Vec<u8> fails { AudioError } {
+    try {
+        audio.encode_wav_f32(buf)?
+    } catch {
+        audio.Error { detail } => {
+            fail AudioError.new(AudioErrorKind.CodecFailed, detail)
+        },
+    }
+}
+
+pub fn decode_wav(bytes: [u8]) -> audio.Buffer fails { AudioError } {
+    try {
+        audio.decode_wav(bytes)?
+    } catch {
+        audio.Error { detail } => {
+            fail AudioError.new(AudioErrorKind.CodecFailed, detail)
+        },
+    }
+}
+
+/// Converts an interleaved stereo f32 `audio.Buffer` into packed little-endian 16-bit PCM bytes.
+pub fn buffer_to_pcm16_le(buf: audio.Buffer) -> Vec<u8> fails { AudioError } {
+    if buf.sample_rate == 0u32 {
+        fail AudioError.new(AudioErrorKind.InvalidParam, "sample_rate must be positive")
+    }
+    let count = buf.samples.len()
+    if (count & 1u64) != 0u64 {
+        fail AudioError.new(AudioErrorKind.FormatMismatch, "stereo buffer sample count must be even")
+    }
+    let out: Vec<u8> = Vec.with_capacity(count * 2u64)
+    for i in 0..count {
+        let raw = buf.samples[i]
+        let clamped = if std.f32.is_finite(raw) {
+            audio.clamp_f32(raw, -1.0, 1.0)
+        } else {
+            0.0
+        }
+        let scaled = if clamped >= 0.0 {
+            std.f32.round(clamped * 32767.0)
+        } else {
+            std.f32.round(clamped * 32768.0)
+        }
+        let q = audio.clamp_f32(scaled, -32768.0, 32767.0).to_i32()
+        let bits: u32 = if q < 0i32 {
+            (q + 65536i32).to_u32()
+        } else {
+            q.to_u32()
+        }
+        out.push_u16_le(bits.to_u16())
+    }
+    out
+}
+
+/// Converts packed little-endian 16-bit stereo PCM bytes into an `audio.Buffer`.
+pub fn pcm16_le_to_buffer(pcm_le: [u8], sample_rate: u32) -> audio.Buffer fails { AudioError } {
+    if sample_rate == 0u32 {
+        fail AudioError.new(AudioErrorKind.InvalidParam, "sample_rate must be positive")
+    }
+    if (pcm_le.len() % 4u64) != 0u64 {
+        fail AudioError.new(AudioErrorKind.FormatMismatch, "stereo 16-bit PCM byte length must be a multiple of 4")
+    }
+    let sample_count = pcm_le.len() / 2u64
+    let samples: Vec<f32> = Vec.with_capacity(sample_count)
+    for i in 0..sample_count {
+        let off = i * 2u64
+        let lo = pcm_le[off].to_u32()
+        let hi = pcm_le[off + 1u64].to_u32()
+        let raw = lo | (hi << 8u32)
+        let signed: i32 = if raw >= 32768u32 {
+            raw.to_i32() - 65536i32
+        } else {
+            raw.to_i32()
+        }
+        let s = if signed < 0i32 {
+            signed.to_f32() / 32768.0
+        } else {
+            signed.to_f32() / 32767.0
+        }
+        samples.push(s)
+    }
+    audio.Buffer { sample_rate: sample_rate, samples: samples }
+}
+
+pub fn encode_flac_pcm16(sample_rate: u32, channels: u8, pcm_le: [u8]) -> Vec<u8> fails { AudioError } {
+    if sample_rate == 0u32 || channels == 0u8 {
+        fail AudioError.new(AudioErrorKind.InvalidParam, "invalid FLAC sample_rate or channels")
+    }
+    let fmt = flac.Format {
+        sample_rate: sample_rate,
+        channels: channels,
+        bits_per_sample: 16u8,
+    }
+    let frame_bytes = try {
+        fmt.frame_bytes()?
+    } catch {
+        err => {
+            fail AudioError.new(AudioErrorKind.CodecFailed, flac_err_msg(err))
+        },
+    }
+    if frame_bytes == 0u64 || (pcm_le.len() % frame_bytes) != 0u64 {
+        fail AudioError.new(AudioErrorKind.FormatMismatch, "PCM byte length misaligned with FLAC frame size")
+    }
+    try {
+        flac.encode(fmt, pcm_le)?
+    } catch {
+        err => {
+            fail AudioError.new(AudioErrorKind.CodecFailed, flac_err_msg(err))
+        },
+    }
+}
+
+pub fn decode_flac_pcm16(bytes: [u8], max_bytes: u64) -> flac.Audio fails { AudioError } {
+    let decoded = try {
+        flac.decode(bytes, max_bytes)?
+    } catch {
+        err => {
+            fail AudioError.new(AudioErrorKind.CodecFailed, flac_err_msg(err))
+        },
+    }
+    if decoded.format.bits_per_sample != 16u8 {
+        fail AudioError.new(AudioErrorKind.FormatMismatch, "expected 16-bit FLAC stream")
+    }
+    decoded
+}
+
+pub fn encode_flac_i16(buf: audio.Buffer) -> Vec<u8> fails { AudioError } {
+    let pcm = buffer_to_pcm16_le(buf)?
+    encode_flac_pcm16(buf.sample_rate, 2u8, pcm.view_of())?
+}
+
+pub fn decode_flac_i16(bytes: [u8], max_bytes: u64) -> audio.Buffer fails { AudioError } {
+    let decoded = decode_flac_pcm16(bytes, max_bytes)?
+    if decoded.format.channels != 2u8 {
+        fail AudioError.new(AudioErrorKind.FormatMismatch, "expected stereo 2-channel FLAC stream")
+    }
+    pcm16_le_to_buffer(decoded.pcm_le.view_of(), decoded.format.sample_rate)?
+}

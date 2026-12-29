@@ -1,0 +1,714 @@
+/// SoA + SIMD 3D rigid-body physics world (`PhysicsWorld3D`) with dynamic BVH
+/// broadphase, analytic/SAT/GJK-EPA narrowphase, warm-started PGS solver, and sleeping.
+namespace blood_physics
+
+/// SoA-packed 3D rigid-body component storage.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct RigidBody3D {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub rx: f32
+    pub ry: f32
+    pub rz: f32
+    pub rw: f32
+    pub wx: f32
+    pub wy: f32
+    pub wz: f32
+    pub fx: f32
+    pub fy: f32
+    pub fz: f32
+    pub tx: f32
+    pub ty: f32
+    pub tz: f32
+    pub inv_mass: f32
+    pub inv_ix: f32
+    pub inv_iy: f32
+    pub inv_iz: f32
+    pub restitution: f32
+    pub friction: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub gravity_scale: f32
+    pub body_type: u8
+    pub sleeping: u8
+    pub sleep_timer: f32
+    pub entity_id: u32
+    pub shape_index: u32
+}
+
+priv fn integrate_block_3d_simd(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    fx: [f32],
+    fy: [f32],
+    fz: [f32],
+    im_s: [f32],
+    gs_s: [f32],
+    ld_s: [f32],
+    gx: simd<f32, 4>,
+    gy: simd<f32, 4>,
+    gz: simd<f32, 4>,
+    vdt: simd<f32, 4>,
+    vone: simd<f32, 4>,
+    vzero: simd<f32, 4>,
+    i: u64,
+) {
+    let im = std.simd.f32x4.load_slice(im_s, i)
+    let gs = std.simd.f32x4.load_slice(gs_s, i)
+    let ld = std.simd.f32x4.load_slice(ld_s, i)
+    let damp = std.simd.f32x4.max(vzero, std.simd.f32x4.min(vone, std.simd.f32x4.sub(vone, std.simd.f32x4.mul(ld, vdt))))
+
+    let ax = std.simd.f32x4.fma(std.simd.f32x4.load_slice(fx, i), im, std.simd.f32x4.mul(gx, gs))
+    let ay = std.simd.f32x4.fma(std.simd.f32x4.load_slice(fy, i), im, std.simd.f32x4.mul(gy, gs))
+    let az = std.simd.f32x4.fma(std.simd.f32x4.load_slice(fz, i), im, std.simd.f32x4.mul(gz, gs))
+
+    let nvx = std.simd.f32x4.mul(std.simd.f32x4.fma(ax, vdt, std.simd.f32x4.load_slice(vx, i)), damp)
+    let nvy = std.simd.f32x4.mul(std.simd.f32x4.fma(ay, vdt, std.simd.f32x4.load_slice(vy, i)), damp)
+    let nvz = std.simd.f32x4.mul(std.simd.f32x4.fma(az, vdt, std.simd.f32x4.load_slice(vz, i)), damp)
+
+    std.simd.f32x4.store_slice(nvx, mut vx, i)
+    std.simd.f32x4.store_slice(nvy, mut vy, i)
+    std.simd.f32x4.store_slice(nvz, mut vz, i)
+
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(nvx, vdt, std.simd.f32x4.load_slice(px, i)), mut px, i)
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(nvy, vdt, std.simd.f32x4.load_slice(py, i)), mut py, i)
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(nvz, vdt, std.simd.f32x4.load_slice(pz, i)), mut pz, i)
+}
+
+/// Integrates 3D linear velocities and positions using 4-lane `std.simd.f32x4` FMA
+/// across awake dynamic bodies, followed by quaternion orientation integration.
+pub fn integrate_3d_simd(mut bodies: RigidBody3D.SoA, gravity: math.Vec3, dt: f32) {
+    let n = bodies.len()
+    if n == 0u64 || dt <= 0.0 || !std.f32.is_finite(dt) {
+        return
+    }
+    let vdt = std.simd.f32x4.splat(dt)
+    let gx = std.simd.f32x4.splat(gravity.x)
+    let gy = std.simd.f32x4.splat(gravity.y)
+    let gz = std.simd.f32x4.splat(gravity.z)
+    let vone = std.simd.f32x4.splat(1.0)
+    let vzero = std.simd.f32x4.splat(0.0)
+
+    let i = 0u64
+    while i + 4u64 <= n {
+        let all_dyn_awake = bodies.body_type[i] == 1u8 && bodies.sleeping[i] == 0u8
+            && bodies.body_type[i + 1u64] == 1u8 && bodies.sleeping[i + 1u64] == 0u8
+            && bodies.body_type[i + 2u64] == 1u8 && bodies.sleeping[i + 2u64] == 0u8
+            && bodies.body_type[i + 3u64] == 1u8 && bodies.sleeping[i + 3u64] == 0u8
+
+        if all_dyn_awake {
+            integrate_block_3d_simd(
+                mut bodies.px.view_of_mut(),
+                mut bodies.py.view_of_mut(),
+                mut bodies.pz.view_of_mut(),
+                mut bodies.vx.view_of_mut(),
+                mut bodies.vy.view_of_mut(),
+                mut bodies.vz.view_of_mut(),
+                bodies.fx.view_of(),
+                bodies.fy.view_of(),
+                bodies.fz.view_of(),
+                bodies.inv_mass.view_of(),
+                bodies.gravity_scale.view_of(),
+                bodies.linear_damping.view_of(),
+                gx, gy, gz, vdt, vone, vzero, i,
+            )
+        } else {
+            for lane in 0u64..4u64 {
+                integrate_single_linear_3d(mut bodies, i + lane, gravity, dt)
+            }
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        integrate_single_linear_3d(mut bodies, i, gravity, dt)
+        i = i + 1u64
+    }
+
+    // Angular velocity & quaternion orientation integration.
+    for k in 0..n {
+        let btype = bodies.body_type[k]
+        if btype == 0u8 || bodies.sleeping[k] != 0u8 {
+            continue
+        }
+        let rot = math.Quat.from_xyzw(bodies.rx[k], bodies.ry[k], bodies.rz[k], bodies.rw[k]).normalize_or_identity()
+        if btype == 1u8 {
+            let torque = math.Vec3.new(bodies.tx[k], bodies.ty[k], bodies.tz[k])
+            let inv_i = math.Vec3.new(bodies.inv_ix[k], bodies.inv_iy[k], bodies.inv_iz[k])
+            let alpha = apply_inv_inertia_world(rot, inv_i, torque)
+            let adamp = clamp_f32(1.0 - bodies.angular_damping[k] * dt, 0.0, 1.0)
+            bodies.wx[k] = (bodies.wx[k] + alpha.x * dt) * adamp
+            bodies.wy[k] = (bodies.wy[k] + alpha.y * dt) * adamp
+            bodies.wz[k] = (bodies.wz[k] + alpha.z * dt) * adamp
+        }
+        let omega = math.Vec3.new(bodies.wx[k], bodies.wy[k], bodies.wz[k])
+        let next_rot = math.Quat.integrate(rot, omega, dt).normalize_or_identity()
+        bodies.rx[k] = next_rot.x
+        bodies.ry[k] = next_rot.y
+        bodies.rz[k] = next_rot.z
+        bodies.rw[k] = next_rot.w
+    }
+}
+
+priv fn integrate_single_linear_3d(mut bodies: RigidBody3D.SoA, i: u64, gravity: math.Vec3, dt: f32) {
+    let btype = bodies.body_type[i]
+    if btype == 0u8 || bodies.sleeping[i] != 0u8 {
+        return
+    }
+    if btype == 1u8 {
+        let im = bodies.inv_mass[i]
+        let gs = bodies.gravity_scale[i]
+        let ld = clamp_f32(1.0 - bodies.linear_damping[i] * dt, 0.0, 1.0)
+        bodies.vx[i] = (bodies.vx[i] + (bodies.fx[i] * im + gravity.x * gs) * dt) * ld
+        bodies.vy[i] = (bodies.vy[i] + (bodies.fy[i] * im + gravity.y * gs) * dt) * ld
+        bodies.vz[i] = (bodies.vz[i] + (bodies.fz[i] * im + gravity.z * gs) * dt) * ld
+    }
+    bodies.px[i] = bodies.px[i] + bodies.vx[i] * dt
+    bodies.py[i] = bodies.py[i] + bodies.vy[i] * dt
+    bodies.pz[i] = bodies.pz[i] + bodies.vz[i] * dt
+}
+
+/// Complete 3D rigid-body simulation world with pre-allocated zero-alloc step buffers.
+pub struct PhysicsWorld3D {
+    pub bodies: RigidBody3D.SoA
+    pub shapes: Vec<ColliderShape3D>
+    pub heightfields: Vec<HeightfieldData>
+    pub bvh: BvhTree
+    pub plane_bodies: Vec<u32>
+    pub gravity: math.Vec3
+    pub solver_config: SolverConfig
+    pub warm_cache: WarmStartCache
+    pub events: Vec<CollisionEvent>
+    pub sleep_linear_thresh: f32
+    pub sleep_angular_thresh: f32
+    pub sleep_time_thresh: f32
+    pub enable_sleeping: bool
+    priv pairs: Vec<BroadphasePair>
+    priv bvh_stack: Vec<u32>
+    priv manifolds: Vec<ContactManifold3D>
+    priv event_cap: u64
+    priv manifold_cap: u64
+    priv last_contact_count: u64
+}
+
+/// Creates a new [[PhysicsWorld3D]] with default Earth gravity `(0, -9.81, 0)`.
+pub fn PhysicsWorld3D.new() -> PhysicsWorld3D {
+    PhysicsWorld3D.with_capacity(64u64)
+}
+
+/// Creates a [[PhysicsWorld3D]] pre-reserved for `body_cap` bodies and steady-state contacts.
+pub fn PhysicsWorld3D.with_capacity(body_cap: u64) -> PhysicsWorld3D {
+    let cap = if body_cap > 0u64 { body_cap } else { 16u64 }
+    let m_cap = cap * 8u64 + 64u64
+    let e_cap = cap * 4u64 + 64u64
+    let b = RigidBody3D.SoA.new()
+    b.reserve(cap)
+    PhysicsWorld3D {
+        bodies: b
+        shapes: Vec.with_capacity(cap)
+        heightfields: Vec.with_capacity(4u64)
+        bvh: BvhTree.with_capacity(cap)
+        plane_bodies: Vec.with_capacity(8u64)
+        gravity: math.Vec3.new(0.0, -9.81, 0.0)
+        solver_config: SolverConfig.default()
+        warm_cache: WarmStartCache.new(m_cap * 2u64)
+        events: Vec.with_capacity(e_cap)
+        sleep_linear_thresh: 0.08
+        sleep_angular_thresh: 0.08
+        sleep_time_thresh: 0.5
+        enable_sleeping: true
+        pairs: Vec.with_capacity(m_cap)
+        bvh_stack: Vec.with_capacity(cap * 2u64 + 16u64)
+        manifolds: Vec.with_capacity(m_cap)
+        event_cap: e_cap
+        manifold_cap: m_cap
+        last_contact_count: 0u64
+    }
+}
+
+/// Reserves additional capacity across all SoA columns, BVH nodes, and scratch buffers.
+pub fn PhysicsWorld3D.reserve(mut w: PhysicsWorld3D, body_cap: u64) {
+    if w.bodies.len() < body_cap {
+        w.bodies.reserve(body_cap - w.bodies.len())
+    }
+    if w.shapes.len() < body_cap {
+        w.shapes.reserve(body_cap - w.shapes.len())
+    }
+    w.bvh.reserve(body_cap)
+    let m_cap = body_cap * 8u64 + 64u64
+    let e_cap = body_cap * 4u64 + 64u64
+    if w.pairs.len() < m_cap {
+        w.pairs.reserve(m_cap - w.pairs.len())
+    }
+    let stack_cap = body_cap * 2u64 + 16u64
+    if w.bvh_stack.len() < stack_cap {
+        w.bvh_stack.reserve(stack_cap - w.bvh_stack.len())
+    }
+    if w.manifolds.len() < m_cap {
+        w.manifolds.reserve(m_cap - w.manifolds.len())
+    }
+    if w.events.len() < e_cap {
+        w.events.reserve(e_cap - w.events.len())
+    }
+    w.manifold_cap = m_cap
+    w.event_cap = e_cap
+}
+
+/// Updates world gravity and wakes all sleeping dynamic bodies.
+pub fn PhysicsWorld3D.set_gravity(mut w: PhysicsWorld3D, g: math.Vec3) {
+    if vec3_is_finite(g) {
+        w.gravity = g
+        for i in 0..w.bodies.len() {
+            if w.bodies.body_type[i] == 1u8 {
+                w.bodies.sleeping[i] = 0u8
+                w.bodies.sleep_timer[i] = 0.0
+            }
+        }
+    }
+}
+
+/// Sets or replaces the primary heightfield terrain (slot `0`) and returns its index.
+pub fn PhysicsWorld3D.set_heightfield(mut w: PhysicsWorld3D, move hf: HeightfieldData) -> u32 {
+    if w.heightfields.len() == 0u64 {
+        w.heightfields.push(hf)
+    } else {
+        try {
+            let _old = std.Vec.replace(mut w.heightfields, 0u64, move hf)?
+        } catch {
+            std.NotFound { .. } => assert false
+        }
+    }
+    0u32
+}
+
+/// Appends an additional heightfield terrain and returns its index.
+pub fn PhysicsWorld3D.add_heightfield(mut w: PhysicsWorld3D, move hf: HeightfieldData) -> u32 {
+    let idx = w.heightfields.len().to_u32()
+    w.heightfields.push(hf)
+    idx
+}
+
+/// Adds a rigid body with collider `shape` and returns its dense body index.
+pub fn PhysicsWorld3D.add_body(
+    mut w: PhysicsWorld3D,
+    body_type: BodyType,
+    shape: ColliderShape3D,
+    pos: math.Vec3,
+    rot: math.Quat,
+    mass: f32,
+    restitution: f32,
+    friction: f32,
+    entity_id: u32,
+) -> u32 {
+    let q = rot.normalize_or_identity()
+    let safe_mass = if body_type == .Dynamic && std.f32.is_finite(mass) && mass > 0.0001 {
+        mass
+    } else {
+        0.0
+    }
+    let inv_mass = if safe_mass > 0.0 { 1.0 / safe_mass } else { 0.0 }
+    let inv_i = if safe_mass > 0.0 { compute_inv_inertia_3d(shape, safe_mass) } else { math.Vec3.ZERO }
+    let shape_index = w.shapes.len().to_u32()
+    let body_index = w.bodies.len().to_u32()
+    w.shapes.push(shape)
+    w.bodies.push(RigidBody3D {
+        px: pos.x, py: pos.y, pz: pos.z,
+        vx: 0.0, vy: 0.0, vz: 0.0,
+        rx: q.x, ry: q.y, rz: q.z, rw: q.w,
+        wx: 0.0, wy: 0.0, wz: 0.0,
+        fx: 0.0, fy: 0.0, fz: 0.0,
+        tx: 0.0, ty: 0.0, tz: 0.0,
+        inv_mass,
+        inv_ix: inv_i.x, inv_iy: inv_i.y, inv_iz: inv_i.z,
+        restitution: clamp_f32(restitution, 0.0, 1.0),
+        friction: clamp_f32(friction, 0.0, 4.0),
+        linear_damping: 0.02,
+        angular_damping: 0.05,
+        gravity_scale: 1.0,
+        body_type: body_type.to_u8(),
+        sleeping: 0u8,
+        sleep_timer: 0.0,
+        entity_id,
+        shape_index,
+    })
+    match shape {
+        .Plane { .. } => {
+            w.plane_bodies.push(body_index)
+        }
+        _ => {
+            let aabb = compute_shape_aabb_3d(shape, pos, q, w.heightfields.view_of())
+            let _l = w.bvh.insert(body_index, aabb)
+        }
+    }
+    body_index
+}
+
+/// Directly sets position, rotation, linear velocity, and angular velocity, waking the body.
+pub fn PhysicsWorld3D.set_body_state(
+    mut w: PhysicsWorld3D,
+    body_index: u32,
+    pos: math.Vec3,
+    rot: math.Quat,
+    vel: math.Vec3,
+    ang_vel: math.Vec3,
+) {
+    let i = body_index.to_u64()
+    if i >= w.bodies.len() {
+        return
+    }
+    let q = rot.normalize_or_identity()
+    w.bodies.px[i] = pos.x
+    w.bodies.py[i] = pos.y
+    w.bodies.pz[i] = pos.z
+    w.bodies.rx[i] = q.x
+    w.bodies.ry[i] = q.y
+    w.bodies.rz[i] = q.z
+    w.bodies.rw[i] = q.w
+    w.bodies.vx[i] = vel.x
+    w.bodies.vy[i] = vel.y
+    w.bodies.vz[i] = vel.z
+    w.bodies.wx[i] = ang_vel.x
+    w.bodies.wy[i] = ang_vel.y
+    w.bodies.wz[i] = ang_vel.z
+    w.bodies.sleeping[i] = 0u8
+    w.bodies.sleep_timer[i] = 0.0
+    let shape = w.shapes[w.bodies.shape_index[i].to_u64()]
+    match shape {
+        .Plane { .. } => {}
+        _ => {
+            let aabb = compute_shape_aabb_3d(shape, pos, q, w.heightfields.view_of())
+            let _u = w.bvh.update(body_index, aabb, math.Vec3.ZERO)
+        }
+    }
+}
+
+/// Sets linear and angular damping ratios for `body_index`.
+pub fn PhysicsWorld3D.set_body_damping(mut w: PhysicsWorld3D, body_index: u32, linear: f32, angular: f32) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        w.bodies.linear_damping[i] = clamp_f32(linear, 0.0, 20.0)
+        w.bodies.angular_damping[i] = clamp_f32(angular, 0.0, 20.0)
+    }
+}
+
+/// Sets per-body gravity multiplier for `body_index`.
+pub fn PhysicsWorld3D.set_body_gravity_scale(mut w: PhysicsWorld3D, body_index: u32, scale: f32) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && std.f32.is_finite(scale) {
+        w.bodies.gravity_scale[i] = scale
+    }
+}
+
+/// Returns the world position of `body_index`.
+@inline
+pub fn PhysicsWorld3D.get_body_pos(w: PhysicsWorld3D, body_index: u32) -> math.Vec3 {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        math.Vec3.new(w.bodies.px[i], w.bodies.py[i], w.bodies.pz[i])
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+/// Returns the world orientation quaternion of `body_index`.
+@inline
+pub fn PhysicsWorld3D.get_body_rot(w: PhysicsWorld3D, body_index: u32) -> math.Quat {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        math.Quat.from_xyzw(w.bodies.rx[i], w.bodies.ry[i], w.bodies.rz[i], w.bodies.rw[i])
+    } else {
+        math.Quat.IDENTITY
+    }
+}
+
+/// Returns the linear velocity of `body_index`.
+@inline
+pub fn PhysicsWorld3D.get_body_vel(w: PhysicsWorld3D, body_index: u32) -> math.Vec3 {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        math.Vec3.new(w.bodies.vx[i], w.bodies.vy[i], w.bodies.vz[i])
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+/// Returns the angular velocity of `body_index`.
+@inline
+pub fn PhysicsWorld3D.get_body_ang_vel(w: PhysicsWorld3D, body_index: u32) -> math.Vec3 {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        math.Vec3.new(w.bodies.wx[i], w.bodies.wy[i], w.bodies.wz[i])
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+/// Returns `true` if `body_index` is currently sleeping.
+@inline
+pub fn PhysicsWorld3D.is_sleeping(w: PhysicsWorld3D, body_index: u32) -> bool {
+    let i = body_index.to_u64()
+    i < w.bodies.len() && w.bodies.sleeping[i] != 0u8
+}
+
+/// Wakes `body_index` and resets its sleep timer.
+pub fn PhysicsWorld3D.wake_body(mut w: PhysicsWorld3D, body_index: u32) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() {
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+/// Accumulates a world-space force on a dynamic body and wakes it.
+pub fn PhysicsWorld3D.apply_force(mut w: PhysicsWorld3D, body_index: u32, force: math.Vec3) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && w.bodies.body_type[i] == 1u8 && vec3_is_finite(force) {
+        w.bodies.fx[i] = w.bodies.fx[i] + force.x
+        w.bodies.fy[i] = w.bodies.fy[i] + force.y
+        w.bodies.fz[i] = w.bodies.fz[i] + force.z
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+/// Accumulates a world-space torque on a dynamic body and wakes it.
+pub fn PhysicsWorld3D.apply_torque(mut w: PhysicsWorld3D, body_index: u32, torque: math.Vec3) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && w.bodies.body_type[i] == 1u8 && vec3_is_finite(torque) {
+        w.bodies.tx[i] = w.bodies.tx[i] + torque.x
+        w.bodies.ty[i] = w.bodies.ty[i] + torque.y
+        w.bodies.tz[i] = w.bodies.tz[i] + torque.z
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+/// Applies an instantaneous linear impulse to a dynamic body and wakes it.
+pub fn PhysicsWorld3D.apply_impulse(mut w: PhysicsWorld3D, body_index: u32, impulse: math.Vec3) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && w.bodies.inv_mass[i] > 0.0 && vec3_is_finite(impulse) {
+        let im = w.bodies.inv_mass[i]
+        w.bodies.vx[i] = w.bodies.vx[i] + impulse.x * im
+        w.bodies.vy[i] = w.bodies.vy[i] + impulse.y * im
+        w.bodies.vz[i] = w.bodies.vz[i] + impulse.z * im
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+/// Applies an instantaneous impulse at `world_point`, inducing linear and angular velocity deltas.
+pub fn PhysicsWorld3D.apply_impulse_at_point(
+    mut w: PhysicsWorld3D,
+    body_index: u32,
+    impulse: math.Vec3,
+    world_point: math.Vec3,
+) {
+    let i = body_index.to_u64()
+    if i < w.bodies.len() && w.bodies.inv_mass[i] > 0.0 && vec3_is_finite(impulse) && vec3_is_finite(world_point) {
+        let im = w.bodies.inv_mass[i]
+        w.bodies.vx[i] = w.bodies.vx[i] + impulse.x * im
+        w.bodies.vy[i] = w.bodies.vy[i] + impulse.y * im
+        w.bodies.vz[i] = w.bodies.vz[i] + impulse.z * im
+        let pos = math.Vec3.new(w.bodies.px[i], w.bodies.py[i], w.bodies.pz[i])
+        let rot = math.Quat.from_xyzw(w.bodies.rx[i], w.bodies.ry[i], w.bodies.rz[i], w.bodies.rw[i]).normalize_or_identity()
+        let inv_i = math.Vec3.new(w.bodies.inv_ix[i], w.bodies.inv_iy[i], w.bodies.inv_iz[i])
+        let dw = apply_inv_inertia_world(rot, inv_i, math.Vec3.cross(math.Vec3.sub(world_point, pos), impulse))
+        w.bodies.wx[i] = w.bodies.wx[i] + dw.x
+        w.bodies.wy[i] = w.bodies.wy[i] + dw.y
+        w.bodies.wz[i] = w.bodies.wz[i] + dw.z
+        w.bodies.sleeping[i] = 0u8
+        w.bodies.sleep_timer[i] = 0.0
+    }
+}
+
+priv fn sync_bvh_3d(mut w: PhysicsWorld3D, dt: f32) {
+    let n = w.bodies.len()
+    for i in 0..n {
+        if w.bodies.body_type[i] == 0u8 || w.bodies.sleeping[i] != 0u8 {
+            continue
+        }
+        let shape = w.shapes[w.bodies.shape_index[i].to_u64()]
+        match shape {
+            .Plane { .. } => {}
+            _ => {
+                let pos = math.Vec3.new(w.bodies.px[i], w.bodies.py[i], w.bodies.pz[i])
+                let rot = math.Quat.from_xyzw(w.bodies.rx[i], w.bodies.ry[i], w.bodies.rz[i], w.bodies.rw[i]).normalize_or_identity()
+                let disp = math.Vec3.new(w.bodies.vx[i] * dt, w.bodies.vy[i] * dt, w.bodies.vz[i] * dt)
+                let aabb = compute_shape_aabb_3d(shape, pos, rot, w.heightfields.view_of())
+                let _u = w.bvh.update(i.to_u32(), aabb, disp)
+            }
+        }
+    }
+}
+
+/// Advances the 3D physics world by fixed timestep `dt` (seconds).
+///
+/// Pipeline: SIMD integrate → BVH update → broadphase → narrowphase →
+/// warm-started PGS solve → BVH sync → sleep update → clear forces.
+/// Performs zero heap allocations when capacities are pre-reserved.
+pub fn PhysicsWorld3D.step(mut w: PhysicsWorld3D, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0 {
+        return
+    }
+    let step_dt = std.f32.min(dt, 0.1)
+    let n = w.bodies.len()
+
+    w.events.clear()
+    w.warm_cache.begin_step()
+
+    // 1. SIMD velocity & position integration.
+    integrate_3d_simd(mut w.bodies, w.gravity, step_dt)
+
+    // 2. Update BVH leaves for moved dynamic/kinematic bodies.
+    sync_bvh_3d(mut w, step_dt)
+
+    // 3. Broadphase candidate pairs (BVH + direct infinite planes).
+    w.bvh.query_pairs(mut w.pairs, mut w.bvh_stack)
+    for pi in 0..w.plane_bodies.len() {
+        let p_body = w.plane_bodies[pi]
+        for bi in 0..n {
+            if w.bodies.body_type[bi] == 0u8 {
+                continue
+            }
+            let b_idx = bi.to_u32()
+            let a = if b_idx < p_body { b_idx } else { p_body }
+            let b = if b_idx < p_body { p_body } else { b_idx }
+            if w.pairs.len() < w.manifold_cap {
+                w.pairs.push(BroadphasePair { a, b })
+            }
+        }
+    }
+
+    // 4. Narrowphase collision detection.
+    w.manifolds.clear()
+    let m_tmp = ContactManifold3D.empty()
+    for pair_i in 0..w.pairs.len() {
+        let pair = w.pairs[pair_i]
+        let ia = pair.a.to_u64()
+        let ib = pair.b.to_u64()
+        let ta = w.bodies.body_type[ia]
+        let tb = w.bodies.body_type[ib]
+        if ta == 0u8 && tb == 0u8 {
+            continue
+        }
+        let a_inactive = ta == 0u8 || w.bodies.sleeping[ia] != 0u8
+        let b_inactive = tb == 0u8 || w.bodies.sleeping[ib] != 0u8
+        if a_inactive && b_inactive {
+            continue
+        }
+        let sa = w.shapes[w.bodies.shape_index[ia].to_u64()]
+        let sb = w.shapes[w.bodies.shape_index[ib].to_u64()]
+        let pa = math.Vec3.new(w.bodies.px[ia], w.bodies.py[ia], w.bodies.pz[ia])
+        let pb = math.Vec3.new(w.bodies.px[ib], w.bodies.py[ib], w.bodies.pz[ib])
+        let ra = math.Quat.from_xyzw(w.bodies.rx[ia], w.bodies.ry[ia], w.bodies.rz[ia], w.bodies.rw[ia]).normalize_or_identity()
+        let rb = math.Quat.from_xyzw(w.bodies.rx[ib], w.bodies.ry[ib], w.bodies.rz[ib], w.bodies.rw[ib]).normalize_or_identity()
+
+        if collide_shapes_3d(pair.a, sa, pa, ra, pair.b, sb, pb, rb, w.heightfields.view_of(), mut m_tmp) {
+            // Wake sleeping dynamic bodies struck by an awake dynamic/kinematic body.
+            if ta == 1u8 && w.bodies.sleeping[ia] != 0u8 && tb != 0u8 && w.bodies.sleeping[ib] == 0u8 {
+                w.bodies.sleeping[ia] = 0u8
+                w.bodies.sleep_timer[ia] = 0.0
+            }
+            if tb == 1u8 && w.bodies.sleeping[ib] != 0u8 && ta != 0u8 && w.bodies.sleeping[ia] == 0u8 {
+                w.bodies.sleeping[ib] = 0u8
+                w.bodies.sleep_timer[ib] = 0.0
+            }
+            if w.manifolds.len() < w.manifold_cap {
+                w.manifolds.push(m_tmp)
+            }
+        }
+    }
+    w.last_contact_count = w.manifolds.len()
+
+    // 5. Warm-started sequential-impulse PGS solver.
+    solve_manifolds_3d(
+        mut w.bodies,
+        mut w.manifolds,
+        w.solver_config,
+        mut w.warm_cache,
+        step_dt,
+        mut w.events,
+        w.event_cap,
+    )
+
+    // 6. Sync BVH after positional correction.
+    sync_bvh_3d(mut w, 0.0)
+
+    // 7. Sleep state update.
+    if w.enable_sleeping {
+        let lin_sq = w.sleep_linear_thresh * w.sleep_linear_thresh
+        let ang_sq = w.sleep_angular_thresh * w.sleep_angular_thresh
+        for i in 0..n {
+            if w.bodies.body_type[i] != 1u8 || w.bodies.sleeping[i] != 0u8 {
+                continue
+            }
+            let v_sq = w.bodies.vx[i] * w.bodies.vx[i] + w.bodies.vy[i] * w.bodies.vy[i] + w.bodies.vz[i] * w.bodies.vz[i]
+            let w_sq = w.bodies.wx[i] * w.bodies.wx[i] + w.bodies.wy[i] * w.bodies.wy[i] + w.bodies.wz[i] * w.bodies.wz[i]
+            if v_sq < lin_sq && w_sq < ang_sq {
+                w.bodies.sleep_timer[i] = w.bodies.sleep_timer[i] + step_dt
+                if w.bodies.sleep_timer[i] >= w.sleep_time_thresh {
+                    w.bodies.vx[i] = 0.0
+                    w.bodies.vy[i] = 0.0
+                    w.bodies.vz[i] = 0.0
+                    w.bodies.wx[i] = 0.0
+                    w.bodies.wy[i] = 0.0
+                    w.bodies.wz[i] = 0.0
+                    w.bodies.sleeping[i] = 1u8
+                }
+            } else {
+                w.bodies.sleep_timer[i] = 0.0
+            }
+        }
+    }
+
+    // 8. Clear accumulated forces and torques.
+    for i in 0..n {
+        w.bodies.fx[i] = 0.0
+        w.bodies.fy[i] = 0.0
+        w.bodies.fz[i] = 0.0
+        w.bodies.tx[i] = 0.0
+        w.bodies.ty[i] = 0.0
+        w.bodies.tz[i] = 0.0
+    }
+}
+
+/// Copies all events from the last step into `out` and clears the internal event buffer.
+pub fn PhysicsWorld3D.drain_events(mut w: PhysicsWorld3D, mut out: Vec<CollisionEvent>) {
+    out.clear()
+    for i in 0..w.events.len() {
+        out.push(w.events[i])
+    }
+    w.events.clear()
+}
+
+/// Returns a zero-copy view of collision events emitted during the latest step.
+@inline
+pub fn PhysicsWorld3D.events_view(w: PhysicsWorld3D) -> [CollisionEvent] {
+    w.events.view_of()
+}
+
+/// Returns the number of active contact manifolds detected in the latest step.
+@inline
+pub fn PhysicsWorld3D.contact_count(w: PhysicsWorld3D) -> u64 {
+    w.last_contact_count
+}
+
+/// Returns the total number of rigid bodies in `w`.
+@inline
+pub fn PhysicsWorld3D.body_count(w: PhysicsWorld3D) -> u64 {
+    w.bodies.len()
+}
+
+/// Returns the number of collision events buffered from the latest step.
+@inline
+pub fn PhysicsWorld3D.event_count(w: PhysicsWorld3D) -> u64 {
+    w.events.len()
+}
