@@ -1,0 +1,14 @@
+/// Pure-Blood retained anchor/flex Game UI (.bui.json), 5x7 ASCII font atlas, and rebindable InputMap (Milestone 4).
+Package {
+    name: "blood_ui_game"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "blood_abi" }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

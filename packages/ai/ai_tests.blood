@@ -1,0 +1,509 @@
+/// Formal `pkg/verify` model checking & liveness proofs, unit tests,
+/// `@budget(max_heap_allocs: 0)` warm-path proofs, and 256-seed `verify.property`
+/// tests for `blood_ai`.
+namespace blood_ai
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn make_flat_heights(cols: u32, rows: u32, h: f32) -> Vec<f32> {
+    Vec.filled<f32>(cols.to_u64() * rows.to_u64(), h)
+}
+
+// ---------------------------------------------------------------------------
+// Formal `pkg/verify` Model Checking & Liveness for `AiFsmState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum AiFsmPred {
+    IsSafe,
+    IsActive,
+}
+
+@derive(Copy, Eq)
+priv enum AiFsmLaw {
+    Disengage,
+    FinishSearch,
+    FinishRecover,
+    ResetLaw,
+}
+
+@derive(Copy)
+priv struct AiFsmModel {}
+
+impl verify.Named<AiFsmEvent> for AiFsmModel {
+    fn action_name(_m: Self, a: AiFsmEvent) -> str {
+        match (a) {
+            .TimerExpired => "timer_expired",
+            .TargetSpotted => "target_spotted",
+            .InAttackRange => "in_attack_range",
+            .TargetLost => "target_lost",
+            .LowHealth => "low_health",
+            .Healed => "healed",
+            .SearchTimeout => "search_timeout",
+            .Reset => "reset",
+        }
+    }
+}
+
+impl verify.Model<AiFsmState, AiFsmEvent> for AiFsmModel {
+    fn init(_m: Self, mut out: Vec<AiFsmState>) {
+        out.push(.Idle)
+    }
+
+    fn actions(_m: Self, s: AiFsmState, mut out: Vec<AiFsmEvent>) {
+        let all = ai_fsm_all_events()
+        for i in 0u64..8u64 {
+            let ev = all[i]
+            if ai_fsm_step(s, ev) is .Some(_) {
+                out.push(ev)
+            }
+        }
+    }
+
+    fn step(_m: Self, s: AiFsmState, a: AiFsmEvent) -> Option<AiFsmState> {
+        ai_fsm_step(s, a)
+    }
+
+    fn check(_m: Self, s: AiFsmState, mut broken: Vec<verify.FailureId>) {
+        let enabled = ai_fsm_enabled_events(s)
+        if enabled.len() == 0u64 {
+            broken.push(verify.FailureId.invariant("ai_fsm", verify.FailureKind.Deadlock))
+        }
+    }
+}
+
+impl verify.Temporal<AiFsmState, AiFsmEvent, AiFsmPred, AiFsmLaw> for AiFsmModel {
+    fn law(_m: Self, a: AiFsmEvent) -> Option<AiFsmLaw> {
+        match (a) {
+            .TargetLost => .Some(.Disengage),
+            .SearchTimeout => .Some(.FinishSearch),
+            .Healed => .Some(.FinishRecover),
+            .Reset => .Some(.ResetLaw),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: AiFsmLaw) -> u8 {
+        match (law) {
+            .Disengage => 0u8,
+            .FinishSearch => 1u8,
+            .FinishRecover => 2u8,
+            .ResetLaw => 3u8,
+        }
+    }
+
+    fn holds(_m: Self, p: AiFsmPred, s: AiFsmState) -> bool {
+        match (p) {
+            .IsSafe => ai_fsm_is_safe(s),
+            .IsActive => !ai_fsm_is_safe(s),
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<AiFsmPred>>, mut fair: Vec<verify.Fairness<AiFsmLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: .IsSafe })
+        props.push(verify.Property.LeadsTo { trigger: .IsActive, response: .IsSafe })
+        fair.push(verify.Fairness.Weak { law: .Disengage })
+        fair.push(verify.Fairness.Strong { law: .FinishSearch })
+        fair.push(verify.Fairness.Strong { law: .FinishRecover })
+        fair.push(verify.Fairness.Weak { law: .ResetLaw })
+    }
+}
+
+test "formal verify: AiFsmModel explores all 8 states with zero deadlocks and proves fair recovery liveness" {
+    let model = AiFsmModel {}
+    let sp = verify.spec<AiFsmModel, AiFsmState, AiFsmEvent>(model)
+    let explored = sp.try_explore(.{ name: "ai_fsm", deadlock: true })
+    assert explored.space.states_len() == 8u64
+    assert explored.space.generated_edges() == 26u64
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } {
+        assert states == 8u64
+        assert edges == 26u64
+    } else {
+        assert false
+    }
+
+    // Confirm every canonical state matches an explored state and can return to safe Patrol/Idle.
+    let all_states = ai_fsm_all_states()
+    for i in 0u64..8u64 {
+        assert ai_fsm_enabled_events(all_states[i]).len() >= 1u64
+    }
+
+    // Proves []<>IsSafe AND IsActive ~> IsSafe under fairness (0 fair SCCs remain in !IsSafe).
+    let live = sp.try_liveness(explored.space.clone(), .{ name: "ai_fsm" })
+    if live is .Proved { stats: .Graph { states, edges, sccs, fair, .. } } {
+        assert states == 8u64
+        assert edges == 26u64
+        assert sccs >= 1u64
+        assert fair == 0u64
+    } else {
+        assert false
+    }
+    sp.liveness(explored.space.clone(), .{ name: "ai_fsm" })
+
+    // Non-vacuity check: without fairness, combat can starve recovery forever.
+    let unfair_props: Vec<verify.Property<AiFsmPred>> = [
+        verify.Property.AlwaysEventually { pred: .IsSafe },
+    ]
+    let unfair_laws: Vec<verify.Fairness<AiFsmLaw>> = []
+    let unfair = sp.try_liveness_of(explored.space, unfair_props, unfair_laws, .{ name: "ai_fsm_unfair" })
+    assert unfair is .Violated { .. }
+}
+
+// ---------------------------------------------------------------------------
+// NavMesh Baking, A*, Funnel Smoothing & Debug Line Extraction Unit Tests
+// ---------------------------------------------------------------------------
+
+test "navmesh bakes slope, step height, height band, and obstacle margin accurately" {
+    let cols = 9u32
+    let rows = 9u32
+    let h = make_flat_heights(cols, rows, 0.0)
+    // Steep ridge wall in middle column x = 4, rows 2..=6.
+    for r in 2u32..=6u32 {
+        h[r.to_u64() * cols.to_u64() + 4u64] = 4.0
+    }
+    let cfg = NavBakeConfig.default()
+    let nav = bake_navmesh(h.view_of(), cols, rows, 1.0, -4.0, -4.0, cfg)
+    assert nav.walkable_count < cols * rows
+    assert !nav.is_walkable(4u32, 4u32)
+    assert nav.is_walkable(1u32, 4u32)
+    assert nav.is_walkable(2u32, 4u32)
+    assert nav.is_walkable(6u32, 4u32)
+    assert nav.is_walkable(7u32, 4u32)
+    assert nav.is_walkable(4u32, 0u32)
+
+    // Obstacle margin 1 dilates around the ridge wall and its steep apron.
+    let cfg_margin = NavBakeConfig {
+        max_slope_deg: 38.0,
+        max_step_height: 0.75,
+        obstacle_margin: 1u32,
+        min_height: -100.0,
+        max_height: 100.0,
+    }
+    let nav_m = bake_navmesh(h.view_of(), cols, rows, 1.0, -4.0, -4.0, cfg_margin)
+    assert nav_m.walkable_count < nav.walkable_count
+    assert !nav_m.is_walkable(2u32, 4u32)
+    assert !nav_m.is_walkable(6u32, 4u32)
+}
+
+test "navmesh A* routes around wall, funnel-smooths flat lines, and detects unreachable islands" {
+    // 1. Flat open field string-pulls cleanly down to 2 waypoints.
+    let flat = make_flat_heights(10u32, 10u32, 1.25)
+    let nav_flat = bake_navmesh(flat.view_of(), 10u32, 10u32, 1.0, 0.0, 0.0, NavBakeConfig.default())
+    let .Some(p_flat) = find_path(nav_flat, math.Vec3.new(0.0, 0.0, 0.0), math.Vec3.new(9.0, 0.0, 9.0)) else {
+        assert false
+        return
+    }
+    assert p_flat.len() == 2u64
+    assert approx_eq(p_flat[0u64].y, 1.25, 0.001)
+    assert approx_eq(p_flat[1u64].y, 1.25, 0.001)
+
+    // 2. Wall dividing left/right with gap at z = 0 routes cleanly around the barrier.
+    let walled = make_flat_heights(9u32, 9u32, 0.0)
+    for r in 2u32..9u32 {
+        walled[r.to_u64() * 9u64 + 4u64] = 5.0
+    }
+    let nav_w = bake_navmesh(walled.view_of(), 9u32, 9u32, 1.0, 0.0, 0.0, NavBakeConfig.default())
+    let .Some(p_wall) = find_path(nav_w, math.Vec3.new(1.0, 0.0, 7.0), math.Vec3.new(7.0, 0.0, 7.0)) else {
+        assert false
+        return
+    }
+    assert p_wall.len() >= 3u64
+    for i in 0u64..(p_wall.len() - 1u64) {
+        let a = p_wall[i]
+        let b = p_wall[i + 1u64]
+        assert has_line_of_sight(nav_w, a.x, a.z, b.x, b.z)
+    }
+
+    // 3. Full wall sealing grid creates two unreachable islands -> None.
+    let split = make_flat_heights(9u32, 9u32, 0.0)
+    for r in 0u32..9u32 {
+        split[r.to_u64() * 9u64 + 4u64] = 5.0
+    }
+    let nav_s = bake_navmesh(split.view_of(), 9u32, 9u32, 1.0, 0.0, 0.0, NavBakeConfig.default())
+    assert find_path(nav_s, math.Vec3.new(1.0, 0.0, 4.0), math.Vec3.new(7.0, 0.0, 4.0)) is .None
+}
+
+test "extract_debug_lines emits cyan nav edges, gold path segments, and caps dense grids" {
+    let flat = make_flat_heights(8u32, 8u32, 2.0)
+    let nav = bake_navmesh(flat.view_of(), 8u32, 8u32, 1.0, 0.0, 0.0, NavBakeConfig.default())
+    let path: [math.Vec3; 2] = [math.Vec3.new(0.0, 2.0, 0.0), math.Vec3.new(5.0, 2.0, 0.0)]
+    let lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(256u64)
+    extract_debug_lines(nav, path, mut lines)
+
+    let nav_count = 0u64
+    let path_count = 0u64
+    for ln in lines {
+        if ln.flags == 0u32 {
+            nav_count = nav_count + 1u64
+            assert approx_eq(ln.y0, 2.12, 0.001)
+            assert approx_eq(ln.width, 1.0, 0.001)
+        } else if ln.flags == 1u32 {
+            path_count = path_count + 1u64
+            assert approx_eq(ln.y0, 2.30, 0.001)
+            assert approx_eq(ln.width, 2.5, 0.001)
+        } else {
+            assert false
+        }
+    }
+    assert nav_count > 0u64
+    assert path_count == 5u64
+
+    // Dense 64x64 grid is cleanly capped <= 2048 lines.
+    let big_h = make_flat_heights(64u32, 64u32, 0.0)
+    let big_nav = bake_navmesh(big_h.view_of(), 64u32, 64u32, 1.0, 0.0, 0.0, NavBakeConfig.default())
+    let big_lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(2048u64)
+    extract_debug_lines(big_nav, path, mut big_lines)
+    assert big_lines.len() <= 2048u64
+    assert big_lines.len() > 200u64
+}
+
+// ---------------------------------------------------------------------------
+// CrowdSim & BehaviorTree Unit Tests
+// ---------------------------------------------------------------------------
+
+test "crowd head-on agents avoid overlap, pass smoothly, and follow shared paths" {
+    let flat = make_flat_heights(21u32, 21u32, 0.5)
+    let sim = CrowdSim.new(8u64)
+    let a = sim.add_agent(math.Vec3.new(-4.0, 0.5, 0.0), 4.0, 0.0, 0.5, 3.0)
+    let b = sim.add_agent(math.Vec3.new(4.0, 0.5, 0.0), -4.0, 0.0, 0.5, 3.0)
+
+    let min_dist = 999.0
+    for _step in 0u32..240u32 {
+        sim.step(1.0 / 60.0, flat.view_of(), 21u32, 21u32, 1.0, -10.0, -10.0)
+        let pa = sim.agent_pos(a)
+        let pb = sim.agent_pos(b)
+        assert approx_eq(pa.y, 0.5, 0.001)
+        assert approx_eq(pb.y, 0.5, 0.001)
+        let dx = pb.x - pa.x
+        let dz = pb.z - pa.z
+        let d = std.f32.sqrt(dx * dx + dz * dz)
+        if d < min_dist {
+            min_dist = d
+        }
+        let va = sim.agent_vel(a)
+        let vb = sim.agent_vel(b)
+        assert va.is_finite() && va.length() <= 3.001
+        assert vb.is_finite() && vb.length() <= 3.001
+    }
+    assert min_dist >= 0.99
+    assert sim.agent_pos(a).x > 3.2
+    assert sim.agent_pos(b).x < -3.2
+
+    // Shared path progression check.
+    let shared: [math.Vec3; 2] = [math.Vec3.new(0.0, 0.5, 2.0), math.Vec3.new(0.0, 0.5, 6.0)]
+    sim.set_shared_path(shared)
+    for _step in 0u32..240u32 {
+        sim.step(1.0 / 60.0, flat.view_of(), 21u32, 21u32, 1.0, -10.0, -10.0)
+    }
+    assert sim.agent_pos(a).z > 4.0
+}
+
+test "behavior tree composites, decorators, wait timer, and guard patrol preset" {
+    // Wait + Repeater(2) returns Running -> Running -> Running -> Success.
+    let t_rep = BehaviorTree.new()
+    let wait_n = t_rep.add_leaf(.Wait, 0u32, 0.2, 0u32)
+    let rep_n = t_rep.add_decorator(.Repeater, wait_n, 2u32)
+    t_rep.set_root(rep_n)
+    let run_rep = BtRunner.new()
+    let bb = BtBlackboard.new()
+    assert run_rep.tick(t_rep, mut bb, 0.1) is .Running
+    assert run_rep.tick(t_rep, mut bb, 0.1) is .Running
+    assert run_rep.tick(t_rep, mut bb, 0.1) is .Running
+    assert run_rep.tick(t_rep, mut bb, 0.1) is .Success
+
+    // Parallel require-all (count=0) vs require-any (count=1).
+    let t_par = BehaviorTree.new()
+    let c_ok = t_par.add_leaf(.CheckBool, 0u32, 0.0, 0u32)
+    let c_gt = t_par.add_leaf(.CheckFloatGt, 0u32, 5.0, 0u32)
+    let par_kids: [u32; 2] = [c_ok, c_gt]
+    let p_all = t_par.add_composite(.Parallel, par_kids, 0u32)
+    t_par.set_root(p_all)
+    let run_par = BtRunner.new()
+    bb.set_bool(0u32, true)
+    bb.set_float(0u32, 2.0)
+    assert run_par.tick(t_par, mut bb, 0.016) is .Failure
+    bb.set_float(0u32, 6.0)
+    assert run_par.tick(t_par, mut bb, 0.016) is .Success
+
+    let t_any = BehaviorTree.new()
+    let a_ok = t_any.add_leaf(.CheckBool, 0u32, 0.0, 0u32)
+    let a_gt = t_any.add_leaf(.CheckFloatGt, 0u32, 5.0, 0u32)
+    let any_kids: [u32; 2] = [a_ok, a_gt]
+    let p_any = t_any.add_composite(.Parallel, any_kids, 1u32)
+    t_any.set_root(p_any)
+    let run_any = BtRunner.new()
+    bb.set_float(0u32, 2.0)
+    assert run_any.tick(t_any, mut bb, 0.016) is .Success
+
+    // Guard patrol preset covers Patrol, Chase, Attack, and Flee priorities.
+    let guard = build_guard_patrol_bt()
+    let runner = BtRunner.new()
+    let gbb = BtBlackboard.new()
+    assert runner.tick(guard, mut gbb, 0.1) is .Success
+    assert runner.last_action == BT_ACTION_PATROL
+    assert approx_eq(gbb.get_float(BB_FLOAT_PATROL_PROGRESS), 0.1, 0.001)
+
+    gbb.set_bool(BB_BOOL_TARGET_VISIBLE, true)
+    assert runner.tick(guard, mut gbb, 0.016) is .Success
+    assert runner.last_action == BT_ACTION_CHASE
+    assert approx_eq(gbb.get_float(BB_FLOAT_ALERT_LEVEL), 1.0, 0.001)
+
+    gbb.set_bool(BB_BOOL_IN_ATTACK_RANGE, true)
+    assert runner.tick(guard, mut gbb, 0.016) is .Success
+    assert runner.last_action == BT_ACTION_ATTACK
+
+    gbb.set_bool(BB_BOOL_LOW_HEALTH, true)
+    assert runner.tick(guard, mut gbb, 0.016) is .Success
+    assert runner.last_action == BT_ACTION_FLEE
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn run_crowd_step_budget(mut sim: CrowdSim, heights: [f32]) {
+    for _ in 0u32..16u32 {
+        sim.step(1.0 / 60.0, heights, 16u32, 16u32, 1.0, -8.0, -8.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_bt_tick_budget(mut runner: BtRunner, tree: BehaviorTree, mut bb: BtBlackboard) {
+    for _ in 0u32..64u32 {
+        let _st = runner.tick(tree, mut bb, 1.0 / 60.0)
+    }
+}
+
+test "zero-allocation hot path: warm CrowdSim.step (16 agents)" {
+    let heights = make_flat_heights(16u32, 16u32, 0.25)
+    let sim = CrowdSim.new(16u64)
+    for i in 0u32..16u32 {
+        let row = i / 4u32
+        let col = i % 4u32
+        let px = -5.0 + col.to_f32() * 3.0
+        let pz = -5.0 + row.to_f32() * 3.0
+        let _id = sim.add_agent(math.Vec3.new(px, 0.25, pz), -px, -pz, 0.45, 2.5)
+    }
+    // Warm once before enforcing zero-allocation budget.
+    sim.step(1.0 / 60.0, heights.view_of(), 16u32, 16u32, 1.0, -8.0, -8.0)
+    run_crowd_step_budget(mut sim, heights.view_of())
+    assert sim.agent_count() == 16u64
+}
+
+test "zero-allocation hot path: warm BtRunner.tick" {
+    let tree = build_guard_patrol_bt()
+    let runner = BtRunner.new()
+    let bb = BtBlackboard.new()
+    bb.set_bool(BB_BOOL_TARGET_VISIBLE, true)
+    let _warm = runner.tick(tree, mut bb, 1.0 / 60.0)
+    run_bt_tick_budget(mut runner, tree, mut bb)
+    assert runner.ticks == 65u32
+}
+
+// ---------------------------------------------------------------------------
+// 256-seed `verify.property` Tests
+// ---------------------------------------------------------------------------
+
+test "property: navmesh A* and funnel smoothing preserve walkability, finiteness, and continuity" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "navmesh_walkability_continuity") { mut t =>
+        let cols = 10u32
+        let rows = 10u32
+        let h = Vec.with_capacity<f32>(100u64)
+        for i in 0u64..100u64 {
+            let bump = t.uint_span(0u64, 100u64)
+            let val = if bump < 15u64 {
+                3.5
+            } else {
+                (t.uint_span(0u64, 60u64).to_f32() - 30.0) * 0.008
+            }
+            h.push(val)
+        }
+        let nav = bake_navmesh(h.view_of(), cols, rows, 1.0, -4.5, -4.5, NavBakeConfig.default())
+        if nav.walkable_count == 0u32 {
+            return true
+        }
+        let sx = -4.5 + t.uint_span(0u64, 9u64).to_f32()
+        let sz = -4.5 + t.uint_span(0u64, 9u64).to_f32()
+        let gx = -4.5 + t.uint_span(0u64, 9u64).to_f32()
+        let gz = -4.5 + t.uint_span(0u64, 9u64).to_f32()
+        match (find_path(nav, math.Vec3.new(sx, 0.0, sz), math.Vec3.new(gx, 0.0, gz))) {
+            .None => true,
+            .Some(path) => {
+                if path.len() == 0u64 {
+                    return false
+                }
+                for i in 0u64..path.len() {
+                    let wp = path[i]
+                    if !wp.is_finite() {
+                        return false
+                    }
+                    if wp.x < -4.501 || wp.x > 4.501 || wp.z < -4.501 || wp.z > 4.501 {
+                        return false
+                    }
+                    let expected_y = nav.sample_height(wp.x, wp.z)
+                    if !approx_eq(wp.y, expected_y, 0.005) {
+                        return false
+                    }
+                    if i + 1u64 < path.len() {
+                        let nxt = path[i + 1u64]
+                        if !has_line_of_sight(nav, wp.x, wp.z, nxt.x, nxt.z) {
+                            return false
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+test "property: crowd velocities stay finite and bounded while agents maintain separation" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "crowd_velocity_and_separation") { mut t =>
+        let heights = make_flat_heights(20u32, 20u32, 0.0)
+        let count = t.uint_span(2u64, 8u64)
+        let sim = CrowdSim.new(count)
+        for _i in 0u64..count {
+            let px = (t.uint_span(0u64, 120u64).to_f32() - 60.0) * 0.1
+            let pz = (t.uint_span(0u64, 120u64).to_f32() - 60.0) * 0.1
+            let gx = (t.uint_span(0u64, 120u64).to_f32() - 60.0) * 0.1
+            let gz = (t.uint_span(0u64, 120u64).to_f32() - 60.0) * 0.1
+            let radius = 0.25 + t.uint_span(0u64, 30u64).to_f32() * 0.01
+            let max_spd = 1.0 + t.uint_span(0u64, 30u64).to_f32() * 0.1
+            let _id = sim.add_agent(math.Vec3.new(px, 0.0, pz), gx, gz, radius, max_spd)
+        }
+        let dt = 0.01 + t.uint_span(0u64, 4u64).to_f32() * 0.01
+        for _s in 0u32..16u32 {
+            sim.step(dt, heights.view_of(), 20u32, 20u32, 1.0, -9.5, -9.5)
+            for i in 0u64..count {
+                let p = sim.agent_pos(i.to_u32())
+                let v = sim.agent_vel(i.to_u32())
+                let ms = sim.agent_max_speed(i.to_u32())
+                if !p.is_finite() || !v.is_finite() {
+                    return false
+                }
+                if v.length() > ms + 0.002 {
+                    return false
+                }
+            }
+        }
+        for i in 0u64..count {
+            let pi = sim.agent_pos(i.to_u32())
+            let ri = sim.agent_radius(i.to_u32())
+            for j in (i + 1u64)..count {
+                let pj = sim.agent_pos(j.to_u32())
+                let rj = sim.agent_radius(j.to_u32())
+                let dx = pj.x - pi.x
+                let dz = pj.z - pi.z
+                let dist = std.f32.sqrt(dx * dx + dz * dz)
+                if dist < (ri + rj) - 0.03 {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}

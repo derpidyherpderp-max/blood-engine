@@ -8,7 +8,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 | **M1** | **Complete** | `@derive(std.SoA)` Archetype ECS, hierarchical Scene Tree, Assets, reverse-Z non-stalling DX12 upgrade, Core Studio |
 | **M2** | **Complete** | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
 | **M3** | **Complete** | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
-| **M4** | Planned | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
+| **M4** | **Complete** | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
 | **M5** | Planned | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
 | **M6** | Planned | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited WAN security, STUN/Relay) & model-checked Live Co-Dev |
 | **M7** | Planned | Blood Hub launcher, 4 Genre Starter Kits, Extension SDK, Automated Visual Regression CI, Offline Docs Portal |
@@ -42,11 +42,11 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] `packages/script/` & `packages/plugin_sample/`: Blueprints AST + register bytecode VM (`@budget(max_heap_allocs: 0)` & `@budget(max_steps: 500_000)`), sandboxed `pkg/lua` 5.1 host (deterministic seed, zero unaudited crypto), hot-reloadable native Blood `cdylib`/`dylib` (`--state-type` `blood.hot_state_abi.v3`, 32 B `"BPLG"` CRC32 snapshot codec, `PLUGIN_OK`)
 - [x] Studio & DX12/Linux M3 upgrades: 14 C / 7 HLSL structs, 17 `extern "C"` entry points, `uv_scale=6.0` terrazzo tiling, DX12 2-pass Deferred G-Buffer MRT & deferred SRV retirement, 12 balanced ImGui dock panels (incl. Shader/Material Graph, Sequencer, Tilemap Painter, Blueprints, Script Editor, Audio Mixer & Bus DSP Rack, Plugins), Linux M3 DSP/Telemetry HUD overlay, 7/7 `scripts/audit.sh` green (93 Windows IR shards)
 
-### M4 — Open-World Terrain, GPU FX, NavMesh/AI & Retained UI *(Planned)*
-- [ ] `packages/world/`: heightmap/splatmap + erosion (`pkg/noise`), Surface Nets voxels, splines, instanced foliage, async World Partition, GPU compute particles
-- [ ] `packages/ai/`: heightfield NavMesh baker (`pkg/graph` A* + funnel), crowd avoidance, BT + FSM (`pkg/verify` model-checked)
-- [ ] `packages/ui_game/`: anchor/flex Retained HUD (`.bui.json`), font atlas, rebindable `InputMap`
-- [ ] Studio dock tabs: Terrain & World, Blood FX, AI & NavMesh, UI Designer, Input Map
+### M4 — Open-World Terrain, GPU FX, NavMesh/AI & Retained UI *(Complete)*
+- [x] `packages/world/`: `49×49` heightmap + 4-layer biome splatmap (`pkg/noise`), deterministic hydraulic & thermal erosion, 32-step Undo/Redo, Surface Nets 3D SDF cave arch & CSG, Catmull-Rom road carving, `@derive(std.SoA)` wind-sway foliage, `std.tasks` async World Partition (`Tasks.Deterministic`), `std.simd.f32x4` Blood FX particles (2 `@budget(max_heap_allocs: 0)` proofs + 2× 256-seed properties)
+- [x] `packages/ai/`: heightfield NavMesh baker (`pkg/graph` `CsrDiGraph.astar_u64` + 2D LOS string-pulling smoothing + debug lines), `@derive(std.SoA)` pairwise RVO crowd avoidance, zero-alloc Behavior Tree, 8-state AI FSM formally model-checked & liveness-proved via `pkg/verify` (`8` states, `26` edges, `0` deadlocks, `fair: 0`)
+- [x] `packages/ui_game/`: anchor/flex Retained Game UI (`.bui.json`), pure-Blood 95-glyph 128×64 ASCII bitmap font atlas, rebindable `InputMap` with conflict detection (`2` `@budget(max_heap_allocs: 0)` proofs + 2× 256-seed properties)
+- [x] Studio & DX12/Linux M4 upgrades: 18 C / 9 HLSL structs, 18 `extern "C"` entry points (`gfx_submit_world_overlays`), HLSL `cs_5_0` compute particle shader, reverse-Z line & additive billboard PSOs, DX12 `PendingWorldUiEdits` write-back + 5-brush `Splat (4)`, 17 balanced ImGui dock panels (incl. Terrain & World, Blood FX, AI & NavMesh, UI Designer, Input Map), Linux M4 overlays & HUD, 7/7 `scripts/audit.sh` green (`100` Windows IR shards)
 
 ### M5 — `.bpak` VFS, Live Flamegraph Profiler & Multi-Platform Exporter *(Planned)*
 - [ ] `packages/pak/`: `.bpak` compressed VFS (`pkg/lz4`, `std.compress.zstd`, Store, CRC32, `mmap_ro`)

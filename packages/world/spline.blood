@@ -1,0 +1,211 @@
+/// Uniform Catmull-Rom road spline evaluation, polyline sampling, and terrain roadbed carving.
+namespace blood_world
+
+/// Piecewise cubic Catmull-Rom road spline defined by world-space control points.
+pub struct SplineRoad {
+    pub points: Vec<math.Vec3>,
+}
+
+/// Wraps a sequence of control points into a [[SplineRoad]].
+pub fn SplineRoad.new(move points: Vec<math.Vec3>) -> SplineRoad {
+    SplineRoad { points }
+}
+
+/// Number of control points defining the road spline.
+pub fn SplineRoad.len(r: SplineRoad) -> u64 {
+    r.points.len()
+}
+
+priv fn get_clamped_pt(pts: [math.Vec3], idx: i64) -> math.Vec3 {
+    let n = pts.len().to_i64()
+    if n <= 0 {
+        return math.Vec3.ZERO
+    }
+    if idx < 0 {
+        if n >= 2 {
+            pts[0].add(pts[0].sub(pts[1]))
+        } else {
+            pts[0]
+        }
+    } else if idx >= n {
+        if n >= 2 {
+            let last = pts[pts.len() - 1u64]
+            let prev = pts[pts.len() - 2u64]
+            last.add(last.sub(prev))
+        } else {
+            pts[pts.len() - 1u64]
+        }
+    } else {
+        pts[idx.to_u64()]
+    }
+}
+
+priv fn catmull_rom_pos(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, u: f32) -> math.Vec3 {
+    let u2 = u * u
+    let u3 = u2 * u
+    let c0 = p1.scale(2.0f32)
+    let c1 = p2.sub(p0).scale(u)
+    let c2 = p0.scale(2.0f32).sub(p1.scale(5.0f32)).add(p2.scale(4.0f32)).sub(p3).scale(u2)
+    let c3 = p1.scale(3.0f32).sub(p0).sub(p2.scale(3.0f32)).add(p3).scale(u3)
+    c0.add(c1).add(c2).add(c3).scale(0.5f32)
+}
+
+priv fn catmull_rom_deriv(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, u: f32) -> math.Vec3 {
+    let u2 = u * u
+    let c1 = p2.sub(p0)
+    let c2 = p0.scale(2.0f32).sub(p1.scale(5.0f32)).add(p2.scale(4.0f32)).sub(p3).scale(2.0f32 * u)
+    let c3 = p1.scale(3.0f32).sub(p0).sub(p2.scale(3.0f32)).add(p3).scale(3.0f32 * u2)
+    c1.add(c2).add(c3).scale(0.5f32)
+}
+
+/// Evaluates position along the Catmull-Rom road spline for normalized parameter `t in [0, 1]`.
+pub fn SplineRoad.eval_pos(r: SplineRoad, t: f32) -> math.Vec3 {
+    let n = r.points.len()
+    if n == 0u64 {
+        return math.Vec3.ZERO
+    }
+    if n == 1u64 {
+        return r.points[0]
+    }
+    let tc = if std.f32.is_finite(t) { std.f32.clamp(t, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let seg_count = n - 1u64
+    let scaled = tc * seg_count.to_f32()
+    let seg_raw = std.f32.floor(scaled).to_u64()
+    let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
+    let u = std.f32.clamp(scaled - seg.to_f32(), 0.0f32, 1.0f32)
+    let si = seg.to_i64()
+
+    let p0 = get_clamped_pt(r.points.view_of(), si - 1)
+    let p1 = get_clamped_pt(r.points.view_of(), si)
+    let p2 = get_clamped_pt(r.points.view_of(), si + 1)
+    let p3 = get_clamped_pt(r.points.view_of(), si + 2)
+    catmull_rom_pos(p0, p1, p2, p3, u)
+}
+
+/// Evaluates unit forward tangent along the road spline for normalized parameter `t in [0, 1]`.
+pub fn SplineRoad.eval_tangent(r: SplineRoad, t: f32) -> math.Vec3 {
+    let n = r.points.len()
+    if n < 2u64 {
+        return math.Vec3.Z
+    }
+    let tc = if std.f32.is_finite(t) { std.f32.clamp(t, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let seg_count = n - 1u64
+    let scaled = tc * seg_count.to_f32()
+    let seg_raw = std.f32.floor(scaled).to_u64()
+    let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
+    let u = std.f32.clamp(scaled - seg.to_f32(), 0.0f32, 1.0f32)
+    let si = seg.to_i64()
+
+    let p0 = get_clamped_pt(r.points.view_of(), si - 1)
+    let p1 = get_clamped_pt(r.points.view_of(), si)
+    let p2 = get_clamped_pt(r.points.view_of(), si + 1)
+    let p3 = get_clamped_pt(r.points.view_of(), si + 2)
+    match catmull_rom_deriv(p0, p1, p2, p3, u).try_normalize() {
+        .Some(tan) => tan,
+        .None => math.Vec3.Z,
+    }
+}
+
+/// Uniformly samples `steps + 1` world-space points along the road spline.
+pub fn SplineRoad.sample_polyline(r: SplineRoad, steps: u32) -> Vec<math.Vec3> {
+    let st = if steps < 1u32 { 1u32 } else if steps > 1024u32 { 1024u32 } else { steps }
+    let out: Vec<math.Vec3> = Vec.with_capacity(st.to_u64() + 1u64)
+    let inv = 1.0f32 / st.to_f32()
+    for i in 0u32..(st + 1u32) {
+        out.push(r.eval_pos(i.to_f32() * inv))
+    }
+    out
+}
+
+/// Levels the terrain smoothly beneath the road spline and paints splat channel `3` (`road`),
+/// keeping all splat channels normalized to sum `1.0`.
+pub fn SplineRoad.carve_into_terrain(
+    r: SplineRoad,
+    mut t: TerrainChunk,
+    half_width: f32,
+    blend_width: f32,
+) {
+    if r.points.len() < 2u64 || t.res < 2u32 {
+        return
+    }
+    let hw = if std.f32.is_finite(half_width) && half_width > 0.05f32 { half_width } else { 1.5f32 }
+    let bw = if std.f32.is_finite(blend_width) && blend_width > 0.05f32 { blend_width } else { 2.5f32 }
+    let outer = hw + bw
+    let outer_sq = outer * outer
+
+    let poly = r.sample_polyline(96u32)
+    let cell = t.cell_size()
+
+    for gz in 0u32..t.res {
+        let wz = t.origin_z + gz.to_f32() * cell
+        for gx in 0u32..t.res {
+            let wx = t.origin_x + gx.to_f32() * cell
+            let best_dist_sq = outer_sq + 1.0f32
+            let best_y = 0.0f32
+
+            for i in 0u64..(poly.len() - 1u64) {
+                let a = poly[i]
+                let b = poly[i + 1u64]
+                let abx = b.x - a.x
+                let abz = b.z - a.z
+                let ab_len_sq = abx * abx + abz * abz
+                let proj_t = if ab_len_sq > 0.000001f32 {
+                    std.f32.clamp(((wx - a.x) * abx + (wz - a.z) * abz) / ab_len_sq, 0.0f32, 1.0f32)
+                } else {
+                    0.0f32
+                }
+                let px = a.x + abx * proj_t
+                let pz = a.z + abz * proj_t
+                let dx = wx - px
+                let dz = wz - pz
+                let d_sq = dx * dx + dz * dz
+                if d_sq < best_dist_sq {
+                    best_dist_sq = d_sq
+                    best_y = a.y + (b.y - a.y) * proj_t
+                }
+            }
+
+            if best_dist_sq <= outer_sq {
+                let dist = std.f32.sqrt(best_dist_sq)
+                let w = if dist <= hw {
+                    1.0f32
+                } else {
+                    1.0f32 - std.f32.smoothstep(hw, outer, dist)
+                }
+                let idx = t.idx(gx, gz)
+                let cur_h = t.heights[idx]
+                let next_h = cur_h + (best_y - cur_h) * w
+                t.heights[idx] = if std.f32.is_finite(next_h) {
+                    std.f32.clamp(next_h, -500.0f32, 500.0f32)
+                } else {
+                    cur_h
+                }
+
+                // Paint road splat channel 3 while scaling remaining biome channels cleanly.
+                let s = t.splats[idx]
+                let road_target = std.f32.max(s[3], std.f32.clamp(w * 0.94f32, 0.0f32, 0.94f32))
+                let prev_bio = s[0] + s[1] + s[2]
+                let rem = 1.0f32 - road_target
+                if prev_bio > 0.00001f32 {
+                    let k = rem / prev_bio
+                    t.splats[idx] = normalize_splat([s[0] * k, s[1] * k, s[2] * k, road_target])
+                } else {
+                    t.splats[idx] = normalize_splat([rem, 0.0f32, 0.0f32, road_target])
+                }
+            }
+        }
+    }
+}
+
+/// Returns a sweeping cobblestone S-curve road traversing the showcase valley floor.
+pub fn build_showcase_valley_road() -> SplineRoad {
+    let pts: Vec<math.Vec3> = Vec.with_capacity(7u64)
+    pts.push(math.Vec3.new(-3.2f32, 0.75f32, 22.0f32))
+    pts.push(math.Vec3.new(-1.8f32, 0.60f32, 13.5f32))
+    pts.push(math.Vec3.new(2.2f32, 0.55f32, 5.5f32))
+    pts.push(math.Vec3.new(0.4f32, 0.65f32, -2.5f32))
+    pts.push(math.Vec3.new(-2.8f32, 0.85f32, -11.0f32))
+    pts.push(math.Vec3.new(0.6f32, 1.10f32, -18.5f32))
+    pts.push(math.Vec3.new(3.0f32, 1.45f32, -24.5f32))
+    SplineRoad.new(move pts)
+}

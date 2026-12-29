@@ -1,0 +1,457 @@
+/// 3D signed-distance-field voxel volume with CSG operations and Surface Nets dual-vertex
+/// mesh extraction for caves, arches, overhangs, and destructible terrain props.
+namespace blood_world
+
+/// Dense 3D SDF volume (`sdf < 0` inside solid, `sdf > 0` outside air).
+pub struct VoxelVolume {
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub voxel_size: f32,
+    pub origin: math.Vec3,
+    pub sdf: Vec<f32>,
+}
+
+/// Constructive solid geometry blend operation for modifying a [[VoxelVolume]].
+@derive(Copy, Eq, Show)
+pub enum CsgOp {
+    Add,
+    Subtract,
+    SmoothAdd,
+    SmoothSubtract,
+}
+
+priv fn clamp_dim(d: u32) -> u32 {
+    if d < 3u32 { 3u32 } else if d > 96u32 { 96u32 } else { d }
+}
+
+/// Allocates a `nx × ny × nz` voxel SDF volume filled with `fill_value`.
+pub fn VoxelVolume.new(
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    voxel_size: f32,
+    origin: math.Vec3,
+    fill_value: f32,
+) -> VoxelVolume {
+    let sx = clamp_dim(nx)
+    let sy = clamp_dim(ny)
+    let sz = clamp_dim(nz)
+    let vs = if std.f32.is_finite(voxel_size) && voxel_size > 0.01f32 { voxel_size } else { 0.5f32 }
+    let fv = if std.f32.is_finite(fill_value) { fill_value } else { 10.0f32 }
+    let total = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    let sdf: Vec<f32> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        sdf.push(fv)
+    }
+    VoxelVolume { nx: sx, ny: sy, nz: sz, voxel_size: vs, origin, sdf }
+}
+
+/// Flat array index for integer voxel coordinates `(x, y, z)`.
+pub fn VoxelVolume.idx(v: VoxelVolume, x: u32, y: u32, z: u32) -> u64 {
+    (z.to_u64() * v.ny.to_u64() + y.to_u64()) * v.nx.to_u64() + x.to_u64()
+}
+
+/// World-space position of voxel grid sample `(x, y, z)`.
+pub fn VoxelVolume.cell_pos(v: VoxelVolume, x: u32, y: u32, z: u32) -> math.Vec3 {
+    math.Vec3.new(
+        v.origin.x + x.to_f32() * v.voxel_size,
+        v.origin.y + y.to_f32() * v.voxel_size,
+        v.origin.z + z.to_f32() * v.voxel_size,
+    )
+}
+
+priv fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let kk = std.f32.max(0.001f32, k)
+    let h = std.f32.clamp(0.5f32 + 0.5f32 * (b - a) / kk, 0.0f32, 1.0f32)
+    b * (1.0f32 - h) + a * h - kk * h * (1.0f32 - h)
+}
+
+priv fn csg_combine(old_d: f32, new_d: f32, op: CsgOp, smooth_k: f32) -> f32 {
+    let out = match op {
+        .Add => std.f32.min(old_d, new_d),
+        .Subtract => std.f32.max(old_d, -new_d),
+        .SmoothAdd => smin(old_d, new_d, smooth_k),
+        .SmoothSubtract => -smin(-old_d, new_d, smooth_k),
+    }
+    if std.f32.is_finite(out) { out } else { old_d }
+}
+
+/// Combines a sphere SDF centered at `center` with `radius` into `vol`.
+pub fn apply_sphere_csg(
+    mut vol: VoxelVolume,
+    center: math.Vec3,
+    radius: f32,
+    op: CsgOp,
+    smooth_k: f32,
+) {
+    let r = std.f32.max(0.01f32, radius)
+    for z in 0u32..vol.nz {
+        for y in 0u32..vol.ny {
+            for x in 0u32..vol.nx {
+                let p = vol.cell_pos(x, y, z)
+                let d = p.distance(center) - r
+                let i = vol.idx(x, y, z)
+                vol.sdf[i] = csg_combine(vol.sdf[i], d, op, smooth_k)
+            }
+        }
+    }
+}
+
+/// Combines an axis-aligned box SDF centered at `center` with `half_extents` into `vol`.
+pub fn apply_box_csg(
+    mut vol: VoxelVolume,
+    center: math.Vec3,
+    half_extents: math.Vec3,
+    op: CsgOp,
+    smooth_k: f32,
+) {
+    let he = math.Vec3.new(
+        std.f32.max(0.01f32, half_extents.x),
+        std.f32.max(0.01f32, half_extents.y),
+        std.f32.max(0.01f32, half_extents.z),
+    )
+    for z in 0u32..vol.nz {
+        for y in 0u32..vol.ny {
+            for x in 0u32..vol.nx {
+                let p = vol.cell_pos(x, y, z)
+                let q = p.sub(center).abs().sub(he)
+                let outside = math.Vec3.max(q, math.Vec3.ZERO).length()
+                let inside = std.f32.min(std.f32.max(q.x, std.f32.max(q.y, q.z)), 0.0f32)
+                let d = outside + inside
+                let i = vol.idx(x, y, z)
+                vol.sdf[i] = csg_combine(vol.sdf[i], d, op, smooth_k)
+            }
+        }
+    }
+}
+
+/// Combines a capsule tunnel SDF between endpoints `p0` and `p1` with `radius` into `vol`.
+pub fn apply_tunnel_csg(
+    mut vol: VoxelVolume,
+    p0: math.Vec3,
+    p1: math.Vec3,
+    radius: f32,
+    op: CsgOp,
+    smooth_k: f32,
+) {
+    let r = std.f32.max(0.01f32, radius)
+    let ba = p1.sub(p0)
+    let ba_len_sq = ba.length_sq()
+    for z in 0u32..vol.nz {
+        for y in 0u32..vol.ny {
+            for x in 0u32..vol.nx {
+                let p = vol.cell_pos(x, y, z)
+                let pa = p.sub(p0)
+                let h = if ba_len_sq > 0.000001f32 {
+                    std.f32.clamp(pa.dot(ba) / ba_len_sq, 0.0f32, 1.0f32)
+                } else {
+                    0.0f32
+                }
+                let closest = p0.add(ba.scale(h))
+                let d = p.distance(closest) - r
+                let i = vol.idx(x, y, z)
+                vol.sdf[i] = csg_combine(vol.sdf[i], d, op, smooth_k)
+            }
+        }
+    }
+}
+
+priv fn cell_idx(nx: u32, ny: u32, cx: u32, cy: u32, cz: u32) -> u64 {
+    let cnx = nx - 1u32
+    let cny = ny - 1u32
+    (cz.to_u64() * cny.to_u64() + cy.to_u64()) * cnx.to_u64() + cx.to_u64()
+}
+
+priv fn sample_sdf_clamped(vol: VoxelVolume, x: i32, y: i32, z: i32) -> f32 {
+    let cx = if x < 0 { 0u32 } else if x.to_u32() >= vol.nx { vol.nx - 1u32 } else { x.to_u32() }
+    let cy = if y < 0 { 0u32 } else if y.to_u32() >= vol.ny { vol.ny - 1u32 } else { y.to_u32() }
+    let cz = if z < 0 { 0u32 } else if z.to_u32() >= vol.nz { vol.nz - 1u32 } else { z.to_u32() }
+    vol.sdf[vol.idx(cx, cy, cz)]
+}
+
+priv fn compute_sdf_normal(vol: VoxelVolume, cx: u32, cy: u32, cz: u32) -> math.Vec3 {
+    let ix = cx.to_i32()
+    let iy = cy.to_i32()
+    let iz = cz.to_i32()
+    let gx = (sample_sdf_clamped(vol, ix + 1, iy, iz) - sample_sdf_clamped(vol, ix - 1, iy, iz))
+        + (sample_sdf_clamped(vol, ix + 1, iy + 1, iz) - sample_sdf_clamped(vol, ix - 1, iy + 1, iz))
+        + (sample_sdf_clamped(vol, ix + 1, iy, iz + 1) - sample_sdf_clamped(vol, ix - 1, iy, iz + 1))
+        + (sample_sdf_clamped(vol, ix + 1, iy + 1, iz + 1) - sample_sdf_clamped(vol, ix - 1, iy + 1, iz + 1))
+    let gy = (sample_sdf_clamped(vol, ix, iy + 1, iz) - sample_sdf_clamped(vol, ix, iy - 1, iz))
+        + (sample_sdf_clamped(vol, ix + 1, iy + 1, iz) - sample_sdf_clamped(vol, ix + 1, iy - 1, iz))
+        + (sample_sdf_clamped(vol, ix, iy + 1, iz + 1) - sample_sdf_clamped(vol, ix, iy - 1, iz + 1))
+        + (sample_sdf_clamped(vol, ix + 1, iy + 1, iz + 1) - sample_sdf_clamped(vol, ix + 1, iy - 1, iz + 1))
+    let gz = (sample_sdf_clamped(vol, ix, iy, iz + 1) - sample_sdf_clamped(vol, ix, iy, iz - 1))
+        + (sample_sdf_clamped(vol, ix + 1, iy, iz + 1) - sample_sdf_clamped(vol, ix + 1, iy, iz - 1))
+        + (sample_sdf_clamped(vol, ix, iy + 1, iz + 1) - sample_sdf_clamped(vol, ix, iy + 1, iz - 1))
+        + (sample_sdf_clamped(vol, ix + 1, iy + 1, iz + 1) - sample_sdf_clamped(vol, ix + 1, iy + 1, iz - 1))
+    match math.Vec3.new(gx, gy, gz).try_normalize() {
+        .Some(n) => n,
+        .None => math.Vec3.Y,
+    }
+}
+
+priv fn push_oriented_quad(
+    verts: [blood_assets.Vertex],
+    mut indices: Vec<u32>,
+    v0: i32,
+    v1: i32,
+    v2: i32,
+    v3: i32,
+    outward_dir: math.Vec3,
+) {
+    if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+        return
+    }
+    let a = v0.to_u32()
+    let b = v1.to_u32()
+    let c = v2.to_u32()
+    let d = v3.to_u32()
+    let pa = math.Vec3.new(verts[a.to_u64()].px, verts[a.to_u64()].py, verts[a.to_u64()].pz)
+    let pb = math.Vec3.new(verts[b.to_u64()].px, verts[b.to_u64()].py, verts[b.to_u64()].pz)
+    let pc = math.Vec3.new(verts[c.to_u64()].px, verts[c.to_u64()].py, verts[c.to_u64()].pz)
+    let fn_dir = pb.sub(pa).cross(pc.sub(pa))
+    if fn_dir.dot(outward_dir) >= 0.0f32 {
+        indices.push(a)
+        indices.push(b)
+        indices.push(c)
+        indices.push(a)
+        indices.push(c)
+        indices.push(d)
+    } else {
+        indices.push(a)
+        indices.push(d)
+        indices.push(c)
+        indices.push(a)
+        indices.push(c)
+        indices.push(b)
+    }
+}
+
+/// Extracts an indexed triangle mesh from `vol` using dual-vertex **Surface Nets**.
+///
+/// Sign-changing voxel cells receive one vertex placed at the centroid of their edge
+/// zero-crossings with SDF-gradient outward normals. Quads are emitted across every
+/// interior sign-changing grid edge and oriented outward.
+pub fn extract_surface_nets_mesh(vol: VoxelVolume) -> blood_assets.MeshData {
+    let cnx = vol.nx - 1u32
+    let cny = vol.ny - 1u32
+    let cnz = vol.nz - 1u32
+    let cell_count = cnx.to_u64() * cny.to_u64() * cnz.to_u64()
+    let cell_to_vert: Vec<i32> = Vec.with_capacity(cell_count)
+    for _ in 0u64..cell_count {
+        cell_to_vert.push(-1)
+    }
+
+    let vertices: Vec<blood_assets.Vertex> = Vec.with_capacity(2048u64)
+    let indices: Vec<u32> = Vec.with_capacity(12288u64)
+
+    // Local cube corner offsets for indices 0..8 (`dx | (dy << 1) | (dz << 2)`).
+    let cx_off: [f32; 8] = [0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let cy_off: [f32; 8] = [0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let cz_off: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+
+    // 12 edges connecting cube corner pairs.
+    let e0: [u64; 12] = [0u64, 2u64, 4u64, 6u64, 0u64, 1u64, 4u64, 5u64, 0u64, 1u64, 2u64, 3u64]
+    let e1: [u64; 12] = [1u64, 3u64, 5u64, 7u64, 2u64, 3u64, 6u64, 7u64, 4u64, 5u64, 6u64, 7u64]
+
+    for cz in 0u32..cnz {
+        for cy in 0u32..cny {
+            for cx in 0u32..cnx {
+                let d0 = vol.sdf[vol.idx(cx, cy, cz)]
+                let d1 = vol.sdf[vol.idx(cx + 1u32, cy, cz)]
+                let d2 = vol.sdf[vol.idx(cx, cy + 1u32, cz)]
+                let d3 = vol.sdf[vol.idx(cx + 1u32, cy + 1u32, cz)]
+                let d4 = vol.sdf[vol.idx(cx, cy, cz + 1u32)]
+                let d5 = vol.sdf[vol.idx(cx + 1u32, cy, cz + 1u32)]
+                let d6 = vol.sdf[vol.idx(cx, cy + 1u32, cz + 1u32)]
+                let d7 = vol.sdf[vol.idx(cx + 1u32, cy + 1u32, cz + 1u32)]
+                let corners: [f32; 8] = [d0, d1, d2, d3, d4, d5, d6, d7]
+
+                let mask = 0u32
+                for k in 0u64..8u64 {
+                    if corners[k] < 0.0f32 {
+                        mask = mask | (1u32 << k.to_u32())
+                    }
+                }
+                if mask == 0u32 || mask == 255u32 {
+                    continue
+                }
+
+                let sum_x = 0.0f32
+                let sum_y = 0.0f32
+                let sum_z = 0.0f32
+                let cross_cnt = 0u32
+
+                for ei in 0u64..12u64 {
+                    let a = e0[ei]
+                    let b = e1[ei]
+                    let va = corners[a]
+                    let vb = corners[b]
+                    if (va < 0.0f32) != (vb < 0.0f32) {
+                        let denom = va - vb
+                        let t = if std.f32.abs(denom) > 0.000001f32 {
+                            std.f32.clamp(va / denom, 0.0f32, 1.0f32)
+                        } else {
+                            0.5f32
+                        }
+                        sum_x = sum_x + cx_off[a] + (cx_off[b] - cx_off[a]) * t
+                        sum_y = sum_y + cy_off[a] + (cy_off[b] - cy_off[a]) * t
+                        sum_z = sum_z + cz_off[a] + (cz_off[b] - cz_off[a]) * t
+                        cross_cnt = cross_cnt + 1u32
+                    }
+                }
+
+                if cross_cnt == 0u32 {
+                    continue
+                }
+                let inv_c = 1.0f32 / cross_cnt.to_f32()
+                let px = vol.origin.x + (cx.to_f32() + sum_x * inv_c) * vol.voxel_size
+                let py = vol.origin.y + (cy.to_f32() + sum_y * inv_c) * vol.voxel_size
+                let pz = vol.origin.z + (cz.to_f32() + sum_z * inv_c) * vol.voxel_size
+                let n = compute_sdf_normal(vol, cx, cy, cz)
+                let uv_u = px * 0.22f32
+                let uv_v = (py + pz * 0.35f32) * 0.22f32
+
+                let v_idx = vertices.len().to_i32()
+                cell_to_vert[cell_idx(vol.nx, vol.ny, cx, cy, cz)] = v_idx
+                vertices.push(blood_assets.Vertex {
+                    px, py, pz,
+                    nx: n.x, ny: n.y, nz: n.z,
+                    u: uv_u, v: uv_v,
+                })
+            }
+        }
+    }
+
+    // X-aligned interior edges.
+    for z in 1u32..(vol.nz - 1u32) {
+        for y in 1u32..(vol.ny - 1u32) {
+            for x in 0u32..(vol.nx - 1u32) {
+                let da = vol.sdf[vol.idx(x, y, z)]
+                let db = vol.sdf[vol.idx(x + 1u32, y, z)]
+                if (da < 0.0f32) != (db < 0.0f32) {
+                    let v0 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y - 1u32, z - 1u32)]
+                    let v1 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y, z - 1u32)]
+                    let v2 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y, z)]
+                    let v3 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y - 1u32, z)]
+                    let out_dir = if da < 0.0f32 { math.Vec3.X } else { math.Vec3.NEG_X }
+                    push_oriented_quad(vertices.view_of(), mut indices, v0, v1, v2, v3, out_dir)
+                }
+            }
+        }
+    }
+
+    // Y-aligned interior edges.
+    for z in 1u32..(vol.nz - 1u32) {
+        for y in 0u32..(vol.ny - 1u32) {
+            for x in 1u32..(vol.nx - 1u32) {
+                let da = vol.sdf[vol.idx(x, y, z)]
+                let db = vol.sdf[vol.idx(x, y + 1u32, z)]
+                if (da < 0.0f32) != (db < 0.0f32) {
+                    let v0 = cell_to_vert[cell_idx(vol.nx, vol.ny, x - 1u32, y, z - 1u32)]
+                    let v1 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y, z - 1u32)]
+                    let v2 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y, z)]
+                    let v3 = cell_to_vert[cell_idx(vol.nx, vol.ny, x - 1u32, y, z)]
+                    let out_dir = if da < 0.0f32 { math.Vec3.Y } else { math.Vec3.NEG_Y }
+                    push_oriented_quad(vertices.view_of(), mut indices, v0, v1, v2, v3, out_dir)
+                }
+            }
+        }
+    }
+
+    // Z-aligned interior edges.
+    for z in 0u32..(vol.nz - 1u32) {
+        for y in 1u32..(vol.ny - 1u32) {
+            for x in 1u32..(vol.nx - 1u32) {
+                let da = vol.sdf[vol.idx(x, y, z)]
+                let db = vol.sdf[vol.idx(x, y, z + 1u32)]
+                if (da < 0.0f32) != (db < 0.0f32) {
+                    let v0 = cell_to_vert[cell_idx(vol.nx, vol.ny, x - 1u32, y - 1u32, z)]
+                    let v1 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y - 1u32, z)]
+                    let v2 = cell_to_vert[cell_idx(vol.nx, vol.ny, x, y, z)]
+                    let v3 = cell_to_vert[cell_idx(vol.nx, vol.ny, x - 1u32, y, z)]
+                    let out_dir = if da < 0.0f32 { math.Vec3.Z } else { math.Vec3.NEG_Z }
+                    push_oriented_quad(vertices.view_of(), mut indices, v0, v1, v2, v3, out_dir)
+                }
+            }
+        }
+    }
+
+    let bounds = blood_assets.compute_bounds(vertices.view_of())
+    blood_assets.MeshData {
+        name: "voxel_surface_nets",
+        vertices,
+        indices,
+        bounds,
+    }
+}
+
+/// Builds a dramatic stone cave arch mesh using CSG sphere/box/tunnel sculpting and Surface Nets.
+pub fn build_showcase_cave_arch(origin: math.Vec3) -> blood_assets.MeshData {
+    let vs = 0.45f32
+    let nx = 28u32
+    let ny = 20u32
+    let nz = 22u32
+    let vol_origin = math.Vec3.new(
+        origin.x - (nx - 1u32).to_f32() * vs * 0.5f32,
+        origin.y - 0.9f32,
+        origin.z - (nz - 1u32).to_f32() * vs * 0.5f32,
+    )
+    let vol = VoxelVolume.new(nx, ny, nz, vs, vol_origin, 6.0f32)
+
+    // Core rock monolith and twin flanking buttress pillars.
+    apply_box_csg(mut vol, math.Vec3.new(origin.x, origin.y + 2.6f32, origin.z), math.Vec3.new(4.3f32, 3.1f32, 3.0f32), .Add, 0.8f32)
+    apply_sphere_csg(mut vol, math.Vec3.new(origin.x - 3.3f32, origin.y + 1.9f32, origin.z + 0.3f32), 2.5f32, .SmoothAdd, 0.9f32)
+    apply_sphere_csg(mut vol, math.Vec3.new(origin.x + 3.4f32, origin.y + 1.8f32, origin.z - 0.2f32), 2.6f32, .SmoothAdd, 0.9f32)
+    apply_sphere_csg(mut vol, math.Vec3.new(origin.x, origin.y + 5.1f32, origin.z), 2.35f32, .SmoothAdd, 1.0f32)
+
+    // Carve vaulted cavern archway straight through along Z with flared opening.
+    apply_tunnel_csg(
+        mut vol,
+        math.Vec3.new(origin.x, origin.y + 1.85f32, origin.z - 4.8f32),
+        math.Vec3.new(origin.x, origin.y + 2.15f32, origin.z + 4.8f32),
+        2.05f32,
+        .SmoothSubtract,
+        0.55f32,
+    )
+    // Flatten underside slightly to clear ground and add weathered side alcove.
+    apply_sphere_csg(mut vol, math.Vec3.new(origin.x + 0.3f32, origin.y + 0.45f32, origin.z + 2.4f32), 2.1f32, .SmoothSubtract, 0.4f32)
+    apply_sphere_csg(mut vol, math.Vec3.new(origin.x - 0.3f32, origin.y + 0.45f32, origin.z - 2.3f32), 2.1f32, .SmoothSubtract, 0.4f32)
+
+    // Add organic stone strata roughness via deterministic 3D Perlin displacement.
+    let rock_n = noise.Noise { seed: 4417u32 }
+    for z in 1u32..(vol.nz - 1u32) {
+        for y in 1u32..(vol.ny - 1u32) {
+            for x in 1u32..(vol.nx - 1u32) {
+                let p = vol.cell_pos(x, y, z)
+                let bump = rock_n.perlin3(p.x * 0.62f32, p.y * 0.95f32, p.z * 0.62f32).value * 0.38f32
+                let i = vol.idx(x, y, z)
+                vol.sdf[i] = vol.sdf[i] + bump
+            }
+        }
+    }
+
+    // Ensure boundary voxels stay strictly outside air so the extracted surface closes cleanly.
+    for z in 0u32..vol.nz {
+        for y in 0u32..vol.ny {
+            for x in 0u32..vol.nx {
+                let on_edge = x == 0u32 || y == 0u32 || z == 0u32
+                    || x + 1u32 == vol.nx || y + 1u32 == vol.ny || z + 1u32 == vol.nz
+                if on_edge {
+                    let i = vol.idx(x, y, z)
+                    vol.sdf[i] = std.f32.max(vol.sdf[i], 0.5f32)
+                }
+            }
+        }
+    }
+
+    let mesh = extract_surface_nets_mesh(vol)
+    blood_assets.MeshData {
+        name: "showcase_cave_arch",
+        vertices: mesh.vertices,
+        indices: mesh.indices,
+        bounds: mesh.bounds,
+    }
+}

@@ -5,9 +5,13 @@ priv struct CliConfig {
     priv screenshot_path: Option<str>,
     priv frames: i32,
     priv mode_2d: u8,
+    priv world_mode: u8,
     priv render_path: u8,
     priv shading_mode: u8,
     priv hud_overlay: bool,
+    priv show_navmesh: bool,
+    priv show_game_ui: bool,
+    priv world_qa: bool,
     priv physics_steps: i32,
     priv audio_qa: bool,
     priv plugin_so_path: Option<str>,
@@ -44,6 +48,12 @@ extern service Gfx {
     fn upload_mesh(mesh_id: u32, verts: [blood_abi.MeshVertex], indices: [u32]) -> i32 = "gfx_upload_mesh"
     fn upload_texture(tex_id: u32, width: u32, height: u32, clamp_edge: u32, rgba: [u8]) -> i32 = "gfx_upload_texture"
     fn poll_input(mut out: blood_abi.InputSnapshot) -> () = "gfx_poll_input"
+    fn submit_world_overlays(
+        particles: [blood_abi.ParticleInstance],
+        lines: [blood_abi.DebugLine3D],
+        ui_quads: [blood_abi.UiQuad2D],
+        mut world_ui: blood_abi.WorldStudioState,
+    ) -> () = "gfx_submit_world_overlays"
     fn submit_frame(
         cam: blood_abi.CameraFrame,
         post: blood_abi.PostProcessConfig,
@@ -164,6 +174,44 @@ priv fn upload_builtin_textures() -> bool needs { Gfx, std.sys.Stdio } {
     upload_one_texture(blood_render.TEX_SOFT_GLOW, 128u32, 128u32, 1u32, glow.view_of())
 }
 
+priv fn upload_one_mesh_data(
+    mesh_id: u32,
+    mesh: blood_assets.MeshData,
+    mut mesh_tris: [u32],
+) -> bool needs { Gfx, std.sys.Stdio } {
+    let abi_verts: Vec<blood_abi.MeshVertex> = Vec.with_capacity(mesh.vertices.len())
+    for v in mesh.vertices {
+        abi_verts.push(blood_abi.MeshVertex {
+            px: v.px, py: v.py, pz: v.pz,
+            nx: v.nx, ny: v.ny, nz: v.nz,
+            u: v.u, v: v.v,
+        })
+    }
+    let rc = Gfx.upload_mesh(mesh_id, abi_verts.view_of(), mesh.indices.view_of())
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Gfx.upload_mesh($mesh_id) failed with code $rc")
+        return false
+    }
+    let idx = mesh_id.to_u64()
+    if idx < mesh_tris.len() {
+        mesh_tris[idx] = (mesh.indices.len() / 3u64).to_u32()
+    }
+    true
+}
+
+/// Uploads dynamic M4 world meshes (`MESH_TERRAIN=7`, `MESH_VOXEL_CAVE=8`) and the baked
+/// `256x256` terrain biome splat albedo texture (`TEX_TERRAIN_SPLAT=14`, `clamp_edge=1`).
+priv fn upload_world_assets(bufs: EditorBuffers, mut mesh_tris: [u32]) -> bool needs { Gfx, std.sys.Stdio } {
+    if !upload_one_mesh_data(MESH_TERRAIN, bufs.terrain_mesh, mut mesh_tris) {
+        return false
+    }
+    if !upload_one_mesh_data(MESH_VOXEL_CAVE, bufs.cave_mesh, mut mesh_tris) {
+        return false
+    }
+    let splat_rgba = blood_world.bake_splat_albedo_rgba(bufs.terrain, WORLD_SPLAT_TEX_SIZE)
+    upload_one_texture(TEX_TERRAIN_SPLAT, WORLD_SPLAT_TEX_SIZE, WORLD_SPLAT_TEX_SIZE, 1u32, splat_rgba.view_of())
+}
+
 priv fn handle_hotkeys(
     mut scene: blood_scene.SceneDoc,
     input: blood_abi.InputSnapshot,
@@ -263,65 +311,85 @@ priv fn step_studio_frame(
     interactive: bool,
 ) needs { Gfx, std.sys.Fs } {
     let allocs_before = std.perf.heap_allocs()
-
-    if interactive && bufs.mode_2d == 0u8 {
-        update_camera(mut scene, input, raw_dt)
-        handle_hotkeys(mut scene, input, mut prev, mut gizmo_mode)
+    let safe_dt = if std.f32.is_finite(raw_dt) && raw_dt > 0.0 && raw_dt <= 0.1 {
+        raw_dt
+    } else {
+        blood_scene.DEFAULT_FIXED_DT
     }
+    let vp_w = if input.viewport_w > 0i32 { input.viewport_w.to_f32() } else { 1280.0 }
+    let vp_h = if input.viewport_h > 0i32 { input.viewport_h.to_f32() } else { 720.0 }
+    let aspect = if vp_h > 0.5 { vp_w / vp_h } else { 16.0 / 9.0 }
 
-    if scene.is_playing && !scene.is_paused {
-        let steps = timestep.advance(raw_dt)
-        for _ in 0..steps {
-            step_showcase_spin(mut scene, timestep.fixed_dt)
-            step_m3_hot_sim(mut scene, mut bufs, timestep.fixed_dt, true)
-            scene.step_play(timestep.fixed_dt)
+    let cam = if bufs.world_mode != 0u8 {
+        if interactive {
+            update_world_camera(mut bufs, input, safe_dt)
         }
+        bufs.elapsed_s = bufs.elapsed_s + safe_dt
+        step_m4_hot_sim(mut bufs, safe_dt, input, vp_w, vp_h)
+        extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+        build_open_world_frame(mut bufs, aspect, safe_dt)
     } else {
-        if bufs.mode_2d == 0u8 && bufs.seq_playing != 0u8 && bufs.physics_active == 0u8 {
-            bufs.seq_player.step(raw_dt)
-            apply_sequence_to_scene(mut scene, mut bufs)
+        if interactive && bufs.mode_2d == 0u8 {
+            update_camera(mut scene, input, raw_dt)
+            handle_hotkeys(mut scene, input, mut prev, mut gizmo_mode)
         }
-        step_m3_hot_sim(mut scene, mut bufs, raw_dt, false)
-    }
 
-    let aspect = if input.viewport_w > 0i32 && input.viewport_h > 0i32 {
-        input.viewport_w.to_f32() / input.viewport_h.to_f32()
-    } else {
-        16.0 / 9.0
-    }
+        if scene.is_playing && !scene.is_paused {
+            let steps = timestep.advance(raw_dt)
+            for _ in 0..steps {
+                step_showcase_spin(mut scene, timestep.fixed_dt)
+                step_m3_hot_sim(mut scene, mut bufs, timestep.fixed_dt, true)
+                scene.step_play(timestep.fixed_dt)
+            }
+        } else {
+            if bufs.mode_2d == 0u8 && bufs.seq_playing != 0u8 && bufs.physics_active == 0u8 {
+                bufs.seq_player.step(raw_dt)
+                apply_sequence_to_scene(mut scene, mut bufs)
+            }
+            step_m3_hot_sim(mut scene, mut bufs, raw_dt, false)
+        }
 
-    let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
-    let torch_pulse = if bufs.seq_values.len() > 2u64 { bufs.seq_values[2u64] } else { 1.0 }
-    populate_showcase_lights(orb_bob, torch_pulse, mut bufs.lights)
+        let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
+        let torch_pulse = if bufs.seq_values.len() > 2u64 { bufs.seq_values[2u64] } else { 1.0 }
+        populate_showcase_lights(orb_bob, torch_pulse, mut bufs.lights)
 
-    extract_render_instances(mut scene, mut bufs.instances)
-    extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
-    update_cluster_grid(mut bufs, scene, aspect)
-    bufs.signal_drain.clear()
-    scene.signals.drain_into(mut bufs.signal_drain)
+        extract_render_instances(mut scene, mut bufs.instances)
+        extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+        update_cluster_grid(mut bufs, scene, aspect)
+        bufs.signal_drain.clear()
+        scene.signals.drain_into(mut bufs.signal_drain)
 
-    let cam = if bufs.mode_2d != 0u8 {
-        build_platformer_2d_frame(mut bufs, aspect)
-    } else {
-        bufs.sprites.clear()
-        bufs.lights2d.clear()
-        bufs.camera_brain.step(raw_dt)
-        build_camera_frame(
-            scene.camera_pos,
-            scene.camera_yaw,
-            scene.camera_pitch,
-            aspect,
-            default_sun_dir(),
-        )
+        bufs.particle_instances.clear()
+        bufs.debug_lines.clear()
+        bufs.ui_quads.clear()
+
+        if bufs.mode_2d != 0u8 {
+            build_platformer_2d_frame(mut bufs, aspect)
+        } else {
+            bufs.sprites.clear()
+            bufs.lights2d.clear()
+            bufs.camera_brain.step(raw_dt)
+            build_camera_frame(
+                scene.camera_pos,
+                scene.camera_yaw,
+                scene.camera_pitch,
+                aspect,
+                default_sun_dir(),
+            )
+        }
     }
 
     let post_cfg = build_active_post_config(bufs)
-    let draw_calls = if bufs.mode_2d != 0u8 {
+    let draw_calls = if bufs.world_mode != 0u8 {
+        bufs.instances.len().to_u32()
+    } else if bufs.mode_2d != 0u8 {
         bufs.sprites.len().to_u32()
     } else {
         bufs.instances.len().to_u32()
     }
-    let tri_count = if bufs.mode_2d != 0u8 {
+    let tri_count = if bufs.world_mode != 0u8 {
+        count_scene_triangles(bufs.instances.view_of(), mesh_tris)
+    } else if bufs.mode_2d != 0u8 {
         bufs.sprites.len().to_u32() * 2u32
     } else {
         count_scene_triangles(bufs.instances.view_of(), mesh_tris)
@@ -330,6 +398,15 @@ priv fn step_studio_frame(
     let ui = sync_scene_to_ui(scene, bufs, draw_calls, tri_count, frame_allocs, fps, frame_ms, gizmo_mode)
     let audio_ui = sync_audio_to_ui(bufs)
     let script_ui = sync_script_to_ui(bufs)
+    let world_ui = sync_world_to_ui(bufs)
+
+    // Submit M4 world overlays immediately BEFORE submit_frame so they render inside the active frame.
+    Gfx.submit_world_overlays(
+        bufs.particle_instances.view_of(),
+        bufs.debug_lines.view_of(),
+        bufs.ui_quads.view_of(),
+        mut world_ui,
+    )
 
     Gfx.submit_frame(
         cam,
@@ -348,6 +425,7 @@ priv fn step_studio_frame(
 
     let io_action = apply_ui_to_scene(mut scene, mut bufs, ui, mut gizmo_mode)
     apply_m3_ui(mut bufs, audio_ui, script_ui)
+    apply_m4_ui(mut bufs, world_ui)
     handle_io_action(io_action, mut scene, mut bufs.logs)
 }
 
@@ -397,14 +475,14 @@ priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
 priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
     let width: i32 = 1280i32
     let height: i32 = 720i32
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M3", width, height)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M4", width, height)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
     }
     defer Gfx.shutdown()
 
-    let mesh_tris: [u32; 7] = [0u32; 7]
+    let mesh_tris: [u32; 9] = [0u32; 9]
     if !upload_builtin_meshes(mut mesh_tris) {
         return 1u8
     }
@@ -414,10 +492,20 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
 
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
+    if !upload_world_assets(bufs, mut mesh_tris) {
+        return 1u8
+    }
     bufs.mode_2d = cfg.mode_2d
+    bufs.world_mode = cfg.world_mode
+    bufs.show_navmesh = if cfg.show_navmesh { 1u8 } else { 0u8 }
+    bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.hud_overlay { 1u8 } else { 0u8 }
+    bufs.hud_overlay_mode = if cfg.hud_overlay {
+        if cfg.world_mode != 0u8 { 2u8 } else { 1u8 }
+    } else {
+        0u8
+    }
     apply_sequence_to_scene(mut scene, mut bufs)
     populate_physics_3d(scene, mut bufs)
 
@@ -434,11 +522,11 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
         bufs.plugin_snapshot_bytes = blood_script.PLUGIN_SNAPSHOT_BYTES.to_u32()
     }
 
-    let phys_steps = if cfg.physics_steps > 0i32 { cfg.physics_steps.to_u64() } else { 0u64 }
+    let phys_steps = if cfg.physics_steps > 0i32 && cfg.world_mode == 0u8 { cfg.physics_steps.to_u64() } else { 0u64 }
     for _ in 0..phys_steps {
         step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
     }
-    if cfg.hud_overlay {
+    if cfg.hud_overlay && cfg.world_mode == 0u8 {
         if phys_steps == 0u64 {
             step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, false)
         }
@@ -481,9 +569,9 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     if !write_png_screenshot(out_path, width, height, move pixels) {
         return 1u8
     }
-    let dc = if bufs.mode_2d != 0u8 { bufs.sprites.len() } else { bufs.instances.len() }
+    let dc = if bufs.mode_2d != 0u8 && bufs.world_mode == 0u8 { bufs.sprites.len() } else { bufs.instances.len() }
     let ent = scene.world.alive_count()
-    let mode_lbl = if bufs.mode_2d != 0u8 { "2d" } else { "3d" }
+    let mode_lbl = if bufs.world_mode != 0u8 { "world" } else if bufs.mode_2d != 0u8 { "2d" } else { "3d" }
     write_stdout_line("SCREENSHOT_OK path=$out_path mode=$mode_lbl entities=$ent draws=$dc frames=$frame_count phys_steps=$phys_steps")
     0u8
 }
@@ -498,7 +586,7 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
     }
     defer Gfx.shutdown()
 
-    let mesh_tris: [u32; 7] = [0u32; 7]
+    let mesh_tris: [u32; 9] = [0u32; 9]
     if !upload_builtin_meshes(mut mesh_tris) {
         return 1u8
     }
@@ -546,14 +634,14 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M3", 1280i32, 720i32)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M4", 1280i32, 720i32)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
     }
     defer Gfx.shutdown()
 
-    let mesh_tris: [u32; 7] = [0u32; 7]
+    let mesh_tris: [u32; 9] = [0u32; 9]
     if !upload_builtin_meshes(mut mesh_tris) {
         return 1u8
     }
@@ -563,10 +651,20 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
 
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
+    if !upload_world_assets(bufs, mut mesh_tris) {
+        return 1u8
+    }
     bufs.mode_2d = cfg.mode_2d
+    bufs.world_mode = cfg.world_mode
+    bufs.show_navmesh = if cfg.show_navmesh { 1u8 } else { 0u8 }
+    bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.hud_overlay { 1u8 } else { 0u8 }
+    bufs.hud_overlay_mode = if cfg.hud_overlay {
+        if cfg.world_mode != 0u8 { 2u8 } else { 1u8 }
+    } else {
+        0u8
+    }
     populate_physics_3d(scene, mut bufs)
     let _lua_ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
     let _lua_ran = bufs.lua_mgr.run_tick(bufs.orb_entity_id, SHOWCASE_ORB_BASE_Y, 0.0, mut bufs.lua_cmds)
@@ -786,6 +884,212 @@ priv fn verify_script_smoke(mut bufs: EditorBuffers) -> bool {
     }
 }
 
+priv fn verify_m4_smoke(mut bufs: EditorBuffers) -> bool {
+    if bufs.terrain.res != WORLD_TERRAIN_RES_FULL {
+        return false
+    }
+    if bufs.terrain_mesh.indices.len() == 0u64 || bufs.cave_mesh.indices.len() == 0u64 {
+        return false
+    }
+    if bufs.foliage.len() == 0u64 || bufs.world_partition.loaded_count() == 0u32 {
+        return false
+    }
+    if bufs.particles.active_count() == 0u32 || bufs.navmesh.walkable_count == 0u32 {
+        return false
+    }
+    if bufs.nav_path.len() < 2u64 || bufs.crowd.agent_count() != WORLD_CROWD_COUNT {
+        return false
+    }
+    if bufs.game_ui.node_count() == 0u64 || bufs.input_map.action_count() == 0u64 {
+        return false
+    }
+    let prev_world = bufs.world_mode
+    let prev_nav = bufs.show_navmesh
+    let prev_ui = bufs.show_game_ui
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 1u8
+    bufs.show_game_ui = 1u8
+    let inp = default_input()
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    let _warm_cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+
+    let before = std.perf.heap_allocs()
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    let _cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+    let _wui = sync_world_to_ui(bufs)
+    let m4_allocs = std.perf.heap_allocs() - before
+
+    bufs.world_mode = prev_world
+    bufs.show_navmesh = prev_nav
+    bufs.show_game_ui = prev_ui
+    m4_allocs == 0u64 && bufs.instances.len() > 20u64 && bufs.debug_lines.len() > 0u64 && bufs.ui_quads.len() > 0u64
+}
+
+priv fn run_world_qa() -> u8 needs { std.sys.Stdio } {
+    // 1. Terrain generation, hydraulic & thermal erosion, road carving, splat rebalance, and 32-step undo/redo.
+    let terrain = blood_world.generate_procedural_terrain(WORLD_TERRAIN_RES_FULL, WORLD_TERRAIN_SIZE, WORLD_SEED)
+    blood_world.erode_hydraulic(mut terrain, WORLD_EROSION_FULL, WORLD_SEED)
+    blood_world.erode_thermal(mut terrain, 6u32, 0.58)
+    let road = blood_world.build_showcase_valley_road()
+    road.carve_into_terrain(mut terrain, 1.8, 2.8)
+    blood_world.rebalance_splats(mut terrain)
+
+    let hist = blood_world.TerrainHistory.new()
+    let base_h0 = terrain.heights[0u64]
+    hist.push_snapshot(terrain)
+    blood_world.apply_sculpt_brush(mut terrain, 0.0, 0.0, 8.0, 2.5, .Raise, 0u32)
+    for step in 0u32..32u32 {
+        hist.push_snapshot(terrain)
+        blood_world.apply_sculpt_brush(mut terrain, (step % 5u32).to_f32() - 2.0, 0.0, 3.0, 0.25, .Raise, 0u32)
+    }
+    if hist.undo_len() != blood_world.MAX_TERRAIN_UNDO {
+        std.sys.Stdio.eprintln("blood-editor: world QA expected 32 undo steps")
+        return 1u8
+    }
+    let sculpted_h = terrain.heights[terrain.idx(24u32, 24u32)]
+    if !hist.undo(mut terrain) || !hist.redo(mut terrain) {
+        std.sys.Stdio.eprintln("blood-editor: world QA terrain undo/redo failed")
+        return 1u8
+    }
+    if (terrain.heights[terrain.idx(24u32, 24u32)] - sculpted_h).abs() > 0.001 {
+        std.sys.Stdio.eprintln("blood-editor: world QA undo/redo height mismatch")
+        return 1u8
+    }
+    if !std.f32.is_finite(base_h0) {
+        return 1u8
+    }
+    let terrain_mesh = blood_world.build_terrain_mesh(terrain)
+    let splat_rgba = blood_world.bake_splat_albedo_rgba(terrain, WORLD_SPLAT_TEX_SIZE)
+    if terrain_mesh.indices.len() == 0u64 || splat_rgba.len() != WORLD_SPLAT_TEX_SIZE.to_u64() * WORLD_SPLAT_TEX_SIZE.to_u64() * 4u64 {
+        std.sys.Stdio.eprintln("blood-editor: world QA terrain mesh or splat bake invalid")
+        return 1u8
+    }
+
+    // 2. Surface Nets cave arch mesh.
+    let cave_y = blood_world.sample_height(terrain, -2.8, -11.0) - 0.25
+    let cave_origin = math.Vec3.new(-2.8, cave_y, -11.0)
+    let cave_mesh = blood_world.build_showcase_cave_arch(cave_origin)
+    if cave_mesh.vertices.len() == 0u64 || cave_mesh.indices.len() == 0u64 || (cave_mesh.indices.len() % 3u64) != 0u64 {
+        std.sys.Stdio.eprintln("blood-editor: world QA cave arch mesh invalid")
+        return 1u8
+    }
+
+    // 3. Foliage scatter & zero-alloc wind sway.
+    let foliage = blood_world.scatter_foliage(terrain, 56u64, 9091u32)
+    let sway: Vec<f32> = Vec.filled(foliage.len(), 0.0)
+    blood_world.update_foliage_wind(foliage.view_of(), 1.25, 1.0, mut sway)
+    if foliage.len() == 0u64 {
+        std.sys.Stdio.eprintln("blood-editor: world QA foliage scatter empty")
+        return 1u8
+    }
+
+    // 4. World Partition focus update.
+    let wp = blood_world.WorldPartition.new(4u32, 4u32, 12.0, -24.0, -24.0)
+    wp.update_focus(5.5, 21.0, 26.0)
+    if wp.loaded_count() == 0u32 || wp.loaded_count() > wp.total_count() {
+        std.sys.Stdio.eprintln("blood-editor: world QA world partition focus invalid")
+        return 1u8
+    }
+
+    // 5. Blood FX SIMD particles.
+    let camp_y = blood_world.sample_height(terrain, 3.6, 3.4)
+    let ps = build_world_particles(terrain, math.Vec3.new(3.6, camp_y, 3.4), cave_origin, true)
+    let p_insts: Vec<blood_abi.ParticleInstance> = Vec.with_capacity(WORLD_PARTICLE_CAP + 32u64)
+    ps.extract_instances(mut p_insts)
+    if ps.active_count() == 0u32 || p_insts.len() == 0u64 {
+        std.sys.Stdio.eprintln("blood-editor: world QA particle system inactive")
+        return 1u8
+    }
+
+    // 6. NavMesh baking, A* funnel path, crowd step, BT tick, and FSM transitions.
+    let (nav, path) = bake_world_navmesh_and_path(terrain, road, true)
+    if nav.walkable_count == 0u32 || path.len() < 2u64 {
+        std.sys.Stdio.eprintln("blood-editor: world QA navmesh/path invalid")
+        return 1u8
+    }
+    let lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(2048u64)
+    blood_ai.extract_debug_lines(nav, path.view_of(), mut lines)
+    if lines.len() == 0u64 {
+        std.sys.Stdio.eprintln("blood-editor: world QA debug lines empty")
+        return 1u8
+    }
+    let crowd = build_world_crowd(terrain, road, path.view_of(), true)
+    if crowd.agent_count() != WORLD_CROWD_COUNT {
+        std.sys.Stdio.eprintln("blood-editor: world QA crowd count mismatch")
+        return 1u8
+    }
+    let bt = blood_ai.build_guard_patrol_bt()
+    let bb = blood_ai.BtBlackboard.new()
+    bb.set_float(blood_ai.BB_FLOAT_HEALTH, 1.0)
+    let runner = blood_ai.BtRunner.new()
+    let _bs = runner.tick(bt, mut bb, blood_scene.DEFAULT_FIXED_DT)
+    if runner.ticks == 0u32 {
+        std.sys.Stdio.eprintln("blood-editor: world QA BT runner did not tick")
+        return 1u8
+    }
+    let s1 = match blood_ai.ai_fsm_step(.Idle, .TimerExpired) { .Some(s) => s, .None => return 1u8 }
+    let s2 = match blood_ai.ai_fsm_step(s1, .TargetSpotted) { .Some(s) => s, .None => return 1u8 }
+    let s3 = match blood_ai.ai_fsm_step(s2, .TargetSpotted) { .Some(s) => s, .None => return 1u8 }
+    let s4 = match blood_ai.ai_fsm_step(s3, .InAttackRange) { .Some(s) => s, .None => return 1u8 }
+    let s5 = match blood_ai.ai_fsm_step(s4, .TargetLost) { .Some(s) => s, .None => return 1u8 }
+    let s6 = match blood_ai.ai_fsm_step(s5, .SearchTimeout) { .Some(s) => s, .None => return 1u8 }
+    if s6 != .Patrol {
+        std.sys.Stdio.eprintln("blood-editor: world QA FSM transition mismatch")
+        return 1u8
+    }
+
+    // 7. Retained UI .bui.json round-trip + 128x64 font atlas bake.
+    let ui_doc = blood_ui_game.build_open_world_hud()
+    let ui_json = blood_ui_game.encode_bui_json(ui_doc)
+    let ui_dec = try {
+        blood_ui_game.decode_bui_json(ui_json)?
+    } catch {
+        blood_ui_game.UiError { msg } => {
+            std.sys.Stdio.eprintln("blood-editor: world QA .bui.json decode failed: $msg")
+            return 1u8
+        },
+    }
+    let ui_tree = blood_ui_game.UiTree.from_doc(ui_dec)
+    ui_tree.compute_layout(1280.0, 720.0)
+    let quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(64u64)
+    ui_tree.extract_quads(mut quads)
+    let atlas = blood_ui_game.bake_font_atlas_rgba()
+    if ui_tree.node_count() != ui_doc.nodes.len() || quads.len() == 0u64 || atlas.len() != blood_ui_game.ATLAS_BYTES {
+        std.sys.Stdio.eprintln("blood-editor: world QA UI or font atlas check failed")
+        return 1u8
+    }
+
+    // 8. InputMap rebind, conflict check, and JSON round-trip.
+    let imap = blood_ui_game.InputMap.default_open_world()
+    if !imap.rebind("jump", .Key { code: blood_ui_game.KEY_R }) {
+        std.sys.Stdio.eprintln("blood-editor: world QA InputMap rebind failed")
+        return 1u8
+    }
+    let imap_json = blood_ui_game.encode_input_map_json(imap.to_doc())
+    let imap_dec = try {
+        blood_ui_game.decode_input_map_json(imap_json)?
+    } catch {
+        blood_ui_game.UiError { msg } => {
+            std.sys.Stdio.eprintln("blood-editor: world QA InputMap JSON decode failed: $msg")
+            return 1u8
+        },
+    }
+    let imap2 = blood_ui_game.InputMap.from_doc(imap_dec)
+    if imap2.action_count() != imap.action_count() || imap2.conflict_count() > 0u32 {
+        std.sys.Stdio.eprintln("blood-editor: world QA InputMap round-trip or conflict check failed")
+        return 1u8
+    }
+
+    let t_tris = terrain_mesh.indices.len() / 3u64
+    let v_tris = cave_mesh.indices.len() / 3u64
+    let n_cells = nav.walkable_count
+    let p_pts = path.len()
+    let p_cnt = ps.active_count()
+    let u_cnt = ui_tree.node_count()
+    write_stdout_line("WORLD_QA_OK terrain_tris=$t_tris voxel_tris=$v_tris nav_cells=$n_cells path_pts=$p_pts particles=$p_cnt ui_nodes=$u_cnt")
+    0u8
+}
+
 priv fn run_smoke_test() -> bool {
     let scene = create_showcase_scene()
     if scene.world.alive_count() != 7u64 {
@@ -848,6 +1152,7 @@ priv fn run_smoke_test() -> bool {
         && verify_physics_smoke(mut scene, mut bufs)
         && verify_audio_smoke(mut bufs)
         && verify_script_smoke(mut bufs)
+        && verify_m4_smoke(mut bufs)
 }
 
 priv fn run_audio_qa() -> u8 needs { Audio, std.sys.Stdio } {
@@ -1101,9 +1406,13 @@ priv fn cli_error(move msg: str) -> CliConfig {
         screenshot_path: .None,
         frames: 3i32,
         mode_2d: 0u8,
+        world_mode: 0u8,
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
         hud_overlay: false,
+        show_navmesh: false,
+        show_game_ui: false,
+        world_qa: false,
         physics_steps: 0i32,
         audio_qa: false,
         plugin_so_path: .None,
@@ -1120,9 +1429,13 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         screenshot_path: .None,
         frames: 3i32,
         mode_2d: 0u8,
+        world_mode: 0u8,
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
         hud_overlay: false,
+        show_navmesh: false,
+        show_game_ui: false,
+        world_qa: false,
         physics_steps: 0i32,
         audio_qa: false,
         plugin_so_path: .None,
@@ -1183,6 +1496,12 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
             cfg.physics_steps = parsed.to_i32()
         } else if arg == "--hud-overlay" {
             cfg.hud_overlay = true
+        } else if arg == "--navmesh" {
+            cfg.show_navmesh = true
+        } else if arg == "--game-ui" {
+            cfg.show_game_ui = true
+        } else if arg == "--world-qa" {
+            cfg.world_qa = true
         } else if arg == "--audio-qa" {
             cfg.audio_qa = true
         } else if arg == "--plugin-test" {
@@ -1196,15 +1515,20 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         } else if arg == "--mode" {
             i = i + 1u64
             if i >= args.len() {
-                return cli_error("missing mode after --mode (expected 3d|2d)")
+                return cli_error("missing mode after --mode (expected 3d|2d|world)")
             }
             let raw = args[i]
             if raw == "3d" {
                 cfg.mode_2d = 0u8
+                cfg.world_mode = 0u8
             } else if raw == "2d" {
                 cfg.mode_2d = 1u8
+                cfg.world_mode = 0u8
+            } else if raw == "world" {
+                cfg.mode_2d = 0u8
+                cfg.world_mode = 1u8
             } else {
-                return cli_error("invalid --mode value '$raw' (expected 3d|2d)")
+                return cli_error("invalid --mode value '$raw' (expected 3d|2d|world)")
             }
         } else if arg == "--render-path" {
             i = i + 1u64
@@ -1258,7 +1582,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--physics-steps <N>] [--audio-qa] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {
@@ -1268,6 +1592,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
         std.sys.Stdio.eprintln("blood-editor: smoke test failed")
         return 1u8
+    }
+    if cfg.world_qa {
+        return run_world_qa()
     }
     if cfg.audio_qa {
         return provide { Audio } {

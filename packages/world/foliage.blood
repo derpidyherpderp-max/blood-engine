@@ -1,0 +1,163 @@
+/// Biome-aware procedural foliage scattering and zero-allocation harmonic wind sway simulation.
+namespace blood_world
+
+/// Instanced foliage or boulder prop (`kind`: `0 = Pine`, `1 = Oak`, `2 = Boulder`).
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct FoliageInstance {
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub scale: f32,
+    pub yaw: f32,
+    pub phase: f32,
+    pub kind: u32,
+    pub pad0: u32,
+}
+
+priv fn hash01(seed: u32, ix: i32, iy: i32, ch: i32) -> f32 {
+    let n = noise.Noise { seed }
+    let h = n.hash(ix, iy, ch, 17)
+    ((h >> 8u32) & 0x00FFFFFFu32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Scatters up to `max_count` trees and boulders across `t`, filtering by slope, altitude,
+/// grass coverage (`grass > 0.35`), and road clearance (`road < 0.20`).
+pub fn scatter_foliage(t: TerrainChunk, max_count: u64, seed: u32) -> Vec<FoliageInstance> {
+    let out: Vec<FoliageInstance> = Vec.with_capacity(max_count)
+    if max_count == 0u64 || t.res < 2u32 {
+        return out
+    }
+
+    let min_h = std.f32.INFINITY
+    let max_h = std.f32.NEG_INFINITY
+    for h in t.heights {
+        if std.f32.is_finite(h) {
+            if h < min_h { min_h = h }
+            if h > max_h { max_h = h }
+        }
+    }
+    let span = std.f32.max(1.0f32, max_h - min_h)
+    let margin = std.f32.min(2.0f32, t.world_size * 0.06f32)
+    let usable = std.f32.max(1.0f32, t.world_size - 2.0f32 * margin)
+    let max_attempts = max_count * 12u64 + 64u64
+    let min_dist_sq = 1.6f32 * 1.6f32
+
+    for attempt in 0u64..max_attempts {
+        if out.len() >= max_count {
+            break
+        }
+        let ai = attempt.to_i32()
+        let ux = hash01(seed, ai, 1, 0)
+        let uz = hash01(seed, ai, 2, 1)
+        let wx = t.origin_x + margin + ux * usable
+        let wz = t.origin_z + margin + uz * usable
+
+        let splat = sample_splat(t, wx, wz)
+        let grass = splat[0]
+        let road = splat[3]
+        if grass <= 0.35f32 || road >= 0.20f32 {
+            continue
+        }
+
+        let n = sample_normal(t, wx, wz)
+        let h = sample_height(t, wx, wz)
+        let h_norm = std.f32.clamp((h - min_h) / span, 0.0f32, 1.0f32)
+        if h_norm > 0.86f32 {
+            continue
+        }
+
+        let kind_roll = hash01(seed, ai, 3, 2)
+        let is_boulder = kind_roll > 0.82f32 || (n.y < 0.80f32 && n.y >= 0.65f32)
+        if !is_boulder && n.y < 0.78f32 {
+            continue
+        }
+        if is_boulder && n.y < 0.65f32 {
+            continue
+        }
+
+        // Prevent close stacking against recently placed instances.
+        let too_close = false
+        let scan_start = if out.len() > 96u64 { out.len() - 96u64 } else { 0u64 }
+        for j in scan_start..out.len() {
+            let dx = out[j].px - wx
+            let dz = out[j].pz - wz
+            if dx * dx + dz * dz < min_dist_sq {
+                too_close = true
+                break
+            }
+        }
+        if too_close {
+            continue
+        }
+
+        let kind = if is_boulder {
+            2u32
+        } else if h_norm > 0.42f32 || kind_roll > 0.42f32 {
+            0u32
+        } else {
+            1u32
+        }
+
+        let scale_r = hash01(seed, ai, 4, 3)
+        let scale = if is_boulder {
+            0.55f32 + scale_r * 0.85f32
+        } else if kind == 0u32 {
+            0.80f32 + scale_r * 0.65f32
+        } else {
+            0.75f32 + scale_r * 0.55f32
+        }
+        let yaw = hash01(seed, ai, 5, 4) * std.f32.TAU
+        let phase = hash01(seed, ai, 6, 5) * std.f32.TAU
+
+        out.push(FoliageInstance {
+            px: wx,
+            py: h,
+            pz: wz,
+            scale,
+            yaw,
+            phase,
+            kind,
+            pad0: 0u32,
+        })
+    }
+    out
+}
+
+/// Evaluates zero-allocation per-instance wind sway displacement into `out_sway`.
+///
+/// Boulders (`kind == 2`) always receive `0.0`. Callers should pre-reserve `out_sway`
+/// to at least `foliage.len()` for strictly zero heap allocations on warm frames.
+pub fn update_foliage_wind(
+    foliage: [FoliageInstance],
+    time_s: f32,
+    wind_strength: f32,
+    mut out_sway: Vec<f32>,
+) {
+    let n = foliage.len()
+    let t = if std.f32.is_finite(time_s) { time_s } else { 0.0f32 }
+    let w = if std.f32.is_finite(wind_strength) { std.f32.clamp(wind_strength, 0.0f32, 5.0f32) } else { 0.0f32 }
+
+    if out_sway.len() < n {
+        out_sway.reserve(n - out_sway.len())
+        while out_sway.len() < n {
+            out_sway.push(0.0f32)
+        }
+    }
+    if out_sway.len() > n {
+        out_sway.truncate(n)
+    }
+
+    for i in 0u64..n {
+        let inst = foliage[i]
+        if inst.kind == 2u32 || w <= 0.0f32 {
+            out_sway[i] = 0.0f32
+        } else {
+            let gust = std.f32.sin(t * 1.45f32 + inst.px * 0.17f32 + inst.pz * 0.11f32 + inst.phase)
+            let flutter = std.f32.sin(t * 3.10f32 + inst.phase * 2.1f32) * 0.35f32
+            let flexibility = if inst.kind == 0u32 { 0.85f32 } else { 1.10f32 }
+            let val = (gust + flutter) * w * 0.12f32 * flexibility * inst.scale
+            out_sway[i] = if std.f32.is_finite(val) { val } else { 0.0f32 }
+        }
+    }
+}

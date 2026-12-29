@@ -1,0 +1,431 @@
+/// Zero-allocation SoA crowd simulation with pairwise RVO-style avoidance,
+/// right-hand head-on deadlock breaking, hard separation projection, and terrain snap.
+namespace blood_ai
+
+/// Sentinel `path_cursor` indicating an agent seeks its individual `(goal_x, goal_z)` rather
+/// than the shared NavMesh polyline.
+pub const NO_PATH_CURSOR: u32 = 0xffff_ffffu32
+
+/// SoA-packed crowd agent record.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct CrowdAgent {
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub vx: f32,
+    pub vz: f32,
+    pub goal_x: f32,
+    pub goal_z: f32,
+    pub radius: f32,
+    pub max_speed: f32,
+    pub active: u32,
+    pub path_cursor: u32,
+    pub pad0: u32,
+}
+
+/// Allocation-free warm-path crowd steering simulation.
+pub struct CrowdSim {
+    pub agents: CrowdAgent.SoA,
+    priv shared_path: Vec<math.Vec3>,
+    priv steer_vx: Vec<f32>,
+    priv steer_vz: Vec<f32>,
+    priv capacity: u64,
+}
+
+priv fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn clamp_crowd(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Creates a new `CrowdSim` pre-reserving `capacity` agents and zero-alloc steering scratch buffers.
+pub fn CrowdSim.new(capacity: u64) -> CrowdSim {
+    let cap = if capacity > 0u64 { capacity } else { 16u64 }
+    let agents = CrowdAgent.SoA.new()
+    agents.reserve(cap)
+    CrowdSim {
+        agents,
+        shared_path: Vec.with_capacity(64u64),
+        steer_vx: Vec.with_capacity(cap),
+        steer_vz: Vec.with_capacity(cap),
+        capacity: cap,
+    }
+}
+
+/// Appends an active agent and returns its dense index.
+pub fn CrowdSim.add_agent(
+    mut sim: CrowdSim,
+    pos: math.Vec3,
+    goal_x: f32,
+    goal_z: f32,
+    radius: f32,
+    max_speed: f32,
+) -> u32 {
+    let safe_r = sanitize_f32(radius, 0.45)
+    let clamped_r = if safe_r < 0.05 { 0.05 } else { safe_r }
+    let safe_spd = sanitize_f32(max_speed, 2.0)
+    let clamped_spd = if safe_spd < 0.0 { 0.0 } else { safe_spd }
+    let idx = sim.agents.len().to_u32()
+    sim.agents.push(CrowdAgent {
+        px: sanitize_f32(pos.x, 0.0),
+        py: sanitize_f32(pos.y, 0.0),
+        pz: sanitize_f32(pos.z, 0.0),
+        vx: 0.0,
+        vz: 0.0,
+        goal_x: sanitize_f32(goal_x, 0.0),
+        goal_z: sanitize_f32(goal_z, 0.0),
+        radius: clamped_r,
+        max_speed: clamped_spd,
+        active: 1u32,
+        path_cursor: NO_PATH_CURSOR,
+        pad0: 0u32,
+    })
+    sim.steer_vx.push(0.0)
+    sim.steer_vz.push(0.0)
+    if sim.agents.len() > sim.capacity {
+        sim.capacity = sim.agents.len()
+    }
+    idx
+}
+
+/// Assigns an individual goal `(goal_x, goal_z)` to agent `idx`, detaching it from any shared path.
+pub fn CrowdSim.set_agent_goal(mut sim: CrowdSim, idx: u32, goal_x: f32, goal_z: f32) {
+    let i = idx.to_u64()
+    if i >= sim.agents.len() {
+        return
+    }
+    sim.agents.goal_x[i] = sanitize_f32(goal_x, 0.0)
+    sim.agents.goal_z[i] = sanitize_f32(goal_z, 0.0)
+    sim.agents.path_cursor[i] = NO_PATH_CURSOR
+}
+
+/// Copies a shared waypoint polyline and resets all active agents to follow from waypoint `0`.
+pub fn CrowdSim.set_shared_path(mut sim: CrowdSim, path: [math.Vec3]) {
+    sim.shared_path.clear()
+    for i in 0u64..path.len() {
+        let p = path[i]
+        if p.is_finite() {
+            sim.shared_path.push(p)
+        }
+    }
+    if sim.shared_path.len() == 0u64 {
+        for i in 0u64..sim.agents.len() {
+            sim.agents.path_cursor[i] = NO_PATH_CURSOR
+        }
+    } else {
+        for i in 0u64..sim.agents.len() {
+            if sim.agents.active[i] != 0u32 {
+                sim.agents.path_cursor[i] = 0u32
+            }
+        }
+    }
+}
+
+/// Returns the number of registered agents.
+pub fn CrowdSim.agent_count(sim: CrowdSim) -> u64 {
+    sim.agents.len()
+}
+
+/// Returns agent `idx`'s world position, or `Vec3.ZERO` when out of bounds.
+pub fn CrowdSim.agent_pos(sim: CrowdSim, idx: u32) -> math.Vec3 {
+    let i = idx.to_u64()
+    if i >= sim.agents.len() {
+        math.Vec3.ZERO
+    } else {
+        math.Vec3.new(sim.agents.px[i], sim.agents.py[i], sim.agents.pz[i])
+    }
+}
+
+/// Returns agent `idx`'s planar `(vx, vz)` velocity, or `Vec2.ZERO` when out of bounds.
+pub fn CrowdSim.agent_vel(sim: CrowdSim, idx: u32) -> math.Vec2 {
+    let i = idx.to_u64()
+    if i >= sim.agents.len() {
+        math.Vec2.ZERO
+    } else {
+        math.Vec2.new(sim.agents.vx[i], sim.agents.vz[i])
+    }
+}
+
+/// Returns agent `idx`'s radius, or `0.0` when out of bounds.
+pub fn CrowdSim.agent_radius(sim: CrowdSim, idx: u32) -> f32 {
+    let i = idx.to_u64()
+    if i >= sim.agents.len() { 0.0 } else { sim.agents.radius[i] }
+}
+
+/// Returns agent `idx`'s maximum planar speed, or `0.0` when out of bounds.
+pub fn CrowdSim.agent_max_speed(sim: CrowdSim, idx: u32) -> f32 {
+    let i = idx.to_u64()
+    if i >= sim.agents.len() { 0.0 } else { sim.agents.max_speed[i] }
+}
+
+priv fn clamp_vec2_mag(x: f32, z: f32, max_len: f32) -> (f32, f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) || !std.f32.is_finite(max_len) || max_len <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let lsq = x * x + z * z
+    if !std.f32.is_finite(lsq) {
+        return (0.0, 0.0)
+    }
+    let max_sq = max_len * max_len
+    if lsq > max_sq && lsq > 1.0e-12 {
+        let s = max_len / std.f32.sqrt(lsq)
+        (x * s, z * s)
+    } else {
+        (x, z)
+    }
+}
+
+/// Advances all active agents with zero heap allocations: waypoint progression, preferred
+/// arrival velocity, pairwise RVO/separation steering with right-hand deadlock breaking,
+/// speed clamping, hard pairwise separation projection, and terrain surface snap.
+pub fn CrowdSim.step(
+    mut sim: CrowdSim,
+    dt: f32,
+    heights: [f32],
+    cols: u32,
+    rows: u32,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+) {
+    if !std.f32.is_finite(dt) || dt <= 0.0 {
+        return
+    }
+    let step_dt = if dt > 0.1 { 0.1 } else { dt }
+    let n = sim.agents.len()
+    if n == 0u64 {
+        return
+    }
+    let shared_len = sim.shared_path.len()
+
+    // Compute desired steered velocities into pre-allocated scratch arrays.
+    for i in 0u64..n {
+        if sim.agents.active[i] == 0u32 {
+            sim.steer_vx[i] = 0.0
+            sim.steer_vz[i] = 0.0
+            continue
+        }
+        let px_i = sim.agents.px[i]
+        let pz_i = sim.agents.pz[i]
+        let r_i = sim.agents.radius[i]
+        let max_spd = sim.agents.max_speed[i]
+
+        let tx = sim.agents.goal_x[i]
+        let tz = sim.agents.goal_z[i]
+        let cur = sim.agents.path_cursor[i]
+        if shared_len > 0u64 && cur != NO_PATH_CURSOR {
+            let ci = cur.to_u64()
+            let idx_wp = if ci < shared_len { ci } else { shared_len - 1u64 }
+            let wp = sim.shared_path[idx_wp]
+            tx = wp.x
+            tz = wp.z
+            let ddx = tx - px_i
+            let ddz = tz - pz_i
+            let wp_dist = std.f32.sqrt(ddx * ddx + ddz * ddz)
+            let advance_r = if r_i * 1.5 > 0.65 { r_i * 1.5 } else { 0.65 }
+            if wp_dist < advance_r && idx_wp + 1u64 < shared_len {
+                let next_idx = idx_wp + 1u64
+                sim.agents.path_cursor[i] = next_idx.to_u32()
+                let wp_next = sim.shared_path[next_idx]
+                tx = wp_next.x
+                tz = wp_next.z
+            }
+        }
+
+        let gx = tx - px_i
+        let gz = tz - pz_i
+        let gdist = std.f32.sqrt(gx * gx + gz * gz)
+        let pref_vx = 0.0
+        let pref_vz = 0.0
+        let pdir_x = 0.0
+        let pdir_z = 0.0
+        if gdist > 0.05 && max_spd > 0.0 {
+            pdir_x = gx / gdist
+            pdir_z = gz / gdist
+            let arrive_r = if r_i * 1.5 > 0.55 { r_i * 1.5 } else { 0.55 }
+            let speed_scale = if gdist < arrive_r { gdist / arrive_r } else { 1.0 }
+            pref_vx = pdir_x * max_spd * speed_scale
+            pref_vz = pdir_z * max_spd * speed_scale
+        }
+
+        let avoid_x = 0.0
+        let avoid_z = 0.0
+        let vx_i = sim.agents.vx[i]
+        let vz_i = sim.agents.vz[i]
+        let horizon: f32 = 1.6
+
+        for j in 0u64..n {
+            if j == i || sim.agents.active[j] == 0u32 {
+                continue
+            }
+            let r_j = sim.agents.radius[j]
+            let sum_r = r_i + r_j
+            let rel_x = sim.agents.px[j] - px_i
+            let rel_z = sim.agents.pz[j] - pz_i
+            let dist_sq = rel_x * rel_x + rel_z * rel_z
+            let sense_r = sum_r * 3.5 + 1.5
+            if dist_sq > sense_r * sense_r {
+                continue
+            }
+            let dist = std.f32.sqrt(dist_sq)
+            let dir_x = if dist > 0.0001 {
+                rel_x / dist
+            } else if i < j {
+                1.0
+            } else {
+                -1.0
+            }
+            let dir_z = if dist > 0.0001 { rel_z / dist } else { 0.0 }
+
+            // Direct proximity separation push plus right-hand tangent bias when approaching head-on.
+            let pad_r = sum_r + 0.35
+            let facing = pdir_x * dir_x + pdir_z * dir_z
+            if dist < pad_r {
+                let pen = (pad_r - dist) / 0.35
+                let strength = max_spd * 1.35 * pen
+                avoid_x = avoid_x - dir_x * strength
+                avoid_z = avoid_z - dir_z * strength
+                if facing > 0.1 {
+                    let lat_x = -pdir_z
+                    let lat_z = pdir_x
+                    let lat_push = max_spd * 2.2 * pen * facing
+                    avoid_x = avoid_x + lat_x * lat_push
+                    avoid_z = avoid_z + lat_z * lat_push
+                }
+            }
+
+            // RVO-style predictive time-to-closest-approach steering.
+            let rvo_vx = pref_vx - 0.5 * (vx_i + sim.agents.vx[j])
+            let rvo_vz = pref_vz - 0.5 * (vz_i + sim.agents.vz[j])
+            let rv_sq = rvo_vx * rvo_vx + rvo_vz * rvo_vz
+            if rv_sq > 0.0001 {
+                let t_c = clamp_crowd(-(rel_x * rvo_vx + rel_z * rvo_vz) / rv_sq, 0.0, horizon)
+                if t_c > 0.0 {
+                    let sep_x = rel_x + rvo_vx * t_c
+                    let sep_z = rel_z + rvo_vz * t_c
+                    let sep_d = std.f32.sqrt(sep_x * sep_x + sep_z * sep_z)
+                    let clear_r = sum_r + 0.35
+                    if sep_d < clear_r {
+                        let urgency = (clear_r - sep_d) / clear_r
+                        let weight = (horizon - t_c) / horizon + 0.35
+                        let push = max_spd * 1.35 * urgency * weight
+                        if sep_d > 0.001 {
+                            avoid_x = avoid_x - (sep_x / sep_d) * push
+                            avoid_z = avoid_z - (sep_z / sep_d) * push
+                        } else {
+                            // Deterministic right-hand sidestep when centers align exactly.
+                            avoid_x = avoid_x - dir_z * push
+                            avoid_z = avoid_z + dir_x * push
+                        }
+                        // Symmetric right-hand tangent bias prevents head-on stalling.
+                        if facing > 0.1 {
+                            let lat_x = -pdir_z
+                            let lat_z = pdir_x
+                            let lat_push = max_spd * 2.5 * urgency * facing
+                            avoid_x = avoid_x + lat_x * lat_push
+                            avoid_z = avoid_z + lat_z * lat_push
+                        }
+                    }
+                }
+            }
+        }
+
+        let target_vx = pref_vx + avoid_x
+        let target_vz = pref_vz + avoid_z
+        let (tvx, tvz) = clamp_vec2_mag(target_vx, target_vz, max_spd)
+        let blend = clamp_crowd(step_dt * 10.0, 0.15, 1.0)
+        let nvx = vx_i + (tvx - vx_i) * blend
+        let nvz = vz_i + (tvz - vz_i) * blend
+        let (cvx, cvz) = clamp_vec2_mag(nvx, nvz, max_spd)
+        sim.steer_vx[i] = cvx
+        sim.steer_vz[i] = cvz
+    }
+
+    // Integrate positions.
+    for i in 0u64..n {
+        if sim.agents.active[i] == 0u32 {
+            continue
+        }
+        let nvx = sim.steer_vx[i]
+        let nvz = sim.steer_vz[i]
+        sim.agents.vx[i] = nvx
+        sim.agents.vz[i] = nvz
+        let npx = sim.agents.px[i] + nvx * step_dt
+        let npz = sim.agents.pz[i] + nvz * step_dt
+        sim.agents.px[i] = sanitize_f32(npx, sim.agents.px[i])
+        sim.agents.pz[i] = sanitize_f32(npz, sim.agents.pz[i])
+    }
+
+    // Two hard positional projection passes prevent overlap even during head-on crossing.
+    for _iter in 0u32..2u32 {
+        for i in 0u64..n {
+            if sim.agents.active[i] == 0u32 {
+                continue
+            }
+            for j in (i + 1u64)..n {
+                if sim.agents.active[j] == 0u32 {
+                    continue
+                }
+                let min_d = sim.agents.radius[i] + sim.agents.radius[j]
+                let dx = sim.agents.px[j] - sim.agents.px[i]
+                let dz = sim.agents.pz[j] - sim.agents.pz[i]
+                let dsq = dx * dx + dz * dz
+                if dsq < min_d * min_d {
+                    let d = std.f32.sqrt(dsq)
+                    let nx = if d > 0.0001 { dx / d } else { 1.0 }
+                    let nz = if d > 0.0001 { dz / d } else { 0.0 }
+                    let corr = (min_d - d) * 0.501
+                    sim.agents.px[i] = sim.agents.px[i] - nx * corr
+                    sim.agents.pz[i] = sim.agents.pz[i] - nz * corr
+                    sim.agents.px[j] = sim.agents.px[j] + nx * corr
+                    sim.agents.pz[j] = sim.agents.pz[j] + nz * corr
+                }
+            }
+        }
+    }
+
+    // Optional terrain bounds clamp and surface height snap.
+    let has_terrain = cols >= 2u32 && rows >= 2u32
+        && std.f32.is_finite(cell_size) && cell_size > 0.0001
+        && heights.len() >= cols.to_u64() * rows.to_u64()
+    let max_x = origin_x + (cols.to_f32() - 1.0) * cell_size
+    let max_z = origin_z + (rows.to_f32() - 1.0) * cell_size
+    for i in 0u64..n {
+        if sim.agents.active[i] == 0u32 {
+            continue
+        }
+        let px = sim.agents.px[i]
+        let pz = sim.agents.pz[i]
+        if has_terrain {
+            let r = sim.agents.radius[i]
+            let lo_x = origin_x + r
+            let hi_x = max_x - r
+            let lo_z = origin_z + r
+            let hi_z = max_z - r
+            if lo_x < hi_x {
+                px = clamp_crowd(px, lo_x, hi_x)
+            } else {
+                px = clamp_crowd(px, origin_x, max_x)
+            }
+            if lo_z < hi_z {
+                pz = clamp_crowd(pz, lo_z, hi_z)
+            } else {
+                pz = clamp_crowd(pz, origin_z, max_z)
+            }
+            sim.agents.px[i] = px
+            sim.agents.pz[i] = pz
+            sim.agents.py[i] = sample_terrain_height(heights, cols, rows, cell_size, origin_x, origin_z, px, pz)
+        }
+    }
+}

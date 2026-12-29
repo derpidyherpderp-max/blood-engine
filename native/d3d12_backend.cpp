@@ -32,7 +32,7 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "ole32.lib")
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 14 M3 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 18 M4 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -40,6 +40,8 @@ static_assert(sizeof(GpuLight) == 48 && alignof(GpuLight) == 4, "GpuLight ABI mi
 static_assert(sizeof(PostProcessConfig) == 48 && alignof(PostProcessConfig) == 4, "PostProcessConfig ABI mismatch");
 static_assert(sizeof(Sprite2DInstance) == 64 && alignof(Sprite2DInstance) == 4, "Sprite2DInstance ABI mismatch");
 static_assert(sizeof(Light2DInstance) == 36 && alignof(Light2DInstance) == 4, "Light2DInstance ABI mismatch");
+static_assert(sizeof(ParticleInstance) == 48 && alignof(ParticleInstance) == 4, "ParticleInstance ABI mismatch");
+static_assert(sizeof(DebugLine3D) == 48 && alignof(DebugLine3D) == 4, "DebugLine3D ABI mismatch");
 static_assert(sizeof(InputSnapshot) == 60 && alignof(InputSnapshot) == 4, "InputSnapshot ABI mismatch");
 static_assert(sizeof(EditorUiState) == 144 && alignof(EditorUiState) == 8, "EditorUiState ABI mismatch");
 static_assert(sizeof(HierarchyItem) == 48 && alignof(HierarchyItem) == 4, "HierarchyItem ABI mismatch");
@@ -47,6 +49,8 @@ static_assert(sizeof(AssetEntry) == 80 && alignof(AssetEntry) == 4, "AssetEntry 
 static_assert(sizeof(ConsoleEntry) == 132 && alignof(ConsoleEntry) == 1, "ConsoleEntry ABI mismatch");
 static_assert(sizeof(AudioMixerState) == 96 && alignof(AudioMixerState) == 4, "AudioMixerState ABI mismatch");
 static_assert(sizeof(ScriptStudioState) == 64 && alignof(ScriptStudioState) == 4, "ScriptStudioState ABI mismatch");
+static_assert(sizeof(UiQuad2D) == 64 && alignof(UiQuad2D) == 4, "UiQuad2D ABI mismatch");
+static_assert(sizeof(WorldStudioState) == 80 && alignof(WorldStudioState) == 4, "WorldStudioState ABI mismatch");
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -57,6 +61,9 @@ constexpr uint32_t kMaxInstances = 8192u;
 constexpr uint32_t kMaxLights = 64u;
 constexpr uint32_t kMaxSprites = 4096u;
 constexpr uint32_t kMaxLights2D = 64u;
+constexpr uint32_t kMaxParticles = 4096u;
+constexpr uint32_t kMaxDebugLines = 4096u;
+constexpr uint32_t kMaxUiQuads = 256u;
 constexpr UINT kSrvHeapCapacity = 4096u;
 // RTV heap: [0..2] swapchain backbuffers, [3] RT3 pick/entity_id, [4..6] Deferred G-Buffer RT0..RT2.
 constexpr UINT kRtvCount = kFramesInFlight + 4u;
@@ -122,6 +129,12 @@ struct FrameContext {
     Sprite2DInstance* sprite_mapped = nullptr;
     ID3D12Resource* light2d_buf = nullptr;
     Light2DInstance* light2d_mapped = nullptr;
+    ID3D12Resource* particle_buf = nullptr;
+    ParticleInstance* particle_mapped = nullptr;
+    ID3D12Resource* line_buf = nullptr;
+    DebugLine3D* line_mapped = nullptr;
+    ID3D12Resource* ui_quad_buf = nullptr;
+    UiQuad2D* ui_quad_mapped = nullptr;
     ID3D12Resource* pick_readback = nullptr;
     uint32_t pick_row_pitch = 0u;
     bool has_pick_data = false;
@@ -1226,6 +1239,147 @@ float4 PSMain2D(VS2DOut p) : SV_TARGET0 {
 }
 )";
 
+// GPU Compute particle simulation shader (cs_5_0, [numthreads(64,1,1)], matching ParticleInstance 48B).
+const char* kParticleComputeShaderSrc = R"(
+struct GpuParticle {
+    float3 pos;
+    float  size;
+    float3 vel;
+    float  age_norm;
+    float4 color;
+};
+
+cbuffer ParticleSimCB : register(b0) {
+    uint  g_particle_count;
+    float g_dt;
+    float g_wind_x;
+    float g_wind_z;
+};
+
+RWStructuredBuffer<GpuParticle> g_particles_uav : register(u0);
+
+[numthreads(64, 1, 1)]
+void CSParticleSim(uint3 dtid : SV_DispatchThreadID) {
+    uint idx = dtid.x;
+    if (idx >= g_particle_count) return;
+
+    GpuParticle p = g_particles_uav[idx];
+    float drag = max(1.0 - 0.15 * g_dt, 0.5);
+    p.vel.x = p.vel.x * drag + g_wind_x * g_dt;
+    p.vel.z = p.vel.z * drag + g_wind_z * g_dt;
+    p.pos += p.vel * g_dt;
+    p.age_norm = saturate(p.age_norm + g_dt * 0.25);
+    g_particles_uav[idx] = p;
+}
+)";
+
+// 3D reverse-Z depth-tested debug line shader (NavMesh grid flags==0, A* funnel path flags==1).
+const char* kDebugLineShaderSrc = R"(
+cbuffer FrameCB : register(b0) {
+    float4 vp_c0;
+    float4 vp_c1;
+    float4 vp_c2;
+    float4 vp_c3;
+};
+
+struct GpuDebugLine {
+    float3 p0;
+    float  width;
+    float3 p1;
+    uint   flags;
+    float4 color;
+};
+
+StructuredBuffer<GpuDebugLine> g_lines : register(t0);
+
+struct VSLineOut {
+    float4 pos   : SV_POSITION;
+    float4 color : COLOR0;
+};
+
+VSLineOut VSLine(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    GpuDebugLine ln = g_lines[iid];
+    float3 wp = (vid == 0u) ? ln.p0 : ln.p1;
+    float4 clip = vp_c0 * wp.x + vp_c1 * wp.y + vp_c2 * wp.z + vp_c3;
+    float bias = (ln.flags == 1u) ? 0.0018 : 0.0012;
+    clip.z = min(clip.z + bias * clip.w, clip.w);
+
+    VSLineOut o;
+    o.pos = clip;
+    o.color = saturate(ln.color);
+    return o;
+}
+
+float4 PSLine(VSLineOut p) : SV_TARGET0 {
+    return p.color;
+}
+)";
+
+// Camera-facing additive soft radial glow particle billboard shader.
+const char* kParticleBillboardShaderSrc = R"(
+cbuffer FrameCB : register(b0) {
+    float4 vp_c0;
+    float4 vp_c1;
+    float4 vp_c2;
+    float4 vp_c3;
+};
+
+struct GpuParticle {
+    float3 pos;
+    float  size;
+    float3 vel;
+    float  age_norm;
+    float4 color;
+};
+
+StructuredBuffer<GpuParticle> g_particles : register(t0);
+
+struct VSParticleOut {
+    float4 pos   : SV_POSITION;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+VSParticleOut VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    GpuParticle pt = g_particles[iid];
+    float2 corner;
+    if (vid == 0u) corner = float2(-1.0, -1.0);
+    else if (vid == 1u) corner = float2( 1.0, -1.0);
+    else if (vid == 2u) corner = float2( 1.0,  1.0);
+    else if (vid == 3u) corner = float2(-1.0, -1.0);
+    else if (vid == 4u) corner = float2( 1.0,  1.0);
+    else corner = float2(-1.0,  1.0);
+
+    float3 row0 = float3(vp_c0.x, vp_c1.x, vp_c2.x);
+    float3 row1 = float3(vp_c0.y, vp_c1.y, vp_c2.y);
+    float r0_len = length(row0);
+    float r1_len = length(row1);
+    float3 right_dir = (r0_len > 1e-5) ? (row0 / r0_len) : float3(1.0, 0.0, 0.0);
+    float3 up_dir    = (r1_len > 1e-5) ? (row1 / r1_len) : float3(0.0, 1.0, 0.0);
+
+    float radius = max(pt.size * 0.75, 0.04);
+    float3 wp = pt.pos + (right_dir * corner.x + up_dir * corner.y) * radius;
+    float4 clip = vp_c0 * wp.x + vp_c1 * wp.y + vp_c2 * wp.z + vp_c3;
+    clip.z = min(clip.z + 0.0008 * clip.w, clip.w);
+
+    VSParticleOut o;
+    o.pos = clip;
+    o.uv = corner;
+    o.color = saturate(pt.color);
+    return o;
+}
+
+float4 PSParticle(VSParticleOut p) : SV_TARGET0 {
+    float r2 = dot(p.uv, p.uv);
+    if (r2 >= 1.0) discard;
+    float rim = 1.0 - r2;
+    float glow = rim * rim * 0.82 + exp(-r2 * 9.5) * 0.65;
+    float core = exp(-r2 * 16.0) * 0.35;
+    float3 rgb = p.color.rgb * glow + float3(1.0, 0.92, 0.70) * core;
+    return float4(saturate(rgb), saturate(p.color.a * glow));
+}
+)";
+
 HWND g_hwnd = nullptr;
 int32_t g_width = 1280;
 int32_t g_height = 720;
@@ -1275,12 +1429,47 @@ ID3D12RootSignature* g_root_sig_2d = nullptr;
 ID3D12PipelineState* g_pso_2d = nullptr;
 ID3D12PipelineState* g_pso_2d_add = nullptr;
 
+ID3D12Resource* g_particle_uav_buf = nullptr;
+ID3D12RootSignature* g_root_sig_compute = nullptr;
+ID3D12PipelineState* g_pso_particle_cs = nullptr;
+ID3D12RootSignature* g_root_sig_lines = nullptr;
+ID3D12PipelineState* g_pso_3d_lines = nullptr;
+ID3D12RootSignature* g_root_sig_particles = nullptr;
+ID3D12PipelineState* g_pso_particles = nullptr;
+
 GpuTexture g_default_white_tex = {};
 std::unordered_map<uint32_t, GpuMesh> g_meshes;
 std::unordered_map<uint32_t, GpuTexture> g_textures;
 std::vector<PendingTexUpload> g_pending_tex_uploads;
 std::vector<RetiredResource> g_retired_resources;
 std::vector<size_t> g_sprite_order;
+
+std::vector<ParticleInstance> g_particles;
+std::vector<DebugLine3D> g_debug_lines;
+std::vector<UiQuad2D> g_ui_quads;
+WorldStudioState g_world_ui = {};
+bool g_has_world_ui = false;
+
+struct PendingWorldUiEdits {
+    bool dirty_world_mode = false;
+    bool dirty_show_navmesh = false;
+    bool dirty_show_game_ui = false;
+    bool dirty_show_particles = false;
+    bool dirty_brush_mode = false;
+    bool dirty_brush_radius = false;
+    bool dirty_wind_strength = false;
+    uint8_t world_mode = 0u;
+    uint8_t show_navmesh = 0u;
+    uint8_t show_game_ui = 0u;
+    uint8_t show_particles = 0u;
+    uint8_t brush_mode = 0u;
+    uint8_t act_erode = 0u;
+    uint8_t act_bake_nav = 0u;
+    uint8_t act_rebind_demo = 0u;
+    float brush_radius = 1.0f;
+    float wind_strength = 0.0f;
+};
+PendingWorldUiEdits g_world_ui_pending = {};
 
 // WASAPI 48 kHz stereo render thread + capture ring buffer fallback (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
@@ -2231,6 +2420,183 @@ bool CreatePipelines() {
     }
     vs_fs->Release();
     ps_def->Release();
+
+    // M4 Compute Particle Simulation Root Signature: b0 (4 32-bit constants), u0 (root UAV).
+    D3D12_ROOT_PARAMETER params_cs[2] = {};
+    params_cs[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params_cs[0].Constants.ShaderRegister = 0u;
+    params_cs[0].Constants.Num32BitValues = 4u;
+    params_cs[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params_cs[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params_cs[1].Descriptor.ShaderRegister = 0u;
+    params_cs[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsd_cs = {};
+    rsd_cs.NumParameters = 2u;
+    rsd_cs.pParameters = params_cs;
+    rsd_cs.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    if (FAILED(D3D12SerializeRootSignature(&rsd_cs, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(g_device->CreateRootSignature(0u, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_root_sig_compute)))) {
+        sig_blob->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    sig_blob->Release();
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    ID3DBlob* cs_particles = nullptr;
+    if (FAILED(D3DCompile(kParticleComputeShaderSrc, std::strlen(kParticleComputeShaderSrc),
+                          nullptr, nullptr, nullptr, "CSParticleSim", "cs_5_0", 0u, 0u, &cs_particles, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cs_pso_desc = {};
+    cs_pso_desc.pRootSignature = g_root_sig_compute;
+    cs_pso_desc.CS = { cs_particles->GetBufferPointer(), cs_particles->GetBufferSize() };
+    if (FAILED(g_device->CreateComputePipelineState(&cs_pso_desc, IID_PPV_ARGS(&g_pso_particle_cs)))) {
+        cs_particles->Release();
+        return false;
+    }
+    cs_particles->Release();
+
+    // Shared M4 overlay root signature layout: b0 (CBV FrameCB), t0 (root SRV).
+    auto create_overlay_rs = [&](ID3D12RootSignature** out_rs) -> bool {
+        D3D12_ROOT_PARAMETER oparams[2] = {};
+        oparams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        oparams[0].Descriptor.ShaderRegister = 0u;
+        oparams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+
+        oparams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        oparams[1].Descriptor.ShaderRegister = 0u;
+        oparams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+
+        D3D12_ROOT_SIGNATURE_DESC orsd = {};
+        orsd.NumParameters = 2u;
+        orsd.pParameters = oparams;
+        orsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        if (FAILED(D3D12SerializeRootSignature(&orsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob))) {
+            if (err_blob) err_blob->Release();
+            return false;
+        }
+        const HRESULT hr = g_device->CreateRootSignature(0u, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
+                                                         IID_PPV_ARGS(out_rs));
+        sig_blob->Release();
+        if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+        return SUCCEEDED(hr);
+    };
+
+    // 3D Debug Lines PSO (reverse-Z depth-tested LINELIST).
+    if (!create_overlay_rs(&g_root_sig_lines)) return false;
+    ID3DBlob* vs_line = nullptr;
+    ID3DBlob* ps_line = nullptr;
+    if (FAILED(D3DCompile(kDebugLineShaderSrc, std::strlen(kDebugLineShaderSrc),
+                          nullptr, nullptr, nullptr, "VSLine", "vs_5_0", 0u, 0u, &vs_line, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(D3DCompile(kDebugLineShaderSrc, std::strlen(kDebugLineShaderSrc),
+                          nullptr, nullptr, nullptr, "PSLine", "ps_5_0", 0u, 0u, &ps_line, &err_blob))) {
+        vs_line->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC line_pso_desc = {};
+    line_pso_desc.pRootSignature = g_root_sig_lines;
+    line_pso_desc.VS = { vs_line->GetBufferPointer(), vs_line->GetBufferSize() };
+    line_pso_desc.PS = { ps_line->GetBufferPointer(), ps_line->GetBufferSize() };
+    line_pso_desc.InputLayout = { nullptr, 0u };
+    line_pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    line_pso_desc.NumRenderTargets = 1u;
+    line_pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    line_pso_desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    line_pso_desc.SampleDesc.Count = 1u;
+    line_pso_desc.SampleMask = UINT_MAX;
+    line_pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    line_pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    line_pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    line_pso_desc.DepthStencilState.DepthEnable = TRUE;
+    line_pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    line_pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    D3D12_RENDER_TARGET_BLEND_DESC& lrtb = line_pso_desc.BlendState.RenderTarget[0];
+    lrtb.BlendEnable = TRUE;
+    lrtb.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    lrtb.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    lrtb.BlendOp = D3D12_BLEND_OP_ADD;
+    lrtb.SrcBlendAlpha = D3D12_BLEND_ONE;
+    lrtb.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    lrtb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    lrtb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+    if (FAILED(g_device->CreateGraphicsPipelineState(&line_pso_desc, IID_PPV_ARGS(&g_pso_3d_lines)))) {
+        vs_line->Release();
+        ps_line->Release();
+        return false;
+    }
+    vs_line->Release();
+    ps_line->Release();
+
+    // Additive Particle Billboard PSO (reverse-Z depth-tested soft radial glow).
+    if (!create_overlay_rs(&g_root_sig_particles)) return false;
+    ID3DBlob* vs_pt = nullptr;
+    ID3DBlob* ps_pt = nullptr;
+    if (FAILED(D3DCompile(kParticleBillboardShaderSrc, std::strlen(kParticleBillboardShaderSrc),
+                          nullptr, nullptr, nullptr, "VSParticle", "vs_5_0", 0u, 0u, &vs_pt, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(D3DCompile(kParticleBillboardShaderSrc, std::strlen(kParticleBillboardShaderSrc),
+                          nullptr, nullptr, nullptr, "PSParticle", "ps_5_0", 0u, 0u, &ps_pt, &err_blob))) {
+        vs_pt->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pt_pso_desc = {};
+    pt_pso_desc.pRootSignature = g_root_sig_particles;
+    pt_pso_desc.VS = { vs_pt->GetBufferPointer(), vs_pt->GetBufferSize() };
+    pt_pso_desc.PS = { ps_pt->GetBufferPointer(), ps_pt->GetBufferSize() };
+    pt_pso_desc.InputLayout = { nullptr, 0u };
+    pt_pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pt_pso_desc.NumRenderTargets = 1u;
+    pt_pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pt_pso_desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pt_pso_desc.SampleDesc.Count = 1u;
+    pt_pso_desc.SampleMask = UINT_MAX;
+    pt_pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pt_pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pt_pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    pt_pso_desc.DepthStencilState.DepthEnable = TRUE;
+    pt_pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    pt_pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    D3D12_RENDER_TARGET_BLEND_DESC& prtb = pt_pso_desc.BlendState.RenderTarget[0];
+    prtb.BlendEnable = TRUE;
+    prtb.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    prtb.DestBlend = D3D12_BLEND_ONE;
+    prtb.BlendOp = D3D12_BLEND_OP_ADD;
+    prtb.SrcBlendAlpha = D3D12_BLEND_ONE;
+    prtb.DestBlendAlpha = D3D12_BLEND_ONE;
+    prtb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    prtb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+    if (FAILED(g_device->CreateGraphicsPipelineState(&pt_pso_desc, IID_PPV_ARGS(&g_pso_particles)))) {
+        vs_pt->Release();
+        ps_pt->Release();
+        return false;
+    }
+    vs_pt->Release();
+    ps_pt->Release();
     return true;
 }
 
@@ -2308,6 +2674,68 @@ const char* AssetKindBadge(uint8_t kind, ImVec4& out_col) {
     }
 }
 
+void DrawGameUiQuadsImGui() {
+    if (g_ui_quads.empty()) return;
+    if (g_has_world_ui && g_world_ui.show_game_ui == 0u) return;
+
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    if (!bg) return;
+
+    for (const UiQuad2D& q : g_ui_quads) {
+        if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.w) || !std::isfinite(q.h) ||
+            q.w <= 0.0f || q.h <= 0.0f || q.a <= 0.002f) {
+            continue;
+        }
+        const ImVec2 p0(q.x, q.y);
+        const ImVec2 p1(q.x + q.w, q.y + q.h);
+        const ImU32 fill_col = ImGui::ColorConvertFloat4ToU32(
+            ImVec4(std::clamp(q.r, 0.0f, 1.0f),
+                   std::clamp(q.g, 0.0f, 1.0f),
+                   std::clamp(q.b, 0.0f, 1.0f),
+                   std::clamp(q.a, 0.0f, 1.0f)));
+        const float bpx = std::isfinite(q.border_px) ? std::clamp(q.border_px, 0.0f, 4.0f) : 0.0f;
+        const ImU32 border_col = ImGui::ColorConvertFloat4ToU32(
+            ImVec4(std::min(std::clamp(q.r, 0.0f, 1.0f) + 0.20f, 1.0f),
+                   std::min(std::clamp(q.g, 0.0f, 1.0f) + 0.26f, 1.0f),
+                   std::min(std::clamp(q.b, 0.0f, 1.0f) + 0.34f, 1.0f),
+                   std::max(std::clamp(q.a, 0.0f, 1.0f), 0.85f)));
+        char lbl[25];
+        CopyBoundedString(lbl, sizeof(lbl), q.label, sizeof(q.label));
+
+        if (q.kind == 0u) {
+            bg->AddRectFilled(p0, p1, fill_col, 3.0f);
+            if (bpx >= 0.5f) {
+                bg->AddRect(p0, p1, border_col, 3.0f, 0, bpx);
+            }
+            if (lbl[0] != '\0') {
+                bg->AddText(ImVec2(q.x + 8.0f, q.y + 5.0f), IM_COL32(224, 234, 248, 255), lbl);
+            }
+        } else if (q.kind == 1u) {
+            bg->AddRectFilled(p0, p1, IM_COL32(18, 24, 36, 210), 2.0f);
+            bg->AddRectFilled(p0, p1, fill_col, 2.0f);
+            if (q.h >= 6.0f) {
+                bg->AddRectFilled(p0, ImVec2(p1.x, q.y + 2.0f), IM_COL32(255, 255, 255, 48), 1.0f);
+            }
+            if (lbl[0] != '\0') {
+                const float ty = q.y + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
+                bg->AddText(ImVec2(q.x + 6.0f, ty), IM_COL32(244, 248, 255, 255), lbl);
+            }
+        } else if (q.kind == 2u) {
+            bg->AddRectFilled(p0, p1, fill_col, 4.0f);
+            bg->AddRect(p0, p1, border_col, 4.0f, 0, std::max(bpx, 1.0f));
+            if (lbl[0] != '\0') {
+                const float ty = q.y + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
+                bg->AddText(ImVec2(q.x + 9.0f, ty + 1.0f), IM_COL32(10, 14, 22, 190), lbl);
+                bg->AddText(ImVec2(q.x + 8.0f, ty), IM_COL32(236, 244, 255, 255), lbl);
+            }
+        } else if (q.kind == 3u && lbl[0] != '\0') {
+            const float ty = q.y + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
+            bg->AddText(ImVec2(q.x + 1.0f, ty + 1.0f), IM_COL32(10, 14, 22, 200), lbl);
+            bg->AddText(ImVec2(q.x, ty), fill_col, lbl);
+        }
+    }
+}
+
 void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
                   const AssetEntry* assets, size_t asset_count,
                   const ConsoleEntry* logs, size_t log_count,
@@ -2319,6 +2747,7 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
     ImGui::NewFrame();
 
     ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+    DrawGameUiQuadsImGui();
 
     if (audio_ui) {
         audio_ui->act_trigger_sfx = 0u;
@@ -2696,7 +3125,9 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
             ImGui::SameLine();
             bool hud = (script_ui->hud_overlay_mode != 0u);
             if (ImGui::Checkbox("Studio HUD Overlay", &hud)) {
-                script_ui->hud_overlay_mode = hud ? 1u : 0u;
+                script_ui->hud_overlay_mode = hud
+                    ? ((g_has_world_ui && g_world_ui.world_mode != 0u) ? 2u : 1u)
+                    : 0u;
             }
         } else {
             ImGui::TextDisabled("Blueprint state unavailable.");
@@ -2708,7 +3139,7 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
     if (ImGui::Begin("Script Editor")) {
         if (script_ui) {
             ImGui::Text("Lua 5.1 Scripts: %u", script_ui->lua_script_count);
-            ImGui::Text("Last Steps: %u  |  Reloads: %u",
+            ImGui::Text("Last Calls: %u  |  Reloads: %u",
                         script_ui->lua_last_steps, script_ui->lua_reload_count);
             const bool clean = (script_ui->lua_error_count == 0u);
             ImGui::TextColored(
@@ -2821,6 +3252,125 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
                         script_ui->physics_2d_body_count);
         } else {
             ImGui::TextDisabled("Plugin state unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 13. Terrain & World Panel (M4)
+    if (ImGui::Begin("Terrain & World")) {
+        if (g_has_world_ui) {
+            bool wmode = (g_world_ui.world_mode != 0u);
+            if (ImGui::Checkbox("Open-World Mode", &wmode)) {
+                g_world_ui.world_mode = wmode ? 1u : 0u;
+                g_world_ui_pending.dirty_world_mode = true;
+                g_world_ui_pending.world_mode = g_world_ui.world_mode;
+            }
+            ImGui::Text("Terrain Res: %ux%u  |  Erosion Iters: %u",
+                        g_world_ui.terrain_res, g_world_ui.terrain_res, g_world_ui.erosion_iters);
+            ImGui::Text("Voxel Tris: %u  |  Foliage: %u",
+                        g_world_ui.voxel_tris, g_world_ui.foliage_count);
+            ImGui::Text("Partition Cells: %u / %u  |  Spline Pts: %u",
+                        g_world_ui.loaded_cells, g_world_ui.total_cells, g_world_ui.spline_points);
+            ImGui::Separator();
+            static const char* kTerrainBrushes[] = { "Raise (0)", "Lower (1)", "Smooth (2)", "Flatten (3)", "Splat (4)" };
+            int tbrush = std::clamp(static_cast<int>(g_world_ui.brush_mode), 0, 4);
+            if (ImGui::Combo("Sculpt Brush", &tbrush, kTerrainBrushes, 5)) {
+                g_world_ui.brush_mode = static_cast<uint8_t>(tbrush);
+                g_world_ui_pending.dirty_brush_mode = true;
+                g_world_ui_pending.brush_mode = g_world_ui.brush_mode;
+            }
+            if (ImGui::SliderFloat("Brush Radius", &g_world_ui.brush_radius, 0.5f, 12.0f)) {
+                g_world_ui_pending.dirty_brush_radius = true;
+                g_world_ui_pending.brush_radius = g_world_ui.brush_radius;
+            }
+            if (ImGui::SliderFloat("Wind Strength", &g_world_ui.wind_strength, 0.0f, 3.0f)) {
+                g_world_ui_pending.dirty_wind_strength = true;
+                g_world_ui_pending.wind_strength = g_world_ui.wind_strength;
+            }
+            if (ImGui::Button("Run Hydraulic Erosion")) {
+                g_world_ui.act_erode = 1u;
+                g_world_ui_pending.act_erode = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("World telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 14. Blood FX Panel (M4)
+    if (ImGui::Begin("Blood FX")) {
+        if (g_has_world_ui) {
+            bool show_pt = (g_world_ui.show_particles != 0u);
+            if (ImGui::Checkbox("Show Particles", &show_pt)) {
+                g_world_ui.show_particles = show_pt ? 1u : 0u;
+                g_world_ui_pending.dirty_show_particles = true;
+                g_world_ui_pending.show_particles = g_world_ui.show_particles;
+            }
+            ImGui::Text("Emitters: %u  |  Active Particles: %u",
+                        g_world_ui.particle_emitters, g_world_ui.active_particles);
+            ImGui::TextDisabled("GPU Compute Shader: cs_5_0 [numthreads(64,1,1)]");
+            ImGui::TextDisabled("Additive radial glow billboards active.");
+        } else {
+            ImGui::TextDisabled("Blood FX telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 15. AI & NavMesh Panel (M4)
+    if (ImGui::Begin("AI & NavMesh")) {
+        if (g_has_world_ui) {
+            bool show_nav = (g_world_ui.show_navmesh != 0u);
+            if (ImGui::Checkbox("Show NavMesh Overlay", &show_nav)) {
+                g_world_ui.show_navmesh = show_nav ? 1u : 0u;
+                g_world_ui_pending.dirty_show_navmesh = true;
+                g_world_ui_pending.show_navmesh = g_world_ui.show_navmesh;
+            }
+            ImGui::Text("Walkable Cells: %u  |  Path Pts: %u",
+                        g_world_ui.nav_walkable_cells, g_world_ui.nav_path_points);
+            ImGui::Text("Crowd Agents: %u  |  BT Ticks: %u",
+                        g_world_ui.crowd_agents, g_world_ui.ai_bt_ticks);
+            ImGui::TextColored(ImVec4(0.24f, 0.84f, 0.52f, 1.0f), "FSM State Machine: Proved");
+            if (ImGui::Button("Bake NavMesh")) {
+                g_world_ui.act_bake_nav = 1u;
+                g_world_ui_pending.act_bake_nav = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("AI & NavMesh telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 16. UI Designer Panel (M4)
+    if (ImGui::Begin("UI Designer")) {
+        if (g_has_world_ui) {
+            bool show_ui = (g_world_ui.show_game_ui != 0u);
+            if (ImGui::Checkbox("Show Game HUD", &show_ui)) {
+                g_world_ui.show_game_ui = show_ui ? 1u : 0u;
+                g_world_ui_pending.dirty_show_game_ui = true;
+                g_world_ui_pending.show_game_ui = g_world_ui.show_game_ui;
+            }
+            ImGui::Text("Retained Nodes: %u", g_world_ui.ui_node_count);
+            ImGui::TextDisabled("Schema: .bui.json (v1) via BackgroundDrawList");
+        } else {
+            ImGui::TextDisabled("UI Designer telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 17. Input Map Panel (M4)
+    if (ImGui::Begin("Input Map")) {
+        if (g_has_world_ui) {
+            ImGui::Text("Actions: %u", g_world_ui.input_action_count);
+            const bool clean = (g_world_ui.input_conflict_count == 0u);
+            ImGui::TextColored(
+                clean ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.95f, 0.34f, 0.38f, 1.0f),
+                "Conflicts: %u", g_world_ui.input_conflict_count);
+            if (ImGui::Button("Rebind Demo")) {
+                g_world_ui.act_rebind_demo = 1u;
+                g_world_ui_pending.act_rebind_demo = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("Input Map telemetry unavailable.");
         }
     }
     ImGui::End();
@@ -2938,10 +3488,46 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
 
         if (!CreateUploadBuffer(sizeof(Light2DInstance) * kMaxLights2D, &fc.light2d_buf)) return -14;
         fc.light2d_buf->Map(0u, nullptr, reinterpret_cast<void**>(&fc.light2d_mapped));
+
+        if (!CreateUploadBuffer(sizeof(ParticleInstance) * kMaxParticles, &fc.particle_buf)) return -15;
+        fc.particle_buf->Map(0u, nullptr, reinterpret_cast<void**>(&fc.particle_mapped));
+
+        if (!CreateUploadBuffer(sizeof(DebugLine3D) * kMaxDebugLines, &fc.line_buf)) return -16;
+        fc.line_buf->Map(0u, nullptr, reinterpret_cast<void**>(&fc.line_mapped));
+
+        if (!CreateUploadBuffer(sizeof(UiQuad2D) * kMaxUiQuads, &fc.ui_quad_buf)) return -17;
+        fc.ui_quad_buf->Map(0u, nullptr, reinterpret_cast<void**>(&fc.ui_quad_mapped));
         fc.fence_value = 0u;
     }
 
+    D3D12_HEAP_PROPERTIES uav_heap = {};
+    uav_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC uav_desc = {};
+    uav_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    uav_desc.Width = static_cast<UINT64>(sizeof(ParticleInstance) * kMaxParticles);
+    uav_desc.Height = 1u;
+    uav_desc.DepthOrArraySize = 1u;
+    uav_desc.MipLevels = 1u;
+    uav_desc.SampleDesc.Count = 1u;
+    uav_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    uav_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(g_device->CreateCommittedResource(
+            &uav_heap, D3D12_HEAP_FLAG_NONE, &uav_desc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+            IID_PPV_ARGS(&g_particle_uav_buf)))) {
+        return -18;
+    }
+
     g_sprite_order.reserve(kMaxSprites);
+    g_particles.reserve(kMaxParticles);
+    g_debug_lines.reserve(kMaxDebugLines);
+    g_ui_quads.reserve(kMaxUiQuads);
+    g_particles.clear();
+    g_debug_lines.clear();
+    g_ui_quads.clear();
+    g_world_ui = WorldStudioState{};
+    g_has_world_ui = false;
+    g_world_ui_pending = PendingWorldUiEdits{};
 
     g_device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g_frames[0].cmd_alloc, nullptr, IID_PPV_ARGS(&g_cmd));
     g_cmd->Close();
@@ -3225,6 +3811,20 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         std::memcpy(fc.light2d_mapped, lights2d, clamped_lights2d * sizeof(Light2DInstance));
     }
 
+    const size_t clamped_particles = (!g_particles.empty() && (!g_has_world_ui || g_world_ui.show_particles != 0u))
+        ? std::min<size_t>(g_particles.size(), kMaxParticles) : 0u;
+    const size_t clamped_lines = std::min<size_t>(g_debug_lines.size(), kMaxDebugLines);
+    const size_t clamped_ui_quads = std::min<size_t>(g_ui_quads.size(), kMaxUiQuads);
+    if (clamped_particles > 0u && fc.particle_mapped) {
+        std::memcpy(fc.particle_mapped, g_particles.data(), clamped_particles * sizeof(ParticleInstance));
+    }
+    if (clamped_lines > 0u && fc.line_mapped) {
+        std::memcpy(fc.line_mapped, g_debug_lines.data(), clamped_lines * sizeof(DebugLine3D));
+    }
+    if (clamped_ui_quads > 0u && fc.ui_quad_mapped) {
+        std::memcpy(fc.ui_quad_mapped, g_ui_quads.data(), clamped_ui_quads * sizeof(UiQuad2D));
+    }
+
     DrawEditorUi(hierarchy, hier_count, assets, asset_count, logs, log_count, ui, audio_ui, script_ui);
 
     const bool is_2d = (cfg.flags & kPostFlagMode2D) != 0u;
@@ -3446,6 +4046,76 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         }
     }
 
+    // M4 GPU Compute particle simulation + reverse-Z 3D debug lines + additive particle billboards.
+    if (!is_2d && (clamped_particles > 0u || clamped_lines > 0u)) {
+        auto make_ov_bar = [](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = res;
+            b.Transition.StateBefore = before;
+            b.Transition.StateAfter = after;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            return b;
+        };
+
+        if (clamped_particles > 0u && g_particle_uav_buf && fc.particle_buf && g_root_sig_compute && g_pso_particle_cs) {
+            D3D12_RESOURCE_BARRIER b_copy = make_ov_bar(
+                g_particle_uav_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            g_cmd->ResourceBarrier(1u, &b_copy);
+            g_cmd->CopyBufferRegion(
+                g_particle_uav_buf, 0u, fc.particle_buf, 0u,
+                static_cast<UINT64>(clamped_particles * sizeof(ParticleInstance)));
+            D3D12_RESOURCE_BARRIER b_uav = make_ov_bar(
+                g_particle_uav_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            g_cmd->ResourceBarrier(1u, &b_uav);
+
+            const uint32_t pt_count_u32 = static_cast<uint32_t>(clamped_particles);
+            const float sim_dt = 0.016f;
+            const float wind_x = g_has_world_ui ? (g_world_ui.wind_strength * 0.25f) : 0.1f;
+            const float wind_z = 0.0f;
+            uint32_t cs_consts[4] = {};
+            cs_consts[0] = pt_count_u32;
+            std::memcpy(&cs_consts[1], &sim_dt, sizeof(float));
+            std::memcpy(&cs_consts[2], &wind_x, sizeof(float));
+            std::memcpy(&cs_consts[3], &wind_z, sizeof(float));
+
+            g_cmd->SetComputeRootSignature(g_root_sig_compute);
+            g_cmd->SetPipelineState(g_pso_particle_cs);
+            g_cmd->SetComputeRoot32BitConstants(0u, 4u, cs_consts, 0u);
+            g_cmd->SetComputeRootUnorderedAccessView(1u, g_particle_uav_buf->GetGPUVirtualAddress());
+            g_cmd->Dispatch((pt_count_u32 + 63u) / 64u, 1u, 1u);
+
+            D3D12_RESOURCE_BARRIER uav_sync = {};
+            uav_sync.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav_sync.UAV.pResource = g_particle_uav_buf;
+            g_cmd->ResourceBarrier(1u, &uav_sync);
+
+            D3D12_RESOURCE_BARRIER b_srv = make_ov_bar(
+                g_particle_uav_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            g_cmd->ResourceBarrier(1u, &b_srv);
+        }
+
+        g_cmd->OMSetRenderTargets(1u, &color_rtv, FALSE, &dsv);
+
+        if (clamped_lines > 0u && fc.line_buf && g_root_sig_lines && g_pso_3d_lines) {
+            g_cmd->SetGraphicsRootSignature(g_root_sig_lines);
+            g_cmd->SetPipelineState(g_pso_3d_lines);
+            g_cmd->SetGraphicsRootConstantBufferView(0u, fc.cb_buf->GetGPUVirtualAddress());
+            g_cmd->SetGraphicsRootShaderResourceView(1u, fc.line_buf->GetGPUVirtualAddress());
+            g_cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+            g_cmd->DrawInstanced(2u, static_cast<UINT>(clamped_lines), 0u, 0u);
+        }
+
+        if (clamped_particles > 0u && g_particle_uav_buf && g_root_sig_particles && g_pso_particles) {
+            g_cmd->SetGraphicsRootSignature(g_root_sig_particles);
+            g_cmd->SetPipelineState(g_pso_particles);
+            g_cmd->SetGraphicsRootConstantBufferView(0u, fc.cb_buf->GetGPUVirtualAddress());
+            g_cmd->SetGraphicsRootShaderResourceView(1u, g_particle_uav_buf->GetGPUVirtualAddress());
+            g_cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_cmd->DrawInstanced(6u, static_cast<UINT>(clamped_particles), 0u, 0u);
+        }
+    }
+
     // Copy R32_UINT pick target to this frame's staging readback buffer.
     if (fc.pick_readback) {
         D3D12_RESOURCE_BARRIER pick_bar = {};
@@ -3495,6 +4165,51 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     const uint64_t sig = ++g_next_fence_value;
     g_queue->Signal(g_fence, sig);
     fc.fence_value = sig;
+}
+
+void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count,
+                               const DebugLine3D* lines, size_t line_count,
+                               const UiQuad2D* ui_quads, size_t ui_quad_count,
+                               WorldStudioState* world_ui) {
+    g_particles.clear();
+    if (particles && particle_count > 0u) {
+        const size_t n = std::min<size_t>(particle_count, kMaxParticles);
+        g_particles.assign(particles, particles + n);
+    }
+    g_debug_lines.clear();
+    if (lines && line_count > 0u) {
+        const size_t n = std::min<size_t>(line_count, kMaxDebugLines);
+        g_debug_lines.assign(lines, lines + n);
+    }
+    g_ui_quads.clear();
+    if (ui_quads && ui_quad_count > 0u) {
+        const size_t n = std::min<size_t>(ui_quad_count, kMaxUiQuads);
+        g_ui_quads.assign(ui_quads, ui_quads + n);
+    }
+    if (world_ui) {
+        // Clear incoming one-shot flags first, then flush pending ImGui edits/actions from the
+        // prior frame so apply_m4_ui() receives them after gfx_submit_frame() returns.
+        world_ui->act_erode = 0u;
+        world_ui->act_bake_nav = 0u;
+        world_ui->act_rebind_demo = 0u;
+        if (g_world_ui_pending.dirty_world_mode)     world_ui->world_mode = g_world_ui_pending.world_mode;
+        if (g_world_ui_pending.dirty_show_navmesh)   world_ui->show_navmesh = g_world_ui_pending.show_navmesh;
+        if (g_world_ui_pending.dirty_show_game_ui)   world_ui->show_game_ui = g_world_ui_pending.show_game_ui;
+        if (g_world_ui_pending.dirty_show_particles) world_ui->show_particles = g_world_ui_pending.show_particles;
+        if (g_world_ui_pending.dirty_brush_mode)     world_ui->brush_mode = g_world_ui_pending.brush_mode;
+        if (g_world_ui_pending.dirty_brush_radius)   world_ui->brush_radius = g_world_ui_pending.brush_radius;
+        if (g_world_ui_pending.dirty_wind_strength)  world_ui->wind_strength = g_world_ui_pending.wind_strength;
+        if (g_world_ui_pending.act_erode != 0u)      world_ui->act_erode = 1u;
+        if (g_world_ui_pending.act_bake_nav != 0u)   world_ui->act_bake_nav = 1u;
+        if (g_world_ui_pending.act_rebind_demo != 0u) world_ui->act_rebind_demo = 1u;
+        g_world_ui_pending = PendingWorldUiEdits{};
+        g_world_ui = *world_ui;
+        g_has_world_ui = true;
+    } else {
+        g_world_ui_pending = PendingWorldUiEdits{};
+        g_world_ui = WorldStudioState{};
+        g_has_world_ui = false;
+    }
 }
 
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
@@ -3568,17 +4283,27 @@ void gfx_shutdown(void) {
 
     for (UINT i = 0u; i < kFramesInFlight; ++i) {
         FrameContext& fc = g_frames[i];
-        if (fc.light2d_buf) { fc.light2d_buf->Unmap(0u, nullptr); fc.light2d_buf->Release(); fc.light2d_buf = nullptr; fc.light2d_mapped = nullptr; }
-        if (fc.sprite_buf)  { fc.sprite_buf->Unmap(0u, nullptr);  fc.sprite_buf->Release();  fc.sprite_buf = nullptr;  fc.sprite_mapped = nullptr; }
-        if (fc.light_buf)   { fc.light_buf->Unmap(0u, nullptr);   fc.light_buf->Release();   fc.light_buf = nullptr;   fc.light_mapped = nullptr; }
-        if (fc.inst_buf)    { fc.inst_buf->Unmap(0u, nullptr);    fc.inst_buf->Release();    fc.inst_buf = nullptr;    fc.inst_mapped = nullptr; }
-        if (fc.cb_buf)      { fc.cb_buf->Unmap(0u, nullptr);      fc.cb_buf->Release();      fc.cb_buf = nullptr;      fc.cb_mapped = nullptr; }
-        if (fc.cmd_alloc)   { fc.cmd_alloc->Release(); fc.cmd_alloc = nullptr; }
+        if (fc.ui_quad_buf)  { fc.ui_quad_buf->Unmap(0u, nullptr);  fc.ui_quad_buf->Release();  fc.ui_quad_buf = nullptr;  fc.ui_quad_mapped = nullptr; }
+        if (fc.line_buf)     { fc.line_buf->Unmap(0u, nullptr);     fc.line_buf->Release();     fc.line_buf = nullptr;     fc.line_mapped = nullptr; }
+        if (fc.particle_buf) { fc.particle_buf->Unmap(0u, nullptr); fc.particle_buf->Release(); fc.particle_buf = nullptr; fc.particle_mapped = nullptr; }
+        if (fc.light2d_buf)  { fc.light2d_buf->Unmap(0u, nullptr);  fc.light2d_buf->Release();  fc.light2d_buf = nullptr;  fc.light2d_mapped = nullptr; }
+        if (fc.sprite_buf)   { fc.sprite_buf->Unmap(0u, nullptr);   fc.sprite_buf->Release();   fc.sprite_buf = nullptr;   fc.sprite_mapped = nullptr; }
+        if (fc.light_buf)    { fc.light_buf->Unmap(0u, nullptr);    fc.light_buf->Release();    fc.light_buf = nullptr;    fc.light_mapped = nullptr; }
+        if (fc.inst_buf)     { fc.inst_buf->Unmap(0u, nullptr);     fc.inst_buf->Release();     fc.inst_buf = nullptr;     fc.inst_mapped = nullptr; }
+        if (fc.cb_buf)       { fc.cb_buf->Unmap(0u, nullptr);       fc.cb_buf->Release();       fc.cb_buf = nullptr;       fc.cb_mapped = nullptr; }
+        if (fc.cmd_alloc)    { fc.cmd_alloc->Release(); fc.cmd_alloc = nullptr; }
     }
 
     ReleaseSizeDependentTargets();
 
     if (g_fence_event) { CloseHandle(g_fence_event); g_fence_event = nullptr; }
+    if (g_pso_particles) { g_pso_particles->Release(); g_pso_particles = nullptr; }
+    if (g_root_sig_particles) { g_root_sig_particles->Release(); g_root_sig_particles = nullptr; }
+    if (g_pso_3d_lines) { g_pso_3d_lines->Release(); g_pso_3d_lines = nullptr; }
+    if (g_root_sig_lines) { g_root_sig_lines->Release(); g_root_sig_lines = nullptr; }
+    if (g_pso_particle_cs) { g_pso_particle_cs->Release(); g_pso_particle_cs = nullptr; }
+    if (g_root_sig_compute) { g_root_sig_compute->Release(); g_root_sig_compute = nullptr; }
+    if (g_particle_uav_buf) { g_particle_uav_buf->Release(); g_particle_uav_buf = nullptr; }
     if (g_pso_def_light) { g_pso_def_light->Release(); g_pso_def_light = nullptr; }
     if (g_root_sig_def_light) { g_root_sig_def_light->Release(); g_root_sig_def_light = nullptr; }
     if (g_pso_gbuf_wire) { g_pso_gbuf_wire->Release(); g_pso_gbuf_wire = nullptr; }
@@ -3599,6 +4324,12 @@ void gfx_shutdown(void) {
     if (g_device) { g_device->Release(); g_device = nullptr; }
     if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
     g_sprite_order.clear();
+    g_particles.clear();
+    g_debug_lines.clear();
+    g_ui_quads.clear();
+    g_world_ui = WorldStudioState{};
+    g_has_world_ui = false;
+    g_world_ui_pending = PendingWorldUiEdits{};
     g_srv_free_list.clear();
 }
 

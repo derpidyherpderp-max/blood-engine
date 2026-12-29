@@ -1,0 +1,18 @@
+/// Pure-Blood open-world terrain, hydraulic/thermal erosion, Surface Nets voxels, splines, foliage, World Partition, and SIMD particles (Milestone 4).
+Package {
+    name: "blood_world"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "blood_abi" }
+        Dep { name: "blood_ecs" }
+        Dep { name: "blood_assets", caps: [.Fs] }
+        Dep { name: "blood_physics" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "noise", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

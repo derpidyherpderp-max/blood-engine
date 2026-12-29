@@ -1,0 +1,413 @@
+/// Unit tests, `@budget(max_heap_allocs: 0)` warm-frame proofs, and 256-seed
+/// `verify.property` invariants for `blood_world`.
+namespace blood_world
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 { -d <= eps } else { d <= eps }
+}
+
+priv fn splat_sum(s: [f32; 4]) -> f32 {
+    s[0] + s[1] + s[2] + s[3]
+}
+
+priv fn validate_mesh(mesh: blood_assets.MeshData) -> bool {
+    let vlen = mesh.vertices.len()
+    let ilen = mesh.indices.len()
+    if vlen == 0u64 || ilen == 0u64 || (ilen % 3u64) != 0u64 {
+        return false
+    }
+    for v in mesh.vertices {
+        if !std.f32.is_finite(v.px) || !std.f32.is_finite(v.py) || !std.f32.is_finite(v.pz) {
+            return false
+        }
+        if !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz) {
+            return false
+        }
+        let nlen = std.f32.sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz)
+        if !approx_eq(nlen, 1.0f32, 0.08f32) {
+            return false
+        }
+    }
+    for idx in mesh.indices {
+        if idx.to_u64() >= vlen {
+            return false
+        }
+    }
+    true
+}
+
+test "terrain: procedural valley, 5 sculpt brushes, 32-step undo/redo, mesh, albedo, heightfield" {
+    let t = generate_procedural_terrain(24u32, 48.0f32, 42u32)
+    assert approx_eq(t.origin_x, -24.0f32, 0.001f32)
+    assert approx_eq(t.origin_z, -24.0f32, 0.001f32)
+    assert t.heights.len() == 576u64
+    assert t.splats.len() == 576u64
+
+    // Valley floor near center should sit lower than flanking outer ridges.
+    let h_center = sample_height(t, 0.0f32, 4.0f32)
+    let h_ridge_l = sample_height(t, -20.0f32, -16.0f32)
+    let h_ridge_r = sample_height(t, 20.0f32, -16.0f32)
+    assert h_center < std.f32.max(h_ridge_l, h_ridge_r)
+
+    let n_center = sample_normal(t, 0.0f32, 0.0f32)
+    assert n_center.is_finite()
+    assert n_center.y > 0.0f32
+
+    // Exercise 5 sculpting brushes and verify 32-step undo/redo cap and exact bit restoration.
+    let hist = TerrainHistory.new()
+    let base_h0 = t.heights[t.idx(12u32, 12u32)]
+    let base_bits = std.f32.to_bits(base_h0)
+
+    hist.push_snapshot(t)
+    apply_sculpt_brush(mut t, 0.0f32, 0.0f32, 6.0f32, 2.5f32, .Raise, 0u32)
+    assert t.heights[t.idx(12u32, 12u32)] > base_h0
+    assert hist.can_undo()
+    assert !hist.can_redo()
+
+    let raised_h = t.heights[t.idx(12u32, 12u32)]
+    assert hist.undo(mut t)
+    assert std.f32.to_bits(t.heights[t.idx(12u32, 12u32)]) == base_bits
+    assert hist.can_redo()
+    assert hist.redo(mut t)
+    assert approx_eq(t.heights[t.idx(12u32, 12u32)], raised_h, 0.0001f32)
+
+    apply_sculpt_brush(mut t, 0.0f32, 0.0f32, 6.0f32, 1.0f32, .Lower, 0u32)
+    apply_sculpt_brush(mut t, 0.0f32, 0.0f32, 8.0f32, 0.5f32, .Smooth, 0u32)
+    apply_sculpt_brush(mut t, 2.0f32, 2.0f32, 5.0f32, 0.7f32, .Flatten, 0u32)
+    apply_sculpt_brush(mut t, 0.0f32, 0.0f32, 5.0f32, 2.0f32, .Splat, 3u32)
+    let sp = sample_splat(t, 0.0f32, 0.0f32)
+    assert sp[3] > 0.25f32
+    assert approx_eq(splat_sum(sp), 1.0f32, 0.001f32)
+
+    // Pushing more than MAX_TERRAIN_UNDO snapshots caps undo stack at 32.
+    let cap_hist = TerrainHistory.new()
+    for step in 0u32..40u32 {
+        cap_hist.push_snapshot(t)
+        apply_sculpt_brush(mut t, 0.0f32, 0.0f32, 4.0f32, 0.05f32 + step.to_f32() * 0.001f32, .Raise, 0u32)
+    }
+    assert cap_hist.undo_len() == MAX_TERRAIN_UNDO
+    let undone = 0u64
+    while cap_hist.undo(mut t) {
+        undone = undone + 1u64
+    }
+    assert undone == MAX_TERRAIN_UNDO
+    assert cap_hist.redo_len() == MAX_TERRAIN_UNDO
+
+    let mesh = build_terrain_mesh(t)
+    assert validate_mesh(mesh)
+    assert mesh.vertices.len() == 576u64
+    assert mesh.indices.len() == 23u64 * 23u64 * 6u64
+
+    let albedo = bake_splat_albedo_rgba(t, 32u32)
+    assert albedo.len() == 32u64 * 32u64 * 4u64
+    let min_g = 255u8
+    let max_g = 0u8
+    for p in 0u64..(32u64 * 32u64) {
+        let g = albedo[p * 4u64 + 1u64]
+        if g < min_g { min_g = g }
+        if g > max_g { max_g = g }
+        assert albedo[p * 4u64 + 3u64] == 255u8
+    }
+    assert max_g > min_g
+
+    let hf = to_heightfield_data(t)
+    assert hf.width == 24u32
+    assert hf.depth == 24u32
+    assert hf.heights.len() == 576u64
+}
+
+test "erosion: hydraulic and thermal stay finite and rebalance preserves road channel 3" {
+    let t = generate_procedural_terrain(24u32, 48.0f32, 108u32)
+    let road = build_showcase_valley_road()
+    road.carve_into_terrain(mut t, 2.5f32, 3.0f32)
+
+    let road_idx = t.idx(12u32, 11u32)
+    let before_road = t.splats[road_idx][3]
+    let sum_before = 0.0f32
+    for h in t.heights {
+        sum_before = sum_before + h
+    }
+
+    erode_hydraulic(mut t, 180u32, 777u32)
+    erode_thermal(mut t, 6u32, 0.55f32)
+    rebalance_splats(mut t)
+
+    let sum_after = 0.0f32
+    for h in t.heights {
+        assert std.f32.is_finite(h)
+        sum_after = sum_after + h
+    }
+    assert std.f32.abs(sum_after - sum_before) > 0.0001f32
+
+    for s in t.splats {
+        assert approx_eq(splat_sum(s), 1.0f32, 0.001f32)
+    }
+    assert approx_eq(t.splats[road_idx][3], before_road, 0.001f32)
+}
+
+test "voxel: CSG ops and Surface Nets showcase cave arch produce valid mesh" {
+    let vol = VoxelVolume.new(12u32, 12u32, 12u32, 0.5f32, math.Vec3.new(-3.0f32, -3.0f32, -3.0f32), 5.0f32)
+    apply_box_csg(mut vol, math.Vec3.ZERO, math.Vec3.splat(1.8f32), .Add, 0.3f32)
+    apply_sphere_csg(mut vol, math.Vec3.new(0.6f32, 0.4f32, 0.0f32), 1.0f32, .SmoothSubtract, 0.25f32)
+    apply_tunnel_csg(mut vol, math.Vec3.new(0.0f32, 0.0f32, -2.0f32), math.Vec3.new(0.0f32, 0.0f32, 2.0f32), 0.7f32, .Subtract, 0.1f32)
+    let box_mesh = extract_surface_nets_mesh(vol)
+    assert validate_mesh(box_mesh)
+
+    let arch = build_showcase_cave_arch(math.Vec3.new(0.0f32, 0.0f32, -10.0f32))
+    assert validate_mesh(arch)
+    assert arch.vertices.len() > 200u64
+    assert arch.indices.len() > 600u64
+}
+
+test "spline: Catmull-Rom evaluation, polyline sampling, and valley road carving" {
+    let road = build_showcase_valley_road()
+    assert road.len() == 7u64
+
+    let p_start = road.eval_pos(0.0f32)
+    let p_end = road.eval_pos(1.0f32)
+    assert p_start.distance(road.points[0]) < 0.001f32
+    assert p_end.distance(road.points[road.len() - 1u64]) < 0.001f32
+
+    let tan = road.eval_tangent(0.5f32)
+    assert tan.is_finite()
+    assert approx_eq(tan.length(), 1.0f32, 0.01f32)
+
+    let poly = road.sample_polyline(32u32)
+    assert poly.len() == 33u64
+
+    let t = generate_procedural_terrain(24u32, 56.0f32, 99u32)
+    road.carve_into_terrain(mut t, 2.2f32, 2.5f32)
+    let mid = road.eval_pos(0.5f32)
+    let mid_splat = sample_splat(t, mid.x, mid.z)
+    assert mid_splat[3] > 0.5f32
+    assert approx_eq(splat_sum(mid_splat), 1.0f32, 0.001f32)
+    assert approx_eq(sample_height(t, mid.x, mid.z), mid.y, 0.6f32)
+}
+
+test "foliage: scatter respects biome filters and boulders do not sway" {
+    let t = generate_procedural_terrain(24u32, 56.0f32, 55u32)
+    let road = build_showcase_valley_road()
+    road.carve_into_terrain(mut t, 2.5f32, 2.0f32)
+
+    let items = scatter_foliage(t, 64u64, 1234u32)
+    assert items.len() > 0u64
+    for inst in items {
+        let s = sample_splat(t, inst.px, inst.pz)
+        assert s[0] > 0.35f32
+        assert s[3] < 0.20f32
+        let n = sample_normal(t, inst.px, inst.pz)
+        assert n.y >= 0.65f32
+        assert inst.kind <= 2u32
+    }
+
+    let sway: Vec<f32> = Vec.with_capacity(items.len())
+    update_foliage_wind(items.view_of(), 1.25f32, 1.5f32, mut sway)
+    assert sway.len() == items.len()
+    for i in 0u64..items.len() {
+        assert std.f32.is_finite(sway[i])
+        if items[i].kind == 2u32 {
+            assert sway[i] == 0.0f32
+        }
+    }
+}
+
+@tag("vm")
+test "partition: deterministic async streaming under Tasks.Deterministic" {
+    let wp = WorldPartition.new(4u32, 4u32, 16.0f32, -32.0f32, -32.0f32)
+    assert wp.total_count() == 16u32
+    assert wp.loaded_count() == 0u32
+
+    let streamed = 0u32
+    provide { std.tasks.Tasks.Deterministic } {
+        streamed = stream_dirty_cells_async(mut wp, 0.0f32, 0.0f32, 20.0f32)
+    }
+    assert streamed == 4u32
+    assert wp.loaded_count() == 4u32
+
+    // Re-running with unchanged focus streams zero new cells.
+    let streamed_again = 0u32
+    provide { std.tasks.Tasks.Deterministic } {
+        streamed_again = stream_dirty_cells_async(mut wp, 0.0f32, 0.0f32, 20.0f32)
+    }
+    assert streamed_again == 0u32
+    assert wp.loaded_count() == 4u32
+
+    // Moving focus unloads distant cells and loads newly in-range ones.
+    wp.update_focus(24.0f32, 24.0f32, 12.0f32)
+    assert wp.loaded_count() == 1u32
+}
+
+test "particles: 4 FX presets step with SIMD and extract finite ParticleInstance" {
+    let ps = ParticleSystem.new(320u64)
+    let _e0 = ps.add_emitter(.Fireflies, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 60.0f32, 3.0f32, 11u32)
+    let _e1 = ps.add_emitter(.CampfireSparks, math.Vec3.new(2.0f32, 0.5f32, 1.0f32), 60.0f32, 0.6f32, 22u32)
+    let _e2 = ps.add_emitter(.WaterfallMist, math.Vec3.new(-3.0f32, 0.8f32, -2.0f32), 60.0f32, 1.5f32, 33u32)
+    let _e3 = ps.add_emitter(.DustMotes, math.Vec3.new(0.0f32, 2.0f32, -4.0f32), 60.0f32, 4.0f32, 44u32)
+    assert ps.emitter_count() == 4u32
+
+    for _ in 0u32..40u32 {
+        ps.step_simd(1.0f32 / 60.0f32)
+    }
+    assert ps.active_count() >= 100u32
+
+    let instances: Vec<blood_abi.ParticleInstance> = Vec.with_capacity(320u64)
+    ps.extract_instances(mut instances)
+    assert instances.len().to_u32() == ps.active_count()
+    for p in instances {
+        assert std.f32.is_finite(p.px)
+        assert std.f32.is_finite(p.py)
+        assert std.f32.is_finite(p.pz)
+        assert p.age_norm >= 0.0f32 && p.age_norm <= 1.0f32
+        assert p.a >= 0.0f32 && p.a <= 1.0f32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_particles_budget(mut ps: ParticleSystem, mut out: Vec<blood_abi.ParticleInstance>) {
+    for _ in 0u32..8u32 {
+        ps.step_simd(1.0f32 / 60.0f32)
+        ps.extract_instances(mut out)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_foliage_partition_budget(
+    foliage: [FoliageInstance],
+    mut sway: Vec<f32>,
+    mut wp: WorldPartition,
+) {
+    for i in 0u32..8u32 {
+        let t = i.to_f32() * 0.1f32
+        update_foliage_wind(foliage, t, 1.4f32, mut sway)
+        wp.update_focus(t * 2.0f32, -t, 28.0f32)
+    }
+}
+
+test "budget: zero-alloc warm ParticleSystem step_simd + extract_instances (256+ particles)" {
+    let ps = ParticleSystem.new(320u64)
+    let _e0 = ps.add_emitter(.Fireflies, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 200.0f32, 4.0f32, 1u32)
+    let _e1 = ps.add_emitter(.CampfireSparks, math.Vec3.new(3.0f32, 0.5f32, 0.0f32), 200.0f32, 0.8f32, 2u32)
+    let _e2 = ps.add_emitter(.WaterfallMist, math.Vec3.new(-3.0f32, 0.8f32, 0.0f32), 200.0f32, 1.5f32, 3u32)
+    let _e3 = ps.add_emitter(.DustMotes, math.Vec3.new(0.0f32, 2.0f32, -3.0f32), 200.0f32, 5.0f32, 4u32)
+
+    for _ in 0u32..45u32 {
+        ps.step_simd(1.0f32 / 60.0f32)
+    }
+    assert ps.active_count() >= 256u32
+
+    let out: Vec<blood_abi.ParticleInstance> = Vec.with_capacity(320u64)
+    ps.extract_instances(mut out)
+    run_particles_budget(mut ps, mut out)
+    assert out.len() >= 256u64
+}
+
+test "budget: zero-alloc warm foliage wind + WorldPartition update_focus" {
+    let t = generate_procedural_terrain(24u32, 48.0f32, 77u32)
+    let foliage = scatter_foliage(t, 96u64, 9001u32)
+    assert foliage.len() > 0u64
+    let sway: Vec<f32> = Vec.with_capacity(foliage.len())
+    let wp = WorldPartition.new(6u32, 6u32, 16.0f32, -48.0f32, -48.0f32)
+
+    update_foliage_wind(foliage.view_of(), 0.0f32, 1.0f32, mut sway)
+    wp.update_focus(0.0f32, 0.0f32, 28.0f32)
+    run_foliage_partition_budget(foliage.view_of(), mut sway, mut wp)
+    assert sway.len() == foliage.len()
+    assert wp.loaded_count() > 0u32
+}
+
+test "property: erosion finiteness, splat normalization, and 32-step undo/redo exact restore" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "world_erosion_splat_undo_invariant") { mut tape =>
+        let res = tape.uint_span(8u64, 16u64).to_u32()
+        let world_sz = tape.uint_span(16u64, 48u64).to_f32()
+        let t_seed = tape.uint_span(1u64, 100000u64).to_u32()
+        let t = generate_procedural_terrain(res, world_sz, t_seed)
+
+        let orig_bits: Vec<u32> = Vec.with_capacity(t.heights.len())
+        for h in t.heights {
+            orig_bits.push(std.f32.to_bits(h))
+        }
+
+        let hist = TerrainHistory.new()
+        hist.push_snapshot(t)
+
+        let droplets = tape.uint_span(10u64, 60u64).to_u32()
+        let thermal_iters = tape.uint_span(1u64, 4u64).to_u32()
+        let talus = tape.uint_span(20u64, 90u64).to_f32() * 0.01f32
+
+        erode_hydraulic(mut t, droplets, t_seed ^ 0x12345u32)
+        erode_thermal(mut t, thermal_iters, talus)
+        rebalance_splats(mut t)
+
+        let ok = true
+        for h in t.heights {
+            if !std.f32.is_finite(h) || h < -500.0f32 || h > 500.0f32 {
+                ok = false
+            }
+        }
+        for s in t.splats {
+            let sm = splat_sum(s)
+            if !std.f32.is_finite(sm) || !approx_eq(sm, 1.0f32, 0.002f32) {
+                ok = false
+            }
+            for c in s {
+                if !std.f32.is_finite(c) || c < -0.0001f32 || c > 1.0001f32 {
+                    ok = false
+                }
+            }
+        }
+
+        if !hist.undo(mut t) {
+            ok = false
+        }
+        if t.heights.len() != orig_bits.len() {
+            ok = false
+        } else {
+            for i in 0u64..orig_bits.len() {
+                if std.f32.to_bits(t.heights[i]) != orig_bits[i] {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "property: Surface Nets valid indices/normals and Catmull-Rom spline bounds/finiteness" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "world_voxel_spline_invariant") { mut tape =>
+        let ox = tape.int_span(-10, 10).to_f32() * 0.1f32
+        let oy = tape.int_span(-10, 10).to_f32() * 0.1f32
+        let rad = tape.uint_span(12u64, 22u64).to_f32() * 0.1f32
+        let cut_r = tape.uint_span(4u64, 10u64).to_f32() * 0.1f32
+
+        let vol = VoxelVolume.new(10u32, 10u32, 10u32, 0.5f32, math.Vec3.new(-2.5f32, -2.5f32, -2.5f32), 4.0f32)
+        apply_sphere_csg(mut vol, math.Vec3.new(ox * 0.3f32, oy * 0.3f32, 0.0f32), rad, .Add, 0.2f32)
+        apply_sphere_csg(mut vol, math.Vec3.new(ox * 0.3f32 + 0.6f32, oy * 0.3f32, 0.4f32), cut_r, .SmoothSubtract, 0.2f32)
+        let mesh = extract_surface_nets_mesh(vol)
+        let ok = validate_mesh(mesh)
+
+        let pts: Vec<math.Vec3> = Vec.with_capacity(4u64)
+        for k in 0i32..4i32 {
+            let x = tape.int_span(-20, 20).to_f32()
+            let y = tape.int_span(-5, 10).to_f32()
+            let z = k.to_f32() * 8.0f32 - 12.0f32
+            pts.push(math.Vec3.new(x, y, z))
+        }
+        let road = SplineRoad.new(move pts)
+        let poly = road.sample_polyline(12u32)
+        if poly.len() != 13u64 {
+            ok = false
+        }
+        for p in poly {
+            if !p.is_finite() || std.f32.abs(p.x) > 100.0f32 || std.f32.abs(p.y) > 100.0f32 || std.f32.abs(p.z) > 100.0f32 {
+                ok = false
+            }
+        }
+        let t_param = tape.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let tan = road.eval_tangent(t_param)
+        if !tan.is_finite() || !approx_eq(tan.length(), 1.0f32, 0.02f32) {
+            ok = false
+        }
+        ok
+    }
+}

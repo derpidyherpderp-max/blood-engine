@@ -1,0 +1,427 @@
+/// Rebindable InputMap, conflict detection, zero-alloc snapshot evaluation, and JSON serialization.
+namespace blood_ui_game
+
+/// Current InputMap JSON schema version.
+pub const INPUT_MAP_SCHEMA_VERSION: u32 = 1u32
+
+/// Maximum bindings allowed when decoding an [[InputMapDoc]].
+pub const MAX_INPUT_BINDINGS: u64 = 256u64
+
+// Named keyboard codes matching `blood_abi.InputSnapshot`.
+pub const KEY_W: u16 = 1u16
+pub const KEY_A: u16 = 2u16
+pub const KEY_S: u16 = 3u16
+pub const KEY_D: u16 = 4u16
+pub const KEY_Q: u16 = 5u16
+pub const KEY_E: u16 = 6u16
+pub const KEY_R: u16 = 7u16
+pub const KEY_F: u16 = 8u16
+pub const KEY_N: u16 = 9u16
+pub const KEY_C: u16 = 10u16
+pub const KEY_Z: u16 = 11u16
+pub const KEY_Y: u16 = 12u16
+pub const KEY_SPACE: u16 = 13u16
+pub const KEY_SHIFT: u16 = 14u16
+pub const KEY_CTRL: u16 = 15u16
+pub const KEY_ESC: u16 = 16u16
+pub const KEY_UP: u16 = 17u16
+pub const KEY_DOWN: u16 = 18u16
+pub const KEY_LEFT: u16 = 19u16
+pub const KEY_RIGHT: u16 = 20u16
+
+// Named mouse button indices matching `blood_abi.InputSnapshot`.
+pub const MOUSE_LMB: u8 = 0u8
+pub const MOUSE_RMB: u8 = 1u8
+pub const MOUSE_MMB: u8 = 2u8
+
+/// Physical input device source bound to a logical game action.
+@derive(Copy, Eq, Show, std.Json)
+pub enum InputSource {
+    Key { code: u16 }
+    MouseButton { button: u8 }
+    GamepadButton { button: u8 }
+    GamepadAxis { axis: u8, dir: i8 }
+}
+
+/// Single action-to-source binding with signed scale multiplier.
+@derive(Eq, Show, std.Json)
+pub struct InputBinding {
+    pub action: str
+    pub source: InputSource
+    pub scale: f32
+}
+
+/// Versioned JSON-serializable InputMap document.
+@derive(Eq, Show, std.Json)
+pub struct InputMapDoc {
+    pub version: u32
+    pub bindings: Vec<InputBinding>
+}
+
+/// Conflict record describing two distinct actions sharing the same [[InputSource]].
+@derive(Eq, Show)
+pub struct InputConflict {
+    pub action_a: str
+    pub action_b: str
+    pub source: InputSource
+}
+
+/// Per-binding evaluated state updated each frame from `blood_abi.InputSnapshot`.
+@derive(Copy, Eq, Show)
+pub struct InputActionState {
+    pub pressed: u8
+    pub just_pressed: u8
+    pub just_released: u8
+    pub value: f32
+}
+
+/// Runtime rebindable input map with pre-allocated per-binding state buffers.
+/// [[InputMap.evaluate_from_snapshot]] and [[InputMap.conflict_count]] perform zero heap allocations.
+pub struct InputMap {
+    pub bindings: Vec<InputBinding>
+    pub states: Vec<InputActionState>
+    priv prev_pressed: Vec<u8>
+    priv cached_conflicts: u32
+}
+
+priv fn zero_action_state() -> InputActionState {
+    InputActionState { pressed: 0u8, just_pressed: 0u8, just_released: 0u8, value: 0.0 }
+}
+
+priv fn str_eq_view(a: view str, b: view str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clamp_axis(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        0.0
+    } else if v < -1.0 {
+        -1.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn key_pressed(snap: blood_abi.InputSnapshot, code: u16) -> u8 {
+    match code {
+        1u16 => snap.key_w
+        2u16 => snap.key_a
+        3u16 => snap.key_s
+        4u16 => snap.key_d
+        5u16 => snap.key_q
+        6u16 => snap.key_e
+        7u16 => snap.key_r
+        8u16 => snap.key_f
+        9u16 => snap.key_n
+        10u16 => snap.key_c
+        11u16 => snap.key_z
+        12u16 => snap.key_y
+        13u16 => snap.key_space
+        14u16 => snap.key_shift
+        15u16 => snap.key_ctrl
+        16u16 => snap.key_esc
+        17u16 => snap.key_up
+        18u16 => snap.key_down
+        19u16 => snap.key_left
+        20u16 => snap.key_right
+        _ => 0u8
+    }
+}
+
+priv fn mouse_pressed(snap: blood_abi.InputSnapshot, button: u8) -> u8 {
+    match button {
+        0u8 => snap.mouse_lmb
+        1u8 => snap.mouse_rmb
+        2u8 => snap.mouse_mmb
+        _ => 0u8
+    }
+}
+
+priv fn sample_source_raw(snap: blood_abi.InputSnapshot, src: InputSource) -> f32 {
+    match src {
+        .Key { code } => if key_pressed(snap, code) != 0u8 { 1.0 } else { 0.0 }
+        .MouseButton { button } => if mouse_pressed(snap, button) != 0u8 { 1.0 } else { 0.0 }
+        .GamepadButton { button: _ } => 0.0
+        .GamepadAxis { axis: _, dir: _ } => 0.0
+    }
+}
+
+priv fn count_conflicts_in(bindings: [InputBinding]) -> u32 {
+    let n = bindings.len()
+    let count = 0u32
+    for i in 0..n {
+        let src_i = bindings[i].source
+        let act_i = bindings[i].action
+        let j = i + 1u64
+        while j < n {
+            if bindings[j].source == src_i && !str_eq_view(act_i, bindings[j].action) {
+                count = count + 1u32
+            }
+            j = j + 1u64
+        }
+    }
+    count
+}
+
+priv fn refresh_conflicts(mut map: InputMap) {
+    map.cached_conflicts = count_conflicts_in(map.bindings.view_of())
+}
+
+/// Construct an empty [[InputMap]].
+pub fn InputMap.new() -> InputMap {
+    InputMap {
+        bindings: Vec.new(),
+        states: Vec.new(),
+        prev_pressed: Vec.new(),
+        cached_conflicts: 0u32,
+    }
+}
+
+/// Construct the default conflict-free open-world control profile.
+pub fn InputMap.default_open_world() -> InputMap {
+    let map = InputMap.new()
+    map.bind("move_forward", .Key { code: KEY_W }, 1.0)
+    map.bind("move_back", .Key { code: KEY_S }, -1.0)
+    map.bind("move_left", .Key { code: KEY_A }, -1.0)
+    map.bind("move_right", .Key { code: KEY_D }, 1.0)
+    map.bind("jump", .Key { code: KEY_SPACE }, 1.0)
+    map.bind("sprint", .Key { code: KEY_SHIFT }, 1.0)
+    map.bind("crouch", .Key { code: KEY_C }, 1.0)
+    map.bind("interact", .Key { code: KEY_F }, 1.0)
+    map.bind("nav_toggle", .Key { code: KEY_N }, 1.0)
+    map.bind("cam_up", .Key { code: KEY_E }, 1.0)
+    map.bind("cam_down", .Key { code: KEY_Q }, -1.0)
+    map.bind("primary_action", .MouseButton { button: MOUSE_LMB }, 1.0)
+    map.bind("secondary_action", .MouseButton { button: MOUSE_RMB }, 1.0)
+    map.bind("menu", .Key { code: KEY_ESC }, 1.0)
+    map
+}
+
+/// Construct a runtime [[InputMap]] from a decoded [[InputMapDoc]].
+pub fn InputMap.from_doc(doc: InputMapDoc) -> InputMap {
+    let n = doc.bindings.len()
+    let bindings: Vec<InputBinding> = Vec.with_capacity(n)
+    for i in 0..n {
+        match doc.bindings.get_view(i) {
+            .Some(b) => {
+                bindings.push(InputBinding {
+                    action: b.action.clone(),
+                    source: b.source,
+                    scale: b.scale,
+                })
+            }
+            .None => {}
+        }
+    }
+    let states = Vec.filled(n, zero_action_state())
+    let prev = Vec.filled(n, 0u8)
+    let conflicts = count_conflicts_in(bindings.view_of())
+    InputMap {
+        bindings: bindings,
+        states: states,
+        prev_pressed: prev,
+        cached_conflicts: conflicts,
+    }
+}
+
+/// Export a snapshot [[InputMapDoc]] suitable for JSON serialization.
+pub fn InputMap.to_doc(map: InputMap) -> InputMapDoc {
+    let out: Vec<InputBinding> = Vec.with_capacity(map.bindings.len())
+    for i in 0..map.bindings.len() {
+        match map.bindings.get_view(i) {
+            .Some(b) => {
+                out.push(InputBinding {
+                    action: b.action.clone(),
+                    source: b.source,
+                    scale: b.scale,
+                })
+            }
+            .None => {}
+        }
+    }
+    InputMapDoc {
+        version: INPUT_MAP_SCHEMA_VERSION,
+        bindings: out,
+    }
+}
+
+/// Return the number of bindings registered in `map`.
+pub fn InputMap.action_count(map: InputMap) -> u64 {
+    map.bindings.len()
+}
+
+/// Append a new action binding and update conflict telemetry.
+pub fn InputMap.bind(mut map: InputMap, action: str, source: InputSource, scale: f32) {
+    let safe_scale = clamp_axis(scale)
+    map.bindings.push(InputBinding { action: action.clone(), source: source, scale: safe_scale })
+    map.states.push(zero_action_state())
+    map.prev_pressed.push(0u8)
+    refresh_conflicts(mut map)
+}
+
+/// Rebind the first binding matching `action` to `new_src`. Returns `true` if found and updated.
+pub fn InputMap.rebind(mut map: InputMap, action: view str, new_src: InputSource) -> bool {
+    let n = map.bindings.len()
+    for i in 0..n {
+        let matched = match map.bindings.get_view(i) {
+            .Some(b) => str_eq_view(b.action, action)
+            .None => false
+        }
+        if matched {
+            let scale = match map.bindings.get_view(i) {
+                .Some(b) => b.scale
+                .None => 1.0
+            }
+            let act = match map.bindings.get_view(i) {
+                .Some(b) => b.action.clone()
+                .None => ""
+            }
+            map.bindings[i] = InputBinding { action: act, source: new_src, scale: scale }
+            refresh_conflicts(mut map)
+            return true
+        }
+    }
+    false
+}
+
+/// Remove all bindings matching `action`, preserving relative order. Returns `true` if any were removed.
+pub fn InputMap.unbind(mut map: InputMap, action: view str) -> bool {
+    let n = map.bindings.len()
+    let keep_b: Vec<InputBinding> = Vec.with_capacity(n)
+    let keep_s: Vec<InputActionState> = Vec.with_capacity(n)
+    let keep_p: Vec<u8> = Vec.with_capacity(n)
+    let removed = false
+    for i in 0..n {
+        let matched = match map.bindings.get_view(i) {
+            .Some(b) => str_eq_view(b.action, action)
+            .None => false
+        }
+        if matched {
+            removed = true
+        } else {
+            match map.bindings.get_view(i) {
+                .Some(b) => {
+                    keep_b.push(InputBinding {
+                        action: b.action.clone(),
+                        source: b.source,
+                        scale: b.scale,
+                    })
+                }
+                .None => {}
+            }
+            keep_s.push(map.states[i])
+            keep_p.push(map.prev_pressed[i])
+        }
+    }
+    if removed {
+        map.bindings = keep_b
+        map.states = keep_s
+        map.prev_pressed = keep_p
+        refresh_conflicts(mut map)
+    }
+    removed
+}
+
+/// Return all distinct-action pairs that currently share the same [[InputSource]].
+pub fn InputMap.detect_conflicts(map: InputMap) -> Vec<InputConflict> {
+    let out: Vec<InputConflict> = Vec.new()
+    let n = map.bindings.len()
+    for i in 0..n {
+        let src_i = map.bindings[i].source
+        let j = i + 1u64
+        while j < n {
+            let same_src = map.bindings[j].source == src_i
+            let diff_act = !str_eq_view(
+                map.bindings[i].action,
+                map.bindings[j].action,
+            )
+            if same_src && diff_act {
+                out.push(InputConflict {
+                    action_a: map.bindings[i].action.clone(),
+                    action_b: map.bindings[j].action.clone(),
+                    source: src_i,
+                })
+            }
+            j = j + 1u64
+        }
+    }
+    out
+}
+
+/// Return the cached conflict count computed during the last `bind`/`rebind`/`unbind`/`from_doc`.
+pub fn InputMap.conflict_count(map: InputMap) -> u32 {
+    map.cached_conflicts
+}
+
+/// Evaluate all action states and press/release edges from `snap` with strictly zero heap allocations.
+pub fn InputMap.evaluate_from_snapshot(mut map: InputMap, snap: blood_abi.InputSnapshot) {
+    let n = map.bindings.len()
+    for i in 0..n {
+        let src = map.bindings[i].source
+        let scale = map.bindings[i].scale
+        let raw = sample_source_raw(snap, src)
+        let cur: u8 = if raw > 0.5 { 1u8 } else { 0u8 }
+        let prev = map.prev_pressed[i]
+        let jp: u8 = if cur == 1u8 && prev == 0u8 { 1u8 } else { 0u8 }
+        let jr: u8 = if cur == 0u8 && prev == 1u8 { 1u8 } else { 0u8 }
+        let val = clamp_axis(raw * scale)
+        map.prev_pressed[i] = cur
+        map.states[i] = InputActionState {
+            pressed: cur,
+            just_pressed: jp,
+            just_released: jr,
+            value: val,
+        }
+    }
+}
+
+/// Return the evaluated [[InputActionState]] for binding index `idx`.
+pub fn InputMap.action_state(map: InputMap, idx: u64) -> InputActionState {
+    map.states[idx]
+}
+
+/// Encode an [[InputMapDoc]] to JSON.
+pub fn encode_input_map_json(doc: InputMapDoc) -> str {
+    std.json.encode(doc)
+}
+
+/// Decode and validate an [[InputMapDoc]] from JSON.
+pub fn decode_input_map_json(json: str) -> InputMapDoc fails { UiError } {
+    let doc = try {
+        std.json.decode<InputMapDoc>(json)?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => {
+            fail ui_err("json", "malformed InputMap JSON payload")
+        }
+    }
+    if doc.version != INPUT_MAP_SCHEMA_VERSION {
+        fail ui_err("version", "unsupported InputMap schema version; expected 1")
+    }
+    if doc.bindings.len() > MAX_INPUT_BINDINGS {
+        fail ui_err("limit", "InputMap exceeds MAX_INPUT_BINDINGS")
+    }
+    for i in 0..doc.bindings.len() {
+        match doc.bindings.get_view(i) {
+            .None => fail ui_err("internal", "missing InputBinding during validation")
+            .Some(b) => {
+                if b.action.len() == 0u64 {
+                    fail ui_err("action", "InputBinding.action must be non-empty")
+                }
+                if !std.f32.is_finite(b.scale) {
+                    fail ui_err("scale", "InputBinding.scale must be finite")
+                }
+            }
+        }
+    }
+    doc
+}

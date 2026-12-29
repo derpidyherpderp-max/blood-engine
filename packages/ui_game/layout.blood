@@ -1,0 +1,786 @@
+/// Retained anchor/flex Game UI layout engine, `.bui.json` codec, and open-world HUD builder.
+namespace blood_ui_game
+
+/// Current `.bui.json` retained UI schema version.
+pub const BUI_SCHEMA_VERSION: u32 = 1u32
+
+/// Maximum nodes permitted when decoding a `.bui.json` document.
+pub const MAX_UI_NODES: u64 = 1024u64
+
+/// Maximum UTF-8 bytes copied into `blood_abi.UiQuad2D.label`.
+pub const MAX_UI_LABEL_BYTES: u64 = 24u64
+
+/// `blood_abi.UiQuad2D.kind` value for panel backgrounds and bar tracks.
+pub const UI_QUAD_PANEL: u32 = 0u32
+
+/// `blood_abi.UiQuad2D.kind` value for progress bar fill quads.
+pub const UI_QUAD_BAR_FILL: u32 = 1u32
+
+/// `blood_abi.UiQuad2D.kind` value for compact badges and buttons.
+pub const UI_QUAD_BADGE: u32 = 2u32
+
+/// `blood_abi.UiQuad2D.kind` value for label text quads.
+pub const UI_QUAD_LABEL: u32 = 3u32
+
+/// Explicit error returned by `.bui.json` decoding and document validation.
+@derive(Eq, Show)
+pub struct UiError {
+    pub kind: str
+    pub msg: str
+}
+
+/// Anchor placement rule relative to the parent content rect (or viewport for root nodes).
+@derive(Copy, Eq, Show, std.Json)
+pub enum UiAnchor {
+    TopLeft
+    TopCenter
+    TopRight
+    Center
+    BottomLeft
+    BottomCenter
+    BottomRight
+    Stretch
+}
+
+/// Child stacking direction for container nodes.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FlexDirection {
+    None
+    Row
+    Column
+}
+
+/// Retained UI widget kind emitted to `blood_abi.UiQuad2D`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum UiWidgetKind {
+    Panel
+    ProgressBar
+    Badge
+    Label
+    Button
+}
+
+/// Serializable retained UI node definition.
+@derive(Eq, Show, std.Json)
+pub struct UiNode {
+    pub id: u32
+    pub parent: i32
+    pub anchor: UiAnchor
+    pub flex: FlexDirection
+    pub kind: UiWidgetKind
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub padding: f32
+    pub gap: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    pub border_px: f32
+    pub value: f32
+    pub label: str
+}
+
+/// Versioned `.bui.json` retained UI document.
+@derive(Eq, Show, std.Json)
+pub struct UiDocument {
+    pub version: u32
+    pub title: str
+    pub nodes: Vec<UiNode>
+}
+
+/// Computed axis-aligned screen-space rectangle in pixels.
+@derive(Copy, Eq, Show)
+pub struct UiRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Retained UI runtime tree with pre-allocated layout rects and scratch cursors.
+/// After construction via [[UiTree.from_doc]], [[UiTree.compute_layout]], [[UiTree.hit_test]],
+/// and [[UiTree.extract_quads]] perform zero heap allocations.
+pub struct UiTree {
+    pub nodes: Vec<UiNode>
+    pub rects: Vec<UiRect>
+    priv cursor_x: Vec<f32>
+    priv cursor_y: Vec<f32>
+}
+
+priv fn ui_err(kind: str, msg: str) -> UiError {
+    UiError { kind: kind.clone(), msg: msg.clone() }
+}
+
+priv fn finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+priv fn nonneg_finite(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        lo
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn is_unit_color(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0 && v <= 1.0
+}
+
+priv fn copy_label_24(s: view str) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    let lim = if s.len() < MAX_UI_LABEL_BYTES { s.len() } else { MAX_UI_LABEL_BYTES }
+    for i in 0..lim {
+        out[i] = s.byte(i)
+    }
+    out
+}
+
+priv fn empty_label_24() -> [u8; 24] {
+    [0u8; 24]
+}
+
+priv fn zero_rect() -> UiRect {
+    UiRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn clone_node(nd: UiNode) -> UiNode {
+    UiNode {
+        id: nd.id,
+        parent: nd.parent,
+        anchor: nd.anchor,
+        flex: nd.flex,
+        kind: nd.kind,
+        x: nd.x,
+        y: nd.y,
+        w: nd.w,
+        h: nd.h,
+        padding: nd.padding,
+        gap: nd.gap,
+        r: nd.r,
+        g: nd.g,
+        b: nd.b,
+        a: nd.a,
+        border_px: nd.border_px,
+        value: nd.value,
+        label: nd.label.clone(),
+    }
+}
+
+/// Construct a retained [[UiTree]] from `doc`, pre-allocating all layout and scratch storage.
+pub fn UiTree.from_doc(doc: UiDocument) -> UiTree {
+    let n = doc.nodes.len()
+    let nodes: Vec<UiNode> = Vec.with_capacity(n)
+    for i in 0..n {
+        match doc.nodes.get_view(i) {
+            .Some(nd) => nodes.push(clone_node(nd))
+            .None => {}
+        }
+    }
+    let rects = Vec.filled(n, zero_rect())
+    let cursor_x = Vec.filled(n, 0.0)
+    let cursor_y = Vec.filled(n, 0.0)
+    UiTree {
+        nodes: nodes,
+        rects: rects,
+        cursor_x: cursor_x,
+        cursor_y: cursor_y,
+    }
+}
+
+/// Return the number of retained nodes in `tree`.
+pub fn UiTree.node_count(tree: UiTree) -> u64 {
+    tree.nodes.len()
+}
+
+/// Return the maximum number of `blood_abi.UiQuad2D` entries [[UiTree.extract_quads]] can emit.
+pub fn UiTree.quad_capacity_hint(tree: UiTree) -> u64 {
+    tree.nodes.len() * 3u64
+}
+
+/// Return the computed screen-space rectangle for node index `idx`.
+pub fn UiTree.rect_at(tree: UiTree, idx: u64) -> UiRect {
+    tree.rects[idx]
+}
+
+/// Compute screen-space anchor/flex layout into pre-allocated `tree.rects` with zero heap allocations.
+/// Nodes are laid out in topological order (`parent < i`); child rects are clamped inside their parent
+/// content box (and root nodes inside `[0, vp_w] x [0, vp_h]`) so coordinates stay finite and contained.
+pub fn UiTree.compute_layout(mut tree: UiTree, vp_w: f32, vp_h: f32) {
+    let n = tree.nodes.len()
+    let safe_vp_w = nonneg_finite(vp_w)
+    let safe_vp_h = nonneg_finite(vp_h)
+
+    for i in 0..n {
+        tree.cursor_x[i] = 0.0
+        tree.cursor_y[i] = 0.0
+    }
+
+    for i in 0..n {
+        let node_ref = tree.nodes.get_view(i)
+        let parent_i32 = match node_ref {
+            .Some(nd) => nd.parent
+            .None => -1
+        }
+        let anchor = match node_ref {
+            .Some(nd) => nd.anchor
+            .None => UiAnchor.TopLeft
+        }
+        let off_x = match node_ref {
+            .Some(nd) => finite_or_zero(nd.x)
+            .None => 0.0
+        }
+        let off_y = match node_ref {
+            .Some(nd) => finite_or_zero(nd.y)
+            .None => 0.0
+        }
+        let want_w = match node_ref {
+            .Some(nd) => nonneg_finite(nd.w)
+            .None => 0.0
+        }
+        let want_h = match node_ref {
+            .Some(nd) => nonneg_finite(nd.h)
+            .None => 0.0
+        }
+
+        let has_valid_parent = parent_i32 >= 0 && parent_i32.to_u64() < i
+        let cx = 0.0
+        let cy = 0.0
+        let cw = safe_vp_w
+        let ch = safe_vp_h
+        let parent_flex = FlexDirection.None
+        let parent_gap = 0.0
+        let p_idx = 0u64
+
+        if has_valid_parent {
+            p_idx = parent_i32.to_u64()
+            let pr = tree.rects[p_idx]
+            let pref = tree.nodes.get_view(p_idx)
+            let ppad = match pref {
+                .Some(pn) => nonneg_finite(pn.padding)
+                .None => 0.0
+            }
+            parent_gap = match pref {
+                .Some(pn) => nonneg_finite(pn.gap)
+                .None => 0.0
+            }
+            parent_flex = match pref {
+                .Some(pn) => pn.flex
+                .None => .None
+            }
+            let max_pad_x = pr.w * 0.5
+            let max_pad_y = pr.h * 0.5
+            let eff_px = if ppad < max_pad_x { ppad } else { max_pad_x }
+            let eff_py = if ppad < max_pad_y { ppad } else { max_pad_y }
+            cx = pr.x + eff_px
+            cy = pr.y + eff_py
+            cw = nonneg_finite(pr.w - eff_px * 2.0)
+            ch = nonneg_finite(pr.h - eff_py * 2.0)
+        }
+
+        let rx = cx
+        let ry = cy
+        let rw = want_w
+        let rh = want_h
+
+        match parent_flex {
+            .Row => {
+                rx = cx + tree.cursor_x[p_idx] + off_x
+                ry = cy + off_y
+                if anchor == .Stretch {
+                    rh = ch
+                }
+            }
+            .Column => {
+                rx = cx + off_x
+                ry = cy + tree.cursor_y[p_idx] + off_y
+                if anchor == .Stretch {
+                    rw = cw
+                }
+            }
+            .None => {
+                match anchor {
+                    .TopLeft => {
+                        rx = cx + off_x
+                        ry = cy + off_y
+                    }
+                    .TopCenter => {
+                        rx = cx + (cw - want_w) * 0.5 + off_x
+                        ry = cy + off_y
+                    }
+                    .TopRight => {
+                        rx = cx + cw - want_w - off_x
+                        ry = cy + off_y
+                    }
+                    .Center => {
+                        rx = cx + (cw - want_w) * 0.5 + off_x
+                        ry = cy + (ch - want_h) * 0.5 + off_y
+                    }
+                    .BottomLeft => {
+                        rx = cx + off_x
+                        ry = cy + ch - want_h - off_y
+                    }
+                    .BottomCenter => {
+                        rx = cx + (cw - want_w) * 0.5 + off_x
+                        ry = cy + ch - want_h - off_y
+                    }
+                    .BottomRight => {
+                        rx = cx + cw - want_w - off_x
+                        ry = cy + ch - want_h - off_y
+                    }
+                    .Stretch => {
+                        let inset_x = nonneg_finite(off_x)
+                        let inset_y = nonneg_finite(off_y)
+                        rx = cx + inset_x
+                        ry = cy + inset_y
+                        rw = nonneg_finite(cw - inset_x * 2.0)
+                        rh = nonneg_finite(ch - inset_y * 2.0)
+                    }
+                }
+            }
+        }
+
+        // Clamp strictly into the parent content box (or viewport for root nodes).
+        let max_x = cx + cw
+        let max_y = cy + ch
+        let clamped_x = clamp_f32(rx, cx, max_x)
+        let clamped_y = clamp_f32(ry, cy, max_y)
+        let clamped_w = clamp_f32(rw, 0.0, max_x - clamped_x)
+        let clamped_h = clamp_f32(rh, 0.0, max_y - clamped_y)
+
+        tree.rects[i] = UiRect {
+            x: clamped_x,
+            y: clamped_y,
+            w: clamped_w,
+            h: clamped_h,
+        }
+
+        if has_valid_parent {
+            match parent_flex {
+                .Row => {
+                    tree.cursor_x[p_idx] = (clamped_x - cx) + clamped_w + parent_gap
+                }
+                .Column => {
+                    tree.cursor_y[p_idx] = (clamped_y - cy) + clamped_h + parent_gap
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Return the topmost (highest-index) node ID whose computed rect contains `(mx, my)`.
+/// Uses half-open `[x, x + w) x [y, y + h)` bounds and performs zero heap allocations.
+pub fn UiTree.hit_test(tree: UiTree, mx: f32, my: f32) -> Option<u32> {
+    if !std.f32.is_finite(mx) || !std.f32.is_finite(my) {
+        return .None
+    }
+    let rem = tree.nodes.len()
+    while rem > 0u64 {
+        rem = rem - 1u64
+        let r = tree.rects[rem]
+        if r.w > 0.0 && r.h > 0.0
+            && mx >= r.x && mx < r.x + r.w
+            && my >= r.y && my < r.y + r.h
+        {
+            match tree.nodes.get_view(rem) {
+                .Some(nd) => return .Some(nd.id)
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Emit `blood_abi.UiQuad2D` draw primitives into `out`, clearing `out` first.
+/// Performs zero heap allocations when `out` has capacity `>= tree.quad_capacity_hint()`.
+pub fn UiTree.extract_quads(tree: UiTree, mut out: Vec<blood_abi.UiQuad2D>) {
+    out.clear()
+    let n = tree.nodes.len()
+    for i in 0..n {
+        let r = tree.rects[i]
+        if r.w <= 0.0 || r.h <= 0.0 {
+            continue
+        }
+        match tree.nodes.get_view(i) {
+            .None => {}
+            .Some(nd) => {
+                let cr = clamp_f32(nd.r, 0.0, 1.0)
+                let cg = clamp_f32(nd.g, 0.0, 1.0)
+                let cb = clamp_f32(nd.b, 0.0, 1.0)
+                let ca = clamp_f32(nd.a, 0.0, 1.0)
+                let bpx = nonneg_finite(nd.border_px)
+                let lbl = copy_label_24(nd.label)
+
+                match nd.kind {
+                    .Panel => {
+                        out.push(blood_abi.UiQuad2D {
+                            x: r.x,
+                            y: r.y,
+                            w: r.w,
+                            h: r.h,
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                            a: ca,
+                            border_px: bpx,
+                            kind: UI_QUAD_PANEL,
+                            label: lbl,
+                        })
+                    }
+                    .Badge => {
+                        out.push(blood_abi.UiQuad2D {
+                            x: r.x,
+                            y: r.y,
+                            w: r.w,
+                            h: r.h,
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                            a: ca,
+                            border_px: bpx,
+                            kind: UI_QUAD_BADGE,
+                            label: lbl,
+                        })
+                    }
+                    .Button => {
+                        out.push(blood_abi.UiQuad2D {
+                            x: r.x,
+                            y: r.y,
+                            w: r.w,
+                            h: r.h,
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                            a: ca,
+                            border_px: bpx,
+                            kind: UI_QUAD_BADGE,
+                            label: lbl,
+                        })
+                    }
+                    .Label => {
+                        out.push(blood_abi.UiQuad2D {
+                            x: r.x,
+                            y: r.y,
+                            w: r.w,
+                            h: r.h,
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                            a: ca,
+                            border_px: 0.0,
+                            kind: UI_QUAD_LABEL,
+                            label: lbl,
+                        })
+                    }
+                    .ProgressBar => {
+                        // Emit dark recessed track, filled progress quad, and crisp foreground label.
+                        out.push(blood_abi.UiQuad2D {
+                            x: r.x,
+                            y: r.y,
+                            w: r.w,
+                            h: r.h,
+                            r: 0.075,
+                            g: 0.098,
+                            b: 0.145,
+                            a: 0.94,
+                            border_px: bpx,
+                            kind: UI_QUAD_PANEL,
+                            label: empty_label_24(),
+                        })
+                        let v = clamp_f32(nd.value, 0.0, 1.0)
+                        let pad = if r.w >= 6.0 && r.h >= 6.0 { 2.0 } else { 0.0 }
+                        let inner_w = nonneg_finite(r.w - pad * 2.0)
+                        let inner_h = nonneg_finite(r.h - pad * 2.0)
+                        let fill_w = inner_w * v
+                        if fill_w > 0.0 && inner_h > 0.0 {
+                            out.push(blood_abi.UiQuad2D {
+                                x: r.x + pad,
+                                y: r.y + pad,
+                                w: fill_w,
+                                h: inner_h,
+                                r: cr,
+                                g: cg,
+                                b: cb,
+                                a: ca,
+                                border_px: 0.0,
+                                kind: UI_QUAD_BAR_FILL,
+                                label: empty_label_24(),
+                            })
+                        }
+                        if nd.label.len() > 0u64 {
+                            let tx_pad = if r.w > 12.0 { 6.0 } else { 0.0 }
+                            out.push(blood_abi.UiQuad2D {
+                                x: r.x + tx_pad,
+                                y: r.y,
+                                w: nonneg_finite(r.w - tx_pad * 2.0),
+                                h: r.h,
+                                r: 0.95,
+                                g: 0.98,
+                                b: 1.0,
+                                a: 1.0,
+                                border_px: 0.0,
+                                kind: UI_QUAD_LABEL,
+                                label: lbl,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validate schema version, node limits, numeric bounds, colors, unique IDs, and parent indices.
+pub fn validate_ui_document(doc: UiDocument) fails { UiError } {
+    if doc.version != BUI_SCHEMA_VERSION {
+        fail ui_err("version", "unsupported .bui.json schema version; expected 1")
+    }
+    let n = doc.nodes.len()
+    if n > MAX_UI_NODES {
+        fail ui_err("limit", "UI document exceeds MAX_UI_NODES")
+    }
+    let seen_ids: Set<u32> = Set.new()
+    for i in 0..n {
+        match doc.nodes.get_view(i) {
+            .None => fail ui_err("internal", "missing UI node during validation")
+            .Some(nd) => {
+                if !seen_ids.insert(nd.id) {
+                    fail ui_err("duplicate_id", "duplicate UiNode.id in .bui.json")
+                }
+                if nd.parent < -1 {
+                    fail ui_err("parent", "UiNode.parent must be -1 or a valid earlier node index")
+                }
+                if nd.parent >= 0 && nd.parent.to_u64() >= i {
+                    fail ui_err("parent", "UiNode.parent must refer to an earlier node index (acyclic topological order)")
+                }
+                if !std.f32.is_finite(nd.x) || !std.f32.is_finite(nd.y)
+                    || !std.f32.is_finite(nd.w) || !std.f32.is_finite(nd.h)
+                    || !std.f32.is_finite(nd.padding) || !std.f32.is_finite(nd.gap)
+                    || !std.f32.is_finite(nd.border_px) || !std.f32.is_finite(nd.value)
+                {
+                    fail ui_err("bounds", "UiNode geometry and value fields must be finite")
+                }
+                if nd.w < 0.0 || nd.h < 0.0 || nd.padding < 0.0 || nd.gap < 0.0 || nd.border_px < 0.0 {
+                    fail ui_err("bounds", "UiNode size, padding, gap, and border_px must be non-negative")
+                }
+                if !is_unit_color(nd.r) || !is_unit_color(nd.g) || !is_unit_color(nd.b) || !is_unit_color(nd.a) {
+                    fail ui_err("color", "UiNode RGBA channels must be in [0.0, 1.0]")
+                }
+                if nd.value < 0.0 || nd.value > 1.0 {
+                    fail ui_err("value", "UiNode value must be in [0.0, 1.0]")
+                }
+            }
+        }
+    }
+}
+
+/// Encode a [[UiDocument]] to `.bui.json`.
+pub fn encode_bui_json(doc: UiDocument) -> str {
+    std.json.encode(doc)
+}
+
+/// Decode and strictly validate a `.bui.json` string into a [[UiDocument]].
+pub fn decode_bui_json(json: str) -> UiDocument fails { UiError } {
+    let doc = try {
+        std.json.decode<UiDocument>(json)?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => {
+            fail ui_err("json", "malformed .bui.json payload")
+        }
+    }
+    validate_ui_document(doc)?
+    doc
+}
+
+/// Build the sleek left-side Milestone 4 Open-World Game UI HUD.
+/// At 1280x720 all nodes stay strictly inside `x = 16..268` and `y = 46..668`
+/// so they never overlap top/bottom Studio chrome or the right-side telemetry HUD.
+pub fn build_open_world_hud() -> UiDocument {
+    let nodes: Vec<UiNode> = [
+        // 0: Top-left status panel (1280x720 -> x: 16..268, y: 48..164)
+        UiNode {
+            id: 1u32,
+            parent: -1,
+            anchor: .TopLeft,
+            flex: .Column,
+            kind: .Panel,
+            x: 16.0,
+            y: 48.0,
+            w: 252.0,
+            h: 116.0,
+            padding: 10.0,
+            gap: 6.0,
+            r: 0.055,
+            g: 0.078,
+            b: 0.122,
+            a: 0.86,
+            border_px: 1.5,
+            value: 0.0,
+            label: "",
+        },
+        // 1: "OPEN WORLD" badge
+        UiNode {
+            id: 2u32,
+            parent: 0,
+            anchor: .Stretch,
+            flex: .None,
+            kind: .Badge,
+            x: 0.0,
+            y: 0.0,
+            w: 232.0,
+            h: 24.0,
+            padding: 0.0,
+            gap: 0.0,
+            r: 0.10,
+            g: 0.34,
+            b: 0.48,
+            a: 0.94,
+            border_px: 1.0,
+            value: 0.0,
+            label: "OPEN WORLD",
+        },
+        // 2: "HP 92%" green progress bar
+        UiNode {
+            id: 3u32,
+            parent: 0,
+            anchor: .Stretch,
+            flex: .None,
+            kind: .ProgressBar,
+            x: 0.0,
+            y: 0.0,
+            w: 232.0,
+            h: 28.0,
+            padding: 0.0,
+            gap: 0.0,
+            r: 0.18,
+            g: 0.82,
+            b: 0.40,
+            a: 0.96,
+            border_px: 1.0,
+            value: 0.92,
+            label: "HP 92%",
+        },
+        // 3: "STAMINA 78%" cyan progress bar
+        UiNode {
+            id: 4u32,
+            parent: 0,
+            anchor: .Stretch,
+            flex: .None,
+            kind: .ProgressBar,
+            x: 0.0,
+            y: 0.0,
+            w: 232.0,
+            h: 28.0,
+            padding: 0.0,
+            gap: 0.0,
+            r: 0.14,
+            g: 0.78,
+            b: 0.92,
+            a: 0.96,
+            border_px: 1.0,
+            value: 0.78,
+            label: "STAMINA 78%",
+        },
+        // 4: Bottom-left controls panel (1280x720 -> x: 16..268, y: 562..666)
+        UiNode {
+            id: 10u32,
+            parent: -1,
+            anchor: .BottomLeft,
+            flex: .Column,
+            kind: .Panel,
+            x: 16.0,
+            y: 54.0,
+            w: 252.0,
+            h: 104.0,
+            padding: 10.0,
+            gap: 6.0,
+            r: 0.055,
+            g: 0.078,
+            b: 0.122,
+            a: 0.86,
+            border_px: 1.5,
+            value: 0.0,
+            label: "",
+        },
+        // 5: "WASD MOVE" compact prompt badge
+        UiNode {
+            id: 11u32,
+            parent: 4,
+            anchor: .Stretch,
+            flex: .None,
+            kind: .Badge,
+            x: 0.0,
+            y: 0.0,
+            w: 232.0,
+            h: 24.0,
+            padding: 0.0,
+            gap: 0.0,
+            r: 0.12,
+            g: 0.18,
+            b: 0.26,
+            a: 0.92,
+            border_px: 1.0,
+            value: 0.0,
+            label: "WASD MOVE",
+        },
+        // 6: "N NAVMESH" compact prompt badge
+        UiNode {
+            id: 12u32,
+            parent: 4,
+            anchor: .Stretch,
+            flex: .None,
+            kind: .Badge,
+            x: 0.0,
+            y: 0.0,
+            w: 232.0,
+            h: 24.0,
+            padding: 0.0,
+            gap: 0.0,
+            r: 0.12,
+            g: 0.22,
+            b: 0.30,
+            a: 0.92,
+            border_px: 1.0,
+            value: 0.0,
+            label: "N NAVMESH",
+        },
+        // 7: "U GAME UI" compact prompt badge
+        UiNode {
+            id: 13u32,
+            parent: 4,
+            anchor: .Stretch,
+            flex: .None,
+            kind: .Badge,
+            x: 0.0,
+            y: 0.0,
+            w: 232.0,
+            h: 24.0,
+            padding: 0.0,
+            gap: 0.0,
+            r: 0.16,
+            g: 0.20,
+            b: 0.32,
+            a: 0.92,
+            border_px: 1.0,
+            value: 0.0,
+            label: "U GAME UI",
+        },
+    ]
+    UiDocument {
+        version: BUI_SCHEMA_VERSION,
+        title: "Open World HUD",
+        nodes: nodes,
+    }
+}

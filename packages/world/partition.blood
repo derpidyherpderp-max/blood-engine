@@ -1,0 +1,265 @@
+/// Spatial World Partition grid with zero-allocation focus updates and structured async
+/// cell streaming via `std.tasks`.
+namespace blood_world
+
+/// Integer grid coordinate identifying a cell in [[WorldPartition]].
+@derive(Copy, Eq, Hash, Show)
+pub struct CellCoord {
+    pub cx: i32,
+    pub cz: i32,
+}
+
+/// Streaming residency lifecycle state for a [[PartitionCell]].
+@derive(Copy, Eq, Show)
+pub enum CellStatus {
+    Unloaded,
+    Loading,
+    Loaded,
+}
+
+/// Metadata record for a single spatial World Partition streaming cell.
+@derive(Copy)
+pub struct PartitionCell {
+    pub coord: CellCoord,
+    pub status: CellStatus,
+    pub center_x: f32,
+    pub center_z: f32,
+    pub dirty: u8,
+    pub load_gen: u32,
+}
+
+/// Regular 2D grid of streamable world cells tracked around the active camera focus.
+pub struct WorldPartition {
+    pub grid_x: u32,
+    pub grid_z: u32,
+    pub cell_size: f32,
+    pub origin_x: f32,
+    pub origin_z: f32,
+    pub cells: Vec<PartitionCell>,
+    pub loaded_num: u32,
+    pub gen_counter: u32,
+}
+
+@derive(Copy)
+priv struct CellStreamJob {
+    priv index: u64,
+    priv cx: i32,
+    priv cz: i32,
+    priv gen: u32,
+}
+
+@derive(Copy)
+priv struct CellStreamOutcome {
+    priv index: u64,
+    priv completed: u8,
+    priv checksum: u32,
+}
+
+/// Constructs a `grid_x × grid_z` World Partition grid with all cells initially `.Unloaded`.
+pub fn WorldPartition.new(
+    grid_x: u32,
+    grid_z: u32,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+) -> WorldPartition {
+    let gx = if grid_x < 1u32 { 1u32 } else if grid_x > 128u32 { 128u32 } else { grid_x }
+    let gz = if grid_z < 1u32 { 1u32 } else if grid_z > 128u32 { 128u32 } else { grid_z }
+    let cs = if std.f32.is_finite(cell_size) && cell_size > 0.1f32 { cell_size } else { 16.0f32 }
+    let ox = if std.f32.is_finite(origin_x) { origin_x } else { 0.0f32 }
+    let oz = if std.f32.is_finite(origin_z) { origin_z } else { 0.0f32 }
+
+    let total = gx.to_u64() * gz.to_u64()
+    let cells: Vec<PartitionCell> = Vec.with_capacity(total)
+    for cz in 0u32..gz {
+        for cx in 0u32..gx {
+            cells.push(PartitionCell {
+                coord: CellCoord { cx: cx.to_i32(), cz: cz.to_i32() },
+                status: .Unloaded,
+                center_x: ox + (cx.to_f32() + 0.5f32) * cs,
+                center_z: oz + (cz.to_f32() + 0.5f32) * cs,
+                dirty: 1u8,
+                load_gen: 0u32,
+            })
+        }
+    }
+
+    WorldPartition {
+        grid_x: gx,
+        grid_z: gz,
+        cell_size: cs,
+        origin_x: ox,
+        origin_z: oz,
+        cells,
+        loaded_num: 0u32,
+        gen_counter: 0u32,
+    }
+}
+
+/// Total number of cells managed by the partition grid.
+pub fn WorldPartition.total_count(wp: WorldPartition) -> u32 {
+    wp.cells.len().to_u32()
+}
+
+/// Number of cells currently in `.Loaded` state.
+pub fn WorldPartition.loaded_count(wp: WorldPartition) -> u32 {
+    wp.loaded_num
+}
+
+/// Updates cell residency synchronously around `(cam_x, cam_z)` within `load_radius`.
+///
+/// Performs strictly zero heap allocations.
+pub fn WorldPartition.update_focus(
+    mut wp: WorldPartition,
+    cam_x: f32,
+    cam_z: f32,
+    load_radius: f32,
+) {
+    let fx = if std.f32.is_finite(cam_x) { cam_x } else { 0.0f32 }
+    let fz = if std.f32.is_finite(cam_z) { cam_z } else { 0.0f32 }
+    let rad = if std.f32.is_finite(load_radius) && load_radius > 0.0f32 { load_radius } else { 0.0f32 }
+    let rad_sq = rad * rad
+    wp.gen_counter = wp.gen_counter + 1u32
+    let gen = wp.gen_counter
+    let loaded = 0u32
+
+    for i in 0u64..wp.cells.len() {
+        let cell = wp.cells[i]
+        let dx = cell.center_x - fx
+        let dz = cell.center_z - fz
+        let in_range = (dx * dx + dz * dz) <= rad_sq
+        if in_range {
+            cell.status = .Loaded
+            cell.dirty = 0u8
+            cell.load_gen = gen
+            loaded = loaded + 1u32
+        } else {
+            cell.status = .Unloaded
+            cell.dirty = 1u8
+        }
+        wp.cells[i] = cell
+    }
+    wp.loaded_num = loaded
+}
+
+priv fn run_cell_stream_batch(jobs: [CellStreamJob], start: u64, end: u64) -> Vec<CellStreamOutcome> {
+    let count = if end > start { end - start } else { 0u64 }
+    let out: Vec<CellStreamOutcome> = Vec.with_capacity(count)
+    for i in start..end {
+        let job = jobs[i]
+        if std.tasks.scope_cancelled() {
+            out.push(CellStreamOutcome { index: job.index, completed: 0u8, checksum: 0u32 })
+            continue
+        }
+        // Deterministic cell manifest hash simulating procedural chunk asset streaming.
+        let n = noise.Noise { seed: job.gen ^ 0xA5A55A5Au32 }
+        let acc = 0u32
+        let cancelled = for sub in 0i32..4i32 {
+            if std.tasks.scope_cancelled() {
+                break true
+            }
+            acc = acc ^ n.hash(job.cx, job.cz, sub, 3)
+        } else {
+            false
+        }
+        if cancelled {
+            out.push(CellStreamOutcome { index: job.index, completed: 0u8, checksum: 0u32 })
+        } else {
+            out.push(CellStreamOutcome { index: job.index, completed: 1u8, checksum: acc })
+        }
+    }
+    out
+}
+
+/// Streams dirty or unloaded cells inside `load_radius` around `(focus_x, focus_z)` using
+/// structured `scope`/`fork` tasks with cooperative cancellation via `std.tasks.scope_token()`.
+///
+/// Unloads cells outside `load_radius` and returns the count of cells streamed cleanly.
+pub fn stream_dirty_cells_async(
+    mut wp: WorldPartition,
+    focus_x: f32,
+    focus_z: f32,
+    load_radius: f32,
+) -> u32 needs { std.tasks.Tasks } {
+    let fx = if std.f32.is_finite(focus_x) { focus_x } else { 0.0f32 }
+    let fz = if std.f32.is_finite(focus_z) { focus_z } else { 0.0f32 }
+    let rad = if std.f32.is_finite(load_radius) && load_radius > 0.0f32 { load_radius } else { 0.0f32 }
+    let rad_sq = rad * rad
+    wp.gen_counter = wp.gen_counter + 1u32
+    let gen = wp.gen_counter
+
+    let jobs: Vec<CellStreamJob> = Vec.with_capacity(16u64)
+    for i in 0u64..wp.cells.len() {
+        let cell = wp.cells[i]
+        let dx = cell.center_x - fx
+        let dz = cell.center_z - fz
+        let in_range = (dx * dx + dz * dz) <= rad_sq
+        if in_range {
+            if cell.status != .Loaded || cell.dirty != 0u8 {
+                cell.status = .Loading
+                jobs.push(CellStreamJob {
+                    index: i,
+                    cx: cell.coord.cx,
+                    cz: cell.coord.cz,
+                    gen,
+                })
+            }
+        } else {
+            cell.status = .Unloaded
+            cell.dirty = 1u8
+        }
+        wp.cells[i] = cell
+    }
+
+    let outcomes: Vec<CellStreamOutcome> = Vec.with_capacity(jobs.len())
+    let total_jobs = jobs.len()
+    if total_jobs > 0u64 {
+        let jobs_view = jobs.view_of()
+        let q1 = total_jobs / 4u64
+        let q2 = total_jobs / 2u64
+        let q3 = (total_jobs * 3u64) / 4u64
+        scope {
+            let tok = std.tasks.scope_token()
+            if !tok.is_cancelled() {
+                let t0 = fork { run_cell_stream_batch(jobs_view, 0u64, q1) }
+                let t1 = fork { run_cell_stream_batch(jobs_view, q1, q2) }
+                let t2 = fork { run_cell_stream_batch(jobs_view, q2, q3) }
+                let t3 = fork { run_cell_stream_batch(jobs_view, q3, total_jobs) }
+
+                let r0 = std.tasks.Task.join_ok(move t0)
+                let r1 = std.tasks.Task.join_ok(move t1)
+                let r2 = std.tasks.Task.join_ok(move t2)
+                let r3 = std.tasks.Task.join_ok(move t3)
+
+                for o in r0 { outcomes.push(o) }
+                for o in r1 { outcomes.push(o) }
+                for o in r2 { outcomes.push(o) }
+                for o in r3 { outcomes.push(o) }
+            }
+        }
+    }
+
+    let streamed = 0u32
+    for o in outcomes {
+        let cell = wp.cells[o.index]
+        if o.completed != 0u8 {
+            cell.status = .Loaded
+            cell.dirty = 0u8
+            cell.load_gen = gen
+            streamed = streamed + 1u32
+        } else {
+            cell.status = .Unloaded
+            cell.dirty = 1u8
+        }
+        wp.cells[o.index] = cell
+    }
+
+    let loaded = 0u32
+    for c in wp.cells {
+        if c.status == .Loaded {
+            loaded = loaded + 1u32
+        }
+    }
+    wp.loaded_num = loaded
+    streamed
+}

@@ -1,0 +1,574 @@
+/// Unit, zero-allocation `@budget`, and 256-seed `verify.property` tests for `blood_ui_game`.
+namespace blood_ui_game
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn blank_snapshot() -> blood_abi.InputSnapshot {
+    blood_abi.InputSnapshot {
+        should_close: 0u8,
+        key_esc: 0u8,
+        key_w: 0u8,
+        key_a: 0u8,
+        key_s: 0u8,
+        key_d: 0u8,
+        key_q: 0u8,
+        key_e: 0u8,
+        key_r: 0u8,
+        key_f: 0u8,
+        key_n: 0u8,
+        key_c: 0u8,
+        key_del: 0u8,
+        key_z: 0u8,
+        key_y: 0u8,
+        key_ctrl: 0u8,
+        key_shift: 0u8,
+        key_space: 0u8,
+        key_up: 0u8,
+        key_down: 0u8,
+        key_left: 0u8,
+        key_right: 0u8,
+        mouse_lmb: 0u8,
+        mouse_rmb: 0u8,
+        mouse_mmb: 0u8,
+        ui_wants_mouse: 0u8,
+        ui_wants_keyboard: 0u8,
+        pad0: 0u8,
+        scroll_delta: 0.0,
+        mouse_dx: 0,
+        mouse_dy: 0,
+        mouse_x: 0,
+        mouse_y: 0,
+        viewport_w: 1280,
+        viewport_h: 720,
+        hovered_entity_id: 0u32,
+    }
+}
+
+priv fn label_matches(bytes: [u8; 24], expected: view str) -> bool {
+    if expected.len() > 24u64 {
+        return false
+    }
+    for i in 0..expected.len() {
+        if bytes[i] != expected.byte(i) {
+            return false
+        }
+    }
+    if expected.len() < 24u64 && bytes[expected.len()] != 0u8 {
+        return false
+    }
+    true
+}
+
+priv fn rect_contained(inner: UiRect, outer: UiRect, eps: f32) -> bool {
+    inner.x + eps >= outer.x
+        && inner.y + eps >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w + eps
+        && inner.y + inner.h <= outer.y + outer.h + eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_ui_layout_and_extract_budget(
+    mut tree: UiTree,
+    mut quads: Vec<blood_abi.UiQuad2D>,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    for _ in 0..8u32 {
+        tree.compute_layout(vp_w, vp_h)
+        tree.extract_quads(mut quads)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_input_eval_budget(
+    mut map: InputMap,
+    snap_a: blood_abi.InputSnapshot,
+    snap_b: blood_abi.InputSnapshot,
+) {
+    for _ in 0..8u32 {
+        map.evaluate_from_snapshot(snap_a)
+        map.evaluate_from_snapshot(snap_b)
+    }
+}
+
+test "open-world HUD anchor/flex layout, containment, hit-test, and quad extraction" {
+    let doc = build_open_world_hud()
+    assert doc.version == BUI_SCHEMA_VERSION
+    assert doc.nodes.len() == 8u64
+
+    let tree = UiTree.from_doc(doc)
+    tree.compute_layout(1280.0, 720.0)
+
+    // Top-left status panel sits strictly inside x = 16..268, y = 46..668.
+    let top_panel = tree.rect_at(0u64)
+    assert approx_eq(top_panel.x, 16.0, 0.01)
+    assert approx_eq(top_panel.y, 48.0, 0.01)
+    assert approx_eq(top_panel.x + top_panel.w, 268.0, 0.01)
+    assert top_panel.y >= 46.0
+    assert top_panel.y + top_panel.h <= 668.0
+
+    // Bottom-left controls panel sits strictly inside x = 16..268, y = 46..668.
+    let bot_panel = tree.rect_at(4u64)
+    assert approx_eq(bot_panel.x, 16.0, 0.01)
+    assert approx_eq(bot_panel.x + bot_panel.w, 268.0, 0.01)
+    assert bot_panel.y >= 46.0
+    assert bot_panel.y + bot_panel.h <= 668.0
+
+    // Every child stays contained inside its parent panel.
+    assert rect_contained(tree.rect_at(1u64), top_panel, 0.01)
+    assert rect_contained(tree.rect_at(2u64), top_panel, 0.01)
+    assert rect_contained(tree.rect_at(3u64), top_panel, 0.01)
+    assert rect_contained(tree.rect_at(5u64), bot_panel, 0.01)
+    assert rect_contained(tree.rect_at(6u64), bot_panel, 0.01)
+    assert rect_contained(tree.rect_at(7u64), bot_panel, 0.01)
+
+    // Topmost child wins hit-test; outside returns None.
+    let hp_rect = tree.rect_at(2u64)
+    let hit_hp = tree.hit_test(hp_rect.x + 12.0, hp_rect.y + 8.0)
+    assert hit_hp == .Some(3u32)
+    let hit_miss = tree.hit_test(640.0, 360.0)
+    assert hit_miss == .None
+
+    // Extract quads and verify labels + progress bar fill width ratio.
+    let quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(tree.quad_capacity_hint())
+    tree.extract_quads(mut quads)
+    // 1 top panel + 1 badge + 2*3 progress bars + 1 bot panel + 3 badges = 12 quads.
+    assert quads.len() == 12u64
+    assert quads[0].kind == UI_QUAD_PANEL
+    assert quads[1].kind == UI_QUAD_BADGE
+    assert label_matches(quads[1].label, "OPEN WORLD")
+    assert quads[2].kind == UI_QUAD_PANEL
+    assert quads[3].kind == UI_QUAD_BAR_FILL
+    assert quads[4].kind == UI_QUAD_LABEL
+    assert label_matches(quads[4].label, "HP 92%")
+    assert approx_eq(quads[3].w, (hp_rect.w - 4.0) * 0.92, 0.05)
+    assert quads[7].kind == UI_QUAD_LABEL
+    assert label_matches(quads[7].label, "STAMINA 78%")
+    assert label_matches(quads[9].label, "WASD MOVE")
+    assert label_matches(quads[10].label, "N NAVMESH")
+    assert label_matches(quads[11].label, "U GAME UI")
+}
+
+test "anchor modes and Row/Column flex layout" {
+    let nodes: Vec<UiNode> = [
+        UiNode {
+            id: 1u32, parent: -1, anchor: .Center, flex: .Row, kind: .Panel,
+            x: 0.0, y: 0.0, w: 300.0, h: 100.0, padding: 10.0, gap: 8.0,
+            r: 0.1, g: 0.1, b: 0.1, a: 1.0, border_px: 1.0, value: 0.0, label: "",
+        },
+        UiNode {
+            id: 2u32, parent: 0, anchor: .Stretch, flex: .None, kind: .Button,
+            x: 0.0, y: 0.0, w: 80.0, h: 20.0, padding: 0.0, gap: 0.0,
+            r: 0.2, g: 0.4, b: 0.6, a: 1.0, border_px: 1.0, value: 0.0, label: "OK",
+        },
+        UiNode {
+            id: 3u32, parent: 0, anchor: .TopLeft, flex: .None, kind: .Badge,
+            x: 0.0, y: 0.0, w: 60.0, h: 30.0, padding: 0.0, gap: 0.0,
+            r: 0.3, g: 0.5, b: 0.2, a: 1.0, border_px: 1.0, value: 0.0, label: "NO",
+        },
+        UiNode {
+            id: 4u32, parent: -1, anchor: .BottomRight, flex: .None, kind: .Panel,
+            x: 12.0, y: 20.0, w: 100.0, h: 50.0, padding: 0.0, gap: 0.0,
+            r: 0.2, g: 0.2, b: 0.2, a: 1.0, border_px: 1.0, value: 0.0, label: "",
+        },
+    ]
+    let tree = UiTree.from_doc(UiDocument { version: 1u32, title: "Flex", nodes: nodes })
+    tree.compute_layout(800.0, 600.0)
+
+    let p = tree.rect_at(0u64)
+    assert approx_eq(p.x, 250.0, 0.01)
+    assert approx_eq(p.y, 250.0, 0.01)
+    let c0 = tree.rect_at(1u64)
+    assert approx_eq(c0.x, 260.0, 0.01)
+    assert approx_eq(c0.y, 260.0, 0.01)
+    assert approx_eq(c0.w, 80.0, 0.01)
+    assert approx_eq(c0.h, 80.0, 0.01)
+    let c1 = tree.rect_at(2u64)
+    assert approx_eq(c1.x, 348.0, 0.01)
+    assert approx_eq(c1.h, 30.0, 0.01)
+    let br = tree.rect_at(3u64)
+    assert approx_eq(br.x, 688.0, 0.01)
+    assert approx_eq(br.y, 530.0, 0.01)
+}
+
+test ".bui.json round-trip and validation rejects bad version and parent" {
+    let doc = build_open_world_hud()
+    let encoded = encode_bui_json(doc)
+    let decoded = decode_bui_json(encoded)?
+    assert decoded.version == BUI_SCHEMA_VERSION
+    assert decoded.title == "Open World HUD"
+    assert decoded.nodes.len() == doc.nodes.len()
+    assert decoded.nodes[2].label == "HP 92%"
+
+    // Bad version rejected.
+    let bad_ver_doc = UiDocument { version: 99u32, title: "Bad", nodes: Vec.new() }
+    let bad_ver_res: Result<UiDocument, UiError> = try { decode_bui_json(encode_bui_json(bad_ver_doc))? }
+    assert bad_ver_res.is_err()
+
+    // Forward/invalid parent index rejected.
+    let bad_parent_nodes: Vec<UiNode> = [
+        UiNode {
+            id: 1u32, parent: 0, anchor: .TopLeft, flex: .None, kind: .Panel,
+            x: 0.0, y: 0.0, w: 10.0, h: 10.0, padding: 0.0, gap: 0.0,
+            r: 0.5, g: 0.5, b: 0.5, a: 1.0, border_px: 0.0, value: 0.0, label: "self",
+        },
+    ]
+    let bad_parent_doc = UiDocument { version: 1u32, title: "BadParent", nodes: bad_parent_nodes }
+    let bad_parent_res: Result<UiDocument, UiError> = try { decode_bui_json(encode_bui_json(bad_parent_doc))? }
+    assert bad_parent_res.is_err()
+
+    // Duplicate ID rejected.
+    let dup_nodes: Vec<UiNode> = [
+        UiNode {
+            id: 7u32, parent: -1, anchor: .TopLeft, flex: .None, kind: .Panel,
+            x: 0.0, y: 0.0, w: 10.0, h: 10.0, padding: 0.0, gap: 0.0,
+            r: 0.5, g: 0.5, b: 0.5, a: 1.0, border_px: 0.0, value: 0.0, label: "a",
+        },
+        UiNode {
+            id: 7u32, parent: -1, anchor: .TopLeft, flex: .None, kind: .Panel,
+            x: 0.0, y: 0.0, w: 10.0, h: 10.0, padding: 0.0, gap: 0.0,
+            r: 0.5, g: 0.5, b: 0.5, a: 1.0, border_px: 0.0, value: 0.0, label: "b",
+        },
+    ]
+    let dup_res: Result<UiDocument, UiError> = try {
+        decode_bui_json(encode_bui_json(UiDocument { version: 1u32, title: "Dup", nodes: dup_nodes }))?
+    }
+    assert dup_res.is_err()
+
+    // Malformed JSON rejected.
+    let bad_json_res: Result<UiDocument, UiError> = try { decode_bui_json("{not json")? }
+    assert bad_json_res.is_err()
+}
+
+test "128x64 ASCII font atlas pixels, metrics, text measure, and wrap" {
+    let rgba = bake_font_atlas_rgba()
+    assert rgba.len() == ATLAS_BYTES
+    assert rgba.len() == (ATLAS_W * ATLAS_H * 4u32).to_u64()
+
+    // Every visible glyph (33..=126) has at least one opaque white pixel in its cell.
+    for code in 33u32..127u32 {
+        let ch = code.to_u8()
+        let idx = (ch - FIRST_ASCII).to_u32()
+        let col = idx % GLYPH_COLS
+        let row = idx / GLYPH_COLS
+        let ox = col * CELL_W + 1u32
+        let oy = row * CELL_H + 1u32
+        let lit = 0u32
+        for gy in 0..GLYPH_H {
+            for gx in 0..GLYPH_W {
+                let base = (((oy + gy) * ATLAS_W + (ox + gx)) * 4u32).to_u64()
+                if rgba[base + 3u64] == 255u8 {
+                    assert rgba[base] == 255u8
+                    assert rgba[base + 1u64] == 255u8
+                    assert rgba[base + 2u64] == 255u8
+                    lit = lit + 1u32
+                }
+            }
+        }
+        assert lit > 0u32
+    }
+
+    // Space (32) has zero opaque pixels.
+    let sp_lit = 0u32
+    for gy in 0..CELL_H {
+        for gx in 0..CELL_W {
+            let base = ((gy * ATLAS_W + gx) * 4u32).to_u64()
+            if rgba[base + 3u64] != 0u8 {
+                sp_lit = sp_lit + 1u32
+            }
+        }
+    }
+    assert sp_lit == 0u32
+
+    let m = glyph_metrics(65u8)
+    assert m.u0 >= 0.0 && m.u0 < m.u1 && m.u1 <= 1.0
+    assert m.v0 >= 0.0 && m.v0 < m.v1 && m.v1 <= 1.0
+    assert approx_eq(m.advance_px, BASE_ADVANCE_PX, 0.001)
+
+    let (w0, h0) = measure_text("", 1.0)
+    assert w0 == 0.0 && h0 == 0.0
+    let (w1, h1) = measure_text("HP 92%", 2.0)
+    assert approx_eq(w1, 6.0 * 6.0 * 2.0, 0.001)
+    assert approx_eq(h1, 9.0 * 2.0, 0.001)
+
+    assert wrap_line_count("", 100.0, 1.0) == 0u32
+    assert wrap_line_count("HELLO", 100.0, 1.0) == 1u32
+    assert wrap_line_count("OPEN WORLD HUD", 60.0, 1.0) == 2u32
+    assert wrap_line_count("A\nB\nC", 100.0, 1.0) == 3u32
+}
+
+test "InputMap rebind, conflict detection, edge transitions, and JSON round-trip" {
+    let map = InputMap.default_open_world()
+    assert map.action_count() == 14u64
+    assert map.conflict_count() == 0u32
+    assert map.detect_conflicts().len() == 0u64
+
+    // Frame 1: press W and Space.
+    let s1 = blank_snapshot()
+    s1.key_w = 1u8
+    s1.key_space = 1u8
+    map.evaluate_from_snapshot(s1)
+    let st_w1 = map.action_state(0u64)
+    assert st_w1.pressed == 1u8
+    assert st_w1.just_pressed == 1u8
+    assert st_w1.just_released == 0u8
+    assert approx_eq(st_w1.value, 1.0, 0.001)
+    let st_sp1 = map.action_state(4u64)
+    assert st_sp1.pressed == 1u8 && st_sp1.just_pressed == 1u8
+
+    // Frame 2: hold W, release Space.
+    let s2 = blank_snapshot()
+    s2.key_w = 1u8
+    map.evaluate_from_snapshot(s2)
+    let st_w2 = map.action_state(0u64)
+    assert st_w2.pressed == 1u8 && st_w2.just_pressed == 0u8 && st_w2.just_released == 0u8
+    let st_sp2 = map.action_state(4u64)
+    assert st_sp2.pressed == 0u8 && st_sp2.just_pressed == 0u8 && st_sp2.just_released == 1u8
+
+    // Rebind "jump" onto KEY_W -> conflict with "move_forward".
+    assert map.rebind("jump", .Key { code: KEY_W })
+    assert !map.rebind("nonexistent_action", .Key { code: KEY_R })
+    assert map.conflict_count() == 1u32
+    let conflicts = map.detect_conflicts()
+    assert conflicts.len() == 1u64
+    assert conflicts[0].action_a == "move_forward"
+    assert conflicts[0].action_b == "jump"
+    assert conflicts[0].source == .Key { code: KEY_W }
+
+    // Unbind removes binding and resolves conflict.
+    assert map.unbind("jump")
+    assert map.conflict_count() == 0u32
+    assert map.action_count() == 13u64
+
+    // JSON round-trip preserves enum variants including GamepadAxis.
+    let doc = map.to_doc()
+    doc.bindings.push(InputBinding {
+        action: "aim_x",
+        source: .GamepadAxis { axis: 2u8, dir: -1i8 },
+        scale: 0.75,
+    })
+    let json = encode_input_map_json(doc)
+    let decoded = decode_input_map_json(json)?
+    assert decoded.version == INPUT_MAP_SCHEMA_VERSION
+    assert decoded.bindings.len() == 14u64
+    assert decoded.bindings[13].source == .GamepadAxis { axis: 2u8, dir: -1i8 }
+
+    // Bad version rejected.
+    let bad_res: Result<InputMapDoc, UiError> = try {
+        decode_input_map_json(encode_input_map_json(InputMapDoc { version: 2u32, bindings: Vec.new() }))?
+    }
+    assert bad_res.is_err()
+}
+
+test "zero-alloc budget: warm UiTree.compute_layout + extract_quads" {
+    let tree = UiTree.from_doc(build_open_world_hud())
+    let quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(tree.quad_capacity_hint())
+    // Warm once before entering zero-alloc budget region.
+    tree.compute_layout(1280.0, 720.0)
+    tree.extract_quads(mut quads)
+    run_ui_layout_and_extract_budget(mut tree, mut quads, 1280.0, 720.0)
+    assert quads.len() == 12u64
+}
+
+test "zero-alloc budget: warm InputMap.evaluate_from_snapshot" {
+    let map = InputMap.default_open_world()
+    let s1 = blank_snapshot()
+    s1.key_w = 1u8
+    s1.key_d = 1u8
+    s1.mouse_lmb = 1u8
+    let s2 = blank_snapshot()
+    s2.key_s = 1u8
+    s2.key_space = 1u8
+    // Warm once before entering zero-alloc budget region.
+    map.evaluate_from_snapshot(s1)
+    run_input_eval_budget(mut map, s1, s2)
+    assert map.action_state(4u64).pressed == 1u8
+}
+
+test "property: retained UI layout finiteness, containment, hit-test, and .bui.json round-trip" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "ui_layout_and_bui_roundtrip") { mut t =>
+        let vp_w = t.uint_span(160u64, 1920u64).to_f32()
+        let vp_h = t.uint_span(120u64, 1080u64).to_f32()
+        let count = t.uint_span(2u64, 8u64)
+        let nodes: Vec<UiNode> = Vec.with_capacity(count)
+        for i in 0..count {
+            let parent: i32 = if i == 0u64 {
+                -1
+            } else if t.bool() {
+                t.uint_span(0u64, i - 1u64).to_i32()
+            } else {
+                -1
+            }
+            let anchor = match t.uint_span(0u64, 7u64) {
+                0u64 => UiAnchor.TopLeft
+                1u64 => UiAnchor.TopCenter
+                2u64 => UiAnchor.TopRight
+                3u64 => UiAnchor.Center
+                4u64 => UiAnchor.BottomLeft
+                5u64 => UiAnchor.BottomCenter
+                6u64 => UiAnchor.BottomRight
+                _ => UiAnchor.Stretch
+            }
+            let flex = match t.uint_span(0u64, 2u64) {
+                0u64 => FlexDirection.None
+                1u64 => FlexDirection.Row
+                _ => FlexDirection.Column
+            }
+            let kind = match t.uint_span(0u64, 4u64) {
+                0u64 => UiWidgetKind.Panel
+                1u64 => UiWidgetKind.ProgressBar
+                2u64 => UiWidgetKind.Badge
+                3u64 => UiWidgetKind.Label
+                _ => UiWidgetKind.Button
+            }
+            let x = t.int_span(-40i64, 40i64).to_f32()
+            let y = t.int_span(-40i64, 40i64).to_f32()
+            let w = t.uint_span(10u64, 400u64).to_f32()
+            let h = t.uint_span(10u64, 240u64).to_f32()
+            let pad = t.uint_span(0u64, 16u64).to_f32()
+            let gap = t.uint_span(0u64, 12u64).to_f32()
+            let val = t.uint_span(0u64, 100u64).to_f32() / 100.0
+            nodes.push(UiNode {
+                id: (i + 1u64).to_u32(),
+                parent: parent,
+                anchor: anchor,
+                flex: flex,
+                kind: kind,
+                x: x,
+                y: y,
+                w: w,
+                h: h,
+                padding: pad,
+                gap: gap,
+                r: 0.25,
+                g: 0.50,
+                b: 0.75,
+                a: 0.90,
+                border_px: 1.0,
+                value: val,
+                label: "HUD",
+            })
+        }
+
+        let doc = UiDocument { version: BUI_SCHEMA_VERSION, title: "Prop", nodes: nodes }
+        let ok = true
+        let rt_res: Result<UiDocument, UiError> = try { decode_bui_json(encode_bui_json(doc))? }
+        match rt_res {
+            .Err(_) => ok = false
+            .Ok(rt_doc) => {
+                if rt_doc.nodes.len() != count {
+                    ok = false
+                }
+                let vp_rect = UiRect { x: 0.0, y: 0.0, w: vp_w, h: vp_h }
+                let tree = UiTree.from_doc(rt_doc)
+                tree.compute_layout(vp_w, vp_h)
+                for i in 0..count {
+                    let r = tree.rect_at(i)
+                    if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y)
+                        || !std.f32.is_finite(r.w) || !std.f32.is_finite(r.h)
+                        || r.w < 0.0 || r.h < 0.0
+                    {
+                        ok = false
+                    }
+                    if !rect_contained(r, vp_rect, 0.05) {
+                        ok = false
+                    }
+                    let p = tree.nodes[i].parent
+                    if p >= 0 && !rect_contained(r, tree.rect_at(p.to_u64()), 0.05) {
+                        ok = false
+                    }
+                    if r.w >= 2.0 && r.h >= 2.0 {
+                        let hit = tree.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5)
+                        if hit.is_none() {
+                            ok = false
+                        }
+                    }
+                }
+                let miss = tree.hit_test(-100.0, -100.0)
+                if miss.is_some() {
+                    ok = false
+                }
+                let quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(tree.quad_capacity_hint())
+                tree.extract_quads(mut quads)
+                for q in quads {
+                    if !std.f32.is_finite(q.x) || !std.f32.is_finite(q.y)
+                        || !std.f32.is_finite(q.w) || !std.f32.is_finite(q.h)
+                        || q.w < 0.0 || q.h < 0.0
+                    {
+                        ok = false
+                    }
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "property: InputMap rebind, conflict count, axis clamping, and JSON round-trip" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "input_map_rebind_and_json_roundtrip") { mut t =>
+        let map = InputMap.new()
+        let count = t.uint_span(1u64, 6u64)
+        for i in 0..count {
+            let act = match i {
+                0u64 => "act_0"
+                1u64 => "act_1"
+                2u64 => "act_2"
+                3u64 => "act_3"
+                4u64 => "act_4"
+                _ => "act_5"
+            }
+            let src = match t.uint_span(0u64, 3u64) {
+                0u64 => InputSource.Key { code: t.uint_span(1u64, 20u64).to_u16() }
+                1u64 => InputSource.MouseButton { button: t.uint_span(0u64, 2u64).to_u8() }
+                2u64 => InputSource.GamepadButton { button: t.uint_span(0u64, 15u64).to_u8() }
+                _ => InputSource.GamepadAxis {
+                    axis: t.uint_span(0u64, 5u64).to_u8(),
+                    dir: if t.bool() { 1i8 } else { -1i8 },
+                }
+            }
+            let scale = t.int_span(-300i64, 300i64).to_f32() / 100.0
+            map.bind(act, src, scale)
+        }
+
+        // Random rebind exercising conflict count updates.
+        let target = if t.bool() { "act_0" } else { "act_1" }
+        let new_code = t.uint_span(1u64, 20u64).to_u16()
+        let _rb = map.rebind(target, .Key { code: new_code })
+
+        let snap = blank_snapshot()
+        snap.key_w = if t.bool() { 1u8 } else { 0u8 }
+        snap.key_a = if t.bool() { 1u8 } else { 0u8 }
+        snap.key_s = if t.bool() { 1u8 } else { 0u8 }
+        snap.key_d = if t.bool() { 1u8 } else { 0u8 }
+        snap.key_space = if t.bool() { 1u8 } else { 0u8 }
+        snap.mouse_lmb = if t.bool() { 1u8 } else { 0u8 }
+        map.evaluate_from_snapshot(snap)
+
+        let ok = map.conflict_count().to_u64() == map.detect_conflicts().len()
+        for i in 0..map.action_count() {
+            let st = map.action_state(i)
+            if !std.f32.is_finite(st.value) || st.value < -1.0 || st.value > 1.0 {
+                ok = false
+            }
+            if st.pressed > 1u8 || st.just_pressed > 1u8 || st.just_released > 1u8 {
+                ok = false
+            }
+        }
+
+        let rt_res: Result<InputMapDoc, UiError> = try {
+            decode_input_map_json(encode_input_map_json(map.to_doc()))?
+        }
+        match rt_res {
+            .Err(_) => ok = false
+            .Ok(rt) => {
+                if rt.bindings.len() != map.action_count() {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}

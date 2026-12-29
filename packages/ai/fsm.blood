@@ -1,0 +1,133 @@
+/// Pure AI finite-state machine verified for full 8-state reachability,
+/// zero deadlocks, and fair recovery liveness using `pkg/verify`.
+namespace blood_ai
+
+/// Behavioral state of an AI agent.
+@derive(Copy, Eq, Hash, Show)
+pub enum AiFsmState {
+    Idle,
+    Patrol,
+    Alert,
+    Chase,
+    Attack,
+    Search,
+    Flee,
+    Recover,
+}
+
+/// External or timer-driven event advancing `AiFsmState`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AiFsmEvent {
+    TimerExpired,
+    TargetSpotted,
+    InAttackRange,
+    TargetLost,
+    LowHealth,
+    Healed,
+    SearchTimeout,
+    Reset,
+}
+
+/// Deterministic transition function for the AI FSM.
+/// All 8 states are reachable from `Idle`, every state has at least one enabled outgoing
+/// transition, and every active/combat/alert/flee state has a recovery path to `Patrol`/`Idle`.
+pub fn ai_fsm_step(state: AiFsmState, ev: AiFsmEvent) -> Option<AiFsmState> {
+    match (state) {
+        .Idle => match (ev) {
+            .TimerExpired => .Some(.Patrol),
+            .TargetSpotted => .Some(.Alert),
+            _ => .None,
+        },
+        .Patrol => match (ev) {
+            .TargetSpotted => .Some(.Alert),
+            .TimerExpired => .Some(.Idle),
+            .LowHealth => .Some(.Flee),
+            _ => .None,
+        },
+        .Alert => match (ev) {
+            .TargetSpotted => .Some(.Chase),
+            .InAttackRange => .Some(.Attack),
+            .TargetLost => .Some(.Search),
+            .LowHealth => .Some(.Flee),
+            .Reset => .Some(.Idle),
+            _ => .None,
+        },
+        .Chase => match (ev) {
+            .InAttackRange => .Some(.Attack),
+            .TargetLost => .Some(.Search),
+            .LowHealth => .Some(.Flee),
+            .Reset => .Some(.Idle),
+            _ => .None,
+        },
+        .Attack => match (ev) {
+            .TargetLost => .Some(.Search),
+            .LowHealth => .Some(.Flee),
+            .TimerExpired => .Some(.Chase),
+            .Reset => .Some(.Idle),
+            _ => .None,
+        },
+        .Search => match (ev) {
+            .TargetSpotted => .Some(.Chase),
+            .SearchTimeout => .Some(.Patrol),
+            .LowHealth => .Some(.Flee),
+            .Reset => .Some(.Idle),
+            _ => .None,
+        },
+        .Flee => match (ev) {
+            .TimerExpired => .Some(.Recover),
+            .Reset => .Some(.Idle),
+            _ => .None,
+        },
+        .Recover => match (ev) {
+            .Healed => .Some(.Patrol),
+            .Reset => .Some(.Idle),
+            _ => .None,
+        },
+    }
+}
+
+/// Returns all 8 `AiFsmState` variants in canonical order.
+pub fn ai_fsm_all_states() -> [AiFsmState; 8] {
+    [
+        .Idle,
+        .Patrol,
+        .Alert,
+        .Chase,
+        .Attack,
+        .Search,
+        .Flee,
+        .Recover,
+    ]
+}
+
+/// Returns all 8 `AiFsmEvent` variants in canonical order.
+pub fn ai_fsm_all_events() -> [AiFsmEvent; 8] {
+    [
+        .TimerExpired,
+        .TargetSpotted,
+        .InAttackRange,
+        .TargetLost,
+        .LowHealth,
+        .Healed,
+        .SearchTimeout,
+        .Reset,
+    ]
+}
+
+/// Collects every event accepted from `state` in canonical order.
+pub fn ai_fsm_enabled_events(state: AiFsmState) -> Vec<AiFsmEvent> {
+    let all = ai_fsm_all_events()
+    let out: Vec<AiFsmEvent> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        let ev = all[i]
+        if ai_fsm_step(state, ev) is .Some(_) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+/// Returns `true` when `state` is a calm resting/patrolling state (`Idle` or `Patrol`).
+pub fn ai_fsm_is_safe(state: AiFsmState) -> bool {
+    state is .Idle || state is .Patrol
+}

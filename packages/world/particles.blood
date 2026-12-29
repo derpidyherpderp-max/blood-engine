@@ -1,0 +1,357 @@
+/// Zero-allocation SoA+SIMD Blood FX particle system emitting `blood_abi.ParticleInstance`
+/// buffers for Fireflies, CampfireSparks, WaterfallMist, and DustMotes.
+namespace blood_world
+
+/// Structure-of-Arrays particle state packed for 4-lane `std.simd.f32x4` integration.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct ParticleSoA {
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+    pub size: f32,
+    pub age: f32,
+    pub lifetime: f32,
+    pub active: u32,
+}
+
+/// Built-in environmental FX emitter presets.
+@derive(Copy, Eq, Show)
+pub enum EmitterPreset {
+    Fireflies,
+    CampfireSparks,
+    WaterfallMist,
+    DustMotes,
+}
+
+/// Particle emitter configuration tracked inside [[ParticleSystem]].
+@derive(Copy)
+pub struct ParticleEmitter {
+    pub preset: EmitterPreset,
+    pub pos: math.Vec3,
+    pub rate: f32,
+    pub accumulator: f32,
+    pub radius: f32,
+    pub seed: u32,
+}
+
+/// Fixed-capacity zero-allocation SIMD particle simulator.
+pub struct ParticleSystem {
+    pub data: ParticleSoA.SoA,
+    pub emitters: Vec<ParticleEmitter>,
+    pub capacity: u64,
+    pub cursor: u64,
+    pub active_num: u32,
+    pub rng_state: u32,
+    pub time_s: f32,
+}
+
+priv fn ps_lcg(state: u32) -> u32 {
+    std.u32.wrapping_add(std.u32.wrapping_mul(state, 1664525u32), 1013904223u32)
+}
+
+priv fn ps_rand01(state: u32) -> f32 {
+    ((state >> 8u32) & 0x00FFFFFFu32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn integrate_chunk_f32x4(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut age: [f32],
+    vdt: simd<f32, 4>,
+    vdrag: simd<f32, 4>,
+    i: u64,
+) {
+    let cur_vx = std.simd.f32x4.mul(std.simd.f32x4.load_slice(vx, i), vdrag)
+    let cur_vy = std.simd.f32x4.mul(std.simd.f32x4.load_slice(vy, i), vdrag)
+    let cur_vz = std.simd.f32x4.mul(std.simd.f32x4.load_slice(vz, i), vdrag)
+
+    let next_px = std.simd.f32x4.fma(cur_vx, vdt, std.simd.f32x4.load_slice(px, i))
+    let next_py = std.simd.f32x4.fma(cur_vy, vdt, std.simd.f32x4.load_slice(py, i))
+    let next_pz = std.simd.f32x4.fma(cur_vz, vdt, std.simd.f32x4.load_slice(pz, i))
+    let next_age = std.simd.f32x4.add(std.simd.f32x4.load_slice(age, i), vdt)
+
+    std.simd.f32x4.store_slice(cur_vx, mut vx, i)
+    std.simd.f32x4.store_slice(cur_vy, mut vy, i)
+    std.simd.f32x4.store_slice(cur_vz, mut vz, i)
+    std.simd.f32x4.store_slice(next_px, mut px, i)
+    std.simd.f32x4.store_slice(next_py, mut py, i)
+    std.simd.f32x4.store_slice(next_pz, mut pz, i)
+    std.simd.f32x4.store_slice(next_age, mut age, i)
+}
+
+/// Allocates a fixed-capacity [[ParticleSystem]] with all slots pre-initialized so
+/// [[ParticleSystem.step_simd]] and [[ParticleSystem.extract_instances]] never allocate.
+pub fn ParticleSystem.new(capacity: u64) -> ParticleSystem {
+    let cap = if capacity < 4u64 { 4u64 } else if capacity > 16384u64 { 16384u64 } else { capacity }
+    let data = ParticleSoA.SoA.with_capacity(cap)
+    for _ in 0u64..cap {
+        data.push(ParticleSoA {
+            px: 0.0f32, py: 0.0f32, pz: 0.0f32,
+            vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+            r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 0.0f32,
+            size: 0.1f32, age: 0.0f32, lifetime: 1.0f32, active: 0u32,
+        })
+    }
+    ParticleSystem {
+        data,
+        emitters: Vec.with_capacity(16u64),
+        capacity: cap,
+        cursor: 0u64,
+        active_num: 0u32,
+        rng_state: 0xC0FFE123u32,
+        time_s: 0.0f32,
+    }
+}
+
+/// Registers an environmental FX emitter and returns its emitter index.
+pub fn ParticleSystem.add_emitter(
+    mut ps: ParticleSystem,
+    preset: EmitterPreset,
+    pos: math.Vec3,
+    rate: f32,
+    radius: f32,
+    seed: u32,
+) -> u32 {
+    let idx = ps.emitters.len().to_u32()
+    let safe_rate = if std.f32.is_finite(rate) && rate > 0.0f32 { std.f32.clamp(rate, 0.0f32, 2000.0f32) } else { 12.0f32 }
+    let safe_rad = if std.f32.is_finite(radius) && radius > 0.05f32 { radius } else { 1.0f32 }
+    ps.emitters.push(ParticleEmitter {
+        preset,
+        pos,
+        rate: safe_rate,
+        accumulator: 0.0f32,
+        radius: safe_rad,
+        seed,
+    })
+    idx
+}
+
+/// Number of currently live particles.
+pub fn ParticleSystem.active_count(ps: ParticleSystem) -> u32 {
+    ps.active_num
+}
+
+/// Number of registered emitters.
+pub fn ParticleSystem.emitter_count(ps: ParticleSystem) -> u32 {
+    ps.emitters.len().to_u32()
+}
+
+priv fn spawn_in_slot(mut ps: ParticleSystem, slot: u64, em: ParticleEmitter) {
+    ps.rng_state = ps_lcg(ps.rng_state ^ em.seed)
+    let u0 = ps_rand01(ps.rng_state) * 2.0f32 - 1.0f32
+    ps.rng_state = ps_lcg(ps.rng_state)
+    let u1 = ps_rand01(ps.rng_state)
+    ps.rng_state = ps_lcg(ps.rng_state)
+    let u2 = ps_rand01(ps.rng_state) * 2.0f32 - 1.0f32
+    ps.rng_state = ps_lcg(ps.rng_state)
+    let u3 = ps_rand01(ps.rng_state)
+
+    let px = em.pos.x + u0 * em.radius
+    let py = em.pos.y + u1 * em.radius * 0.4f32
+    let pz = em.pos.z + u2 * em.radius
+
+    match em.preset {
+        .Fireflies => {
+            ps.data.px[slot] = px
+            ps.data.py[slot] = py + 0.35f32
+            ps.data.pz[slot] = pz
+            ps.data.vx[slot] = (u2 * 0.45f32)
+            ps.data.vy[slot] = 0.12f32 + (u3 - 0.5f32) * 0.35f32
+            ps.data.vz[slot] = (-u0 * 0.45f32)
+            ps.data.r[slot] = 0.85f32
+            ps.data.g[slot] = 1.0f32
+            ps.data.b[slot] = 0.36f32
+            ps.data.a[slot] = 0.95f32
+            ps.data.size[slot] = 0.11f32 + u3 * 0.08f32
+            ps.data.age[slot] = 0.0f32
+            ps.data.lifetime[slot] = 2.4f32 + u1 * 1.8f32
+            ps.data.active[slot] = 1u32
+        },
+        .CampfireSparks => {
+            ps.data.px[slot] = em.pos.x + u0 * em.radius * 0.35f32
+            ps.data.py[slot] = em.pos.y + 0.15f32
+            ps.data.pz[slot] = em.pos.z + u2 * em.radius * 0.35f32
+            ps.data.vx[slot] = u0 * 0.85f32
+            ps.data.vy[slot] = 1.6f32 + u3 * 2.1f32
+            ps.data.vz[slot] = u2 * 0.85f32
+            ps.data.r[slot] = 1.0f32
+            ps.data.g[slot] = 0.52f32 + u1 * 0.35f32
+            ps.data.b[slot] = 0.12f32
+            ps.data.a[slot] = 1.0f32
+            ps.data.size[slot] = 0.08f32 + u3 * 0.06f32
+            ps.data.age[slot] = 0.0f32
+            ps.data.lifetime[slot] = 0.9f32 + u1 * 0.9f32
+            ps.data.active[slot] = 1u32
+        },
+        .WaterfallMist => {
+            ps.data.px[slot] = px
+            ps.data.py[slot] = em.pos.y + u1 * 0.6f32
+            ps.data.pz[slot] = pz
+            ps.data.vx[slot] = u0 * 0.5f32
+            ps.data.vy[slot] = 0.45f32 + u3 * 0.55f32
+            ps.data.vz[slot] = 0.35f32 + u2 * 0.45f32
+            ps.data.r[slot] = 0.80f32
+            ps.data.g[slot] = 0.90f32
+            ps.data.b[slot] = 0.98f32
+            ps.data.a[slot] = 0.42f32
+            ps.data.size[slot] = 0.42f32 + u3 * 0.32f32
+            ps.data.age[slot] = 0.0f32
+            ps.data.lifetime[slot] = 2.0f32 + u1 * 1.6f32
+            ps.data.active[slot] = 1u32
+        },
+        .DustMotes => {
+            ps.data.px[slot] = px
+            ps.data.py[slot] = py + 0.5f32
+            ps.data.pz[slot] = pz
+            ps.data.vx[slot] = 0.22f32 + u0 * 0.18f32
+            ps.data.vy[slot] = (u3 - 0.5f32) * 0.16f32
+            ps.data.vz[slot] = u2 * 0.18f32
+            ps.data.r[slot] = 0.96f32
+            ps.data.g[slot] = 0.91f32
+            ps.data.b[slot] = 0.78f32
+            ps.data.a[slot] = 0.52f32
+            ps.data.size[slot] = 0.07f32 + u3 * 0.05f32
+            ps.data.age[slot] = 0.0f32
+            ps.data.lifetime[slot] = 3.2f32 + u1 * 2.0f32
+            ps.data.active[slot] = 1u32
+        },
+    }
+}
+
+/// Integrates all particles using 4-lane `std.simd.f32x4` FMA, expires dead slots,
+/// and spawns new particles from registered emitters with zero heap allocations.
+pub fn ParticleSystem.step_simd(mut ps: ParticleSystem, dt: f32) {
+    let step_dt = if std.f32.is_finite(dt) && dt > 0.0f32 {
+        std.f32.clamp(dt, 0.0f32, 0.1f32)
+    } else {
+        return
+    }
+    ps.time_s = ps.time_s + step_dt
+    let n = ps.data.len()
+    let vdt = std.simd.f32x4.splat(step_dt)
+    let drag = 1.0f32 - std.f32.clamp(step_dt * 0.25f32, 0.0f32, 0.2f32)
+    let vdrag = std.simd.f32x4.splat(drag)
+
+    let i = 0u64
+    while i + 4u64 <= n {
+        integrate_chunk_f32x4(
+            mut ps.data.px.view_of_mut(),
+            mut ps.data.py.view_of_mut(),
+            mut ps.data.pz.view_of_mut(),
+            mut ps.data.vx.view_of_mut(),
+            mut ps.data.vy.view_of_mut(),
+            mut ps.data.vz.view_of_mut(),
+            mut ps.data.age.view_of_mut(),
+            vdt,
+            vdrag,
+            i,
+        )
+        i = i + 4u64
+    }
+    while i < n {
+        let nvx = ps.data.vx[i] * drag
+        let nvy = ps.data.vy[i] * drag
+        let nvz = ps.data.vz[i] * drag
+        ps.data.vx[i] = nvx
+        ps.data.vy[i] = nvy
+        ps.data.vz[i] = nvz
+        ps.data.px[i] = ps.data.px[i] + nvx * step_dt
+        ps.data.py[i] = ps.data.py[i] + nvy * step_dt
+        ps.data.pz[i] = ps.data.pz[i] + nvz * step_dt
+        ps.data.age[i] = ps.data.age[i] + step_dt
+        i = i + 1u64
+    }
+
+    // Expire completed particles.
+    for k in 0u64..n {
+        if ps.data.active[k] != 0u32 {
+            let finite_ok = std.f32.is_finite(ps.data.px[k])
+                && std.f32.is_finite(ps.data.py[k])
+                && std.f32.is_finite(ps.data.pz[k])
+            if !finite_ok || ps.data.age[k] >= ps.data.lifetime[k] {
+                ps.data.active[k] = 0u32
+            }
+        }
+    }
+
+    // Respawn from emitters using ring-cursor reuse (zero allocation).
+    let em_count = ps.emitters.len()
+    for ei in 0u64..em_count {
+        let em = ps.emitters[ei]
+        em.accumulator = em.accumulator + em.rate * step_dt
+        let to_spawn = std.f32.floor(em.accumulator).to_u32()
+        em.accumulator = em.accumulator - to_spawn.to_f32()
+        ps.emitters[ei] = em
+
+        for _s in 0u32..to_spawn {
+            let placed = for _probe in 0u64..n {
+                let slot = ps.cursor % n
+                ps.cursor = (ps.cursor + 1u64) % n
+                if ps.data.active[slot] == 0u32 {
+                    spawn_in_slot(mut ps, slot, em)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !placed {
+                break
+            }
+        }
+    }
+
+    let alive = 0u32
+    for k in 0u64..n {
+        if ps.data.active[k] != 0u32 {
+            alive = alive + 1u32
+        }
+    }
+    ps.active_num = alive
+}
+
+/// Copies live particle state into `out` as `blood_abi.ParticleInstance` entries.
+///
+/// Clears `out` in place and preserves backing capacity for zero-allocation warm extraction.
+pub fn ParticleSystem.extract_instances(
+    ps: ParticleSystem,
+    mut out: Vec<blood_abi.ParticleInstance>,
+) {
+    out.clear()
+    let n = ps.data.len()
+    for i in 0u64..n {
+        if ps.data.active[i] == 0u32 {
+            continue
+        }
+        let life = if ps.data.lifetime[i] > 0.001f32 { ps.data.lifetime[i] } else { 1.0f32 }
+        let age_norm = std.f32.clamp(ps.data.age[i] / life, 0.0f32, 1.0f32)
+        let fade_in = std.f32.smoothstep(0.0f32, 0.14f32, age_norm)
+        let fade_out = 1.0f32 - std.f32.smoothstep(0.72f32, 1.0f32, age_norm)
+        let alpha = std.f32.clamp(ps.data.a[i] * fade_in * fade_out, 0.0f32, 1.0f32)
+        out.push(blood_abi.ParticleInstance {
+            px: ps.data.px[i],
+            py: ps.data.py[i],
+            pz: ps.data.pz[i],
+            size: ps.data.size[i],
+            vx: ps.data.vx[i],
+            vy: ps.data.vy[i],
+            vz: ps.data.vz[i],
+            age_norm,
+            r: ps.data.r[i],
+            g: ps.data.g[i],
+            b: ps.data.b[i],
+            a: alpha,
+        })
+    }
+}

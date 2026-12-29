@@ -1,0 +1,271 @@
+/// Deterministic droplet hydraulic erosion, talus-angle thermal erosion, and slope-based
+/// biome splat rebalancing for [[TerrainChunk]].
+namespace blood_world
+
+priv fn lcg_next(state: u32) -> u32 {
+    std.u32.wrapping_add(std.u32.wrapping_mul(state, 1664525u32), 1013904223u32)
+}
+
+priv fn lcg_01(state: u32) -> f32 {
+    ((state >> 8u32) & 0x00FFFFFFu32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn clamp_h(h: f32) -> f32 {
+    if std.f32.is_finite(h) {
+        std.f32.clamp(h, -500.0f32, 500.0f32)
+    } else {
+        0.0f32
+    }
+}
+
+/// Runs deterministic particle-based hydraulic erosion across `droplets` simulated raindrops.
+///
+/// Tracks droplet inertia, sediment capacity, bilinear erosion/deposition, and evaporation
+/// while keeping every height sample finite and clamped.
+pub fn erode_hydraulic(mut t: TerrainChunk, droplets: u32, seed: u32) {
+    let r = t.res
+    if r < 4u32 || droplets == 0u32 {
+        return
+    }
+    let max_coord = (r - 2u32).to_f32() - 0.001f32
+    let rng = seed ^ 0x9E3779B9u32
+    let inertia = 0.08f32
+    let capacity_factor = 4.0f32
+    let min_capacity = 0.01f32
+    let erode_speed = 0.25f32
+    let deposit_speed = 0.25f32
+    let evaporate_speed = 0.02f32
+    let gravity = 4.0f32
+    let max_steps = 48u32
+
+    for _ in 0u32..droplets {
+        rng = lcg_next(rng)
+        let pos_x = 1.0f32 + lcg_01(rng) * (max_coord - 1.0f32)
+        rng = lcg_next(rng)
+        let pos_z = 1.0f32 + lcg_01(rng) * (max_coord - 1.0f32)
+        let dir_x = 0.0f32
+        let dir_z = 0.0f32
+        let speed = 1.0f32
+        let water = 1.0f32
+        let sediment = 0.0f32
+
+        for _step in 0u32..max_steps {
+            let node_x = std.f32.floor(pos_x).to_u32()
+            let node_z = std.f32.floor(pos_z).to_u32()
+            if node_x >= r - 1u32 || node_z >= r - 1u32 {
+                break
+            }
+            let off_x = pos_x - node_x.to_f32()
+            let off_z = pos_z - node_z.to_f32()
+
+            let i00 = t.idx(node_x, node_z)
+            let i10 = i00 + 1u64
+            let i01 = i00 + r.to_u64()
+            let i11 = i01 + 1u64
+
+            let h00 = t.heights[i00]
+            let h10 = t.heights[i10]
+            let h01 = t.heights[i01]
+            let h11 = t.heights[i11]
+
+            let grad_x = (h10 - h00) * (1.0f32 - off_z) + (h11 - h01) * off_z
+            let grad_z = (h01 - h00) * (1.0f32 - off_x) + (h11 - h10) * off_x
+            let cur_h = h00 * (1.0f32 - off_x) * (1.0f32 - off_z)
+                + h10 * off_x * (1.0f32 - off_z)
+                + h01 * (1.0f32 - off_x) * off_z
+                + h11 * off_x * off_z
+
+            dir_x = dir_x * inertia - grad_x * (1.0f32 - inertia)
+            dir_z = dir_z * inertia - grad_z * (1.0f32 - inertia)
+            let len_sq = dir_x * dir_x + dir_z * dir_z
+            if len_sq > 0.000001f32 && std.f32.is_finite(len_sq) {
+                let inv_len = 1.0f32 / std.f32.sqrt(len_sq)
+                dir_x = dir_x * inv_len
+                dir_z = dir_z * inv_len
+            } else {
+                break
+            }
+
+            let next_x = pos_x + dir_x
+            let next_z = pos_z + dir_z
+            if next_x < 0.0f32 || next_z < 0.0f32 || next_x >= (r - 1u32).to_f32() || next_z >= (r - 1u32).to_f32() {
+                break
+            }
+
+            let nx0 = std.f32.floor(next_x).to_u32()
+            let nz0 = std.f32.floor(next_z).to_u32()
+            let fx = next_x - nx0.to_f32()
+            let fz = next_z - nz0.to_f32()
+            let ni00 = t.idx(nx0, nz0)
+            let new_h = t.heights[ni00] * (1.0f32 - fx) * (1.0f32 - fz)
+                + t.heights[ni00 + 1u64] * fx * (1.0f32 - fz)
+                + t.heights[ni00 + r.to_u64()] * (1.0f32 - fx) * fz
+                + t.heights[ni00 + r.to_u64() + 1u64] * fx * fz
+            let delta_h = new_h - cur_h
+
+            let cap = std.f32.max(min_capacity, -delta_h * speed * water * capacity_factor)
+            let w00 = (1.0f32 - off_x) * (1.0f32 - off_z)
+            let w10 = off_x * (1.0f32 - off_z)
+            let w01 = (1.0f32 - off_x) * off_z
+            let w11 = off_x * off_z
+
+            if sediment > cap || delta_h > 0.0f32 {
+                let deposit = if delta_h > 0.0f32 {
+                    std.f32.min(delta_h, sediment)
+                } else {
+                    (sediment - cap) * deposit_speed
+                }
+                let dep = if std.f32.is_finite(deposit) && deposit > 0.0f32 { deposit } else { 0.0f32 }
+                sediment = sediment - dep
+                t.heights[i00] = clamp_h(t.heights[i00] + dep * w00)
+                t.heights[i10] = clamp_h(t.heights[i10] + dep * w10)
+                t.heights[i01] = clamp_h(t.heights[i01] + dep * w01)
+                t.heights[i11] = clamp_h(t.heights[i11] + dep * w11)
+            } else {
+                let amount = std.f32.min((cap - sediment) * erode_speed, -delta_h)
+                let er = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+                t.heights[i00] = clamp_h(t.heights[i00] - er * w00)
+                t.heights[i10] = clamp_h(t.heights[i10] - er * w10)
+                t.heights[i01] = clamp_h(t.heights[i01] - er * w01)
+                t.heights[i11] = clamp_h(t.heights[i11] - er * w11)
+                sediment = sediment + er
+            }
+
+            let speed_sq = std.f32.max(0.01f32, speed * speed + delta_h * gravity)
+            speed = std.f32.clamp(std.f32.sqrt(speed_sq), 0.1f32, 8.0f32)
+            water = water * (1.0f32 - evaporate_speed)
+            pos_x = next_x
+            pos_z = next_z
+            if water < 0.02f32 {
+                break
+            }
+        }
+    }
+}
+
+/// Runs symmetric talus-angle thermal erosion for `iterations` passes.
+///
+/// `talus_angle` is specified in radians (values above `1.45` are clamped to stay bounded).
+/// Uses a single pre-allocated delta buffer so there are zero per-iteration allocations.
+pub fn erode_thermal(mut t: TerrainChunk, iterations: u32, talus_angle: f32) {
+    let r = t.res
+    if r < 3u32 || iterations == 0u32 {
+        return
+    }
+    let rad = if std.f32.is_finite(talus_angle) {
+        std.f32.clamp(talus_angle, 0.05f32, 1.40f32)
+    } else {
+        0.65f32
+    }
+    let cell = t.cell_size()
+    let talus_h = (std.f32.sin(rad) / std.f32.max(0.05f32, std.f32.cos(rad))) * cell
+    let total = r.to_u64() * r.to_u64()
+    let deltas: Vec<f32> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        deltas.push(0.0f32)
+    }
+
+    let ox: [i32; 4] = [-1, 1, 0, 0]
+    let oz: [i32; 4] = [0, 0, -1, 1]
+
+    for _iter in 0u32..iterations {
+        for k in 0u64..total {
+            deltas[k] = 0.0f32
+        }
+        for gz in 1u32..(r - 1u32) {
+            for gx in 1u32..(r - 1u32) {
+                let idx = t.idx(gx, gz)
+                let hc = t.heights[idx]
+                let d_max = 0.0f32
+                let d_sum = 0.0f32
+                let diffs: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+                for dir in 0u64..4u64 {
+                    let nx = (gx.to_i32() + ox[dir]).to_u32()
+                    let nz = (gz.to_i32() + oz[dir]).to_u32()
+                    let d = hc - t.heights[t.idx(nx, nz)]
+                    if d > talus_h {
+                        let excess = d - talus_h
+                        diffs[dir] = excess
+                        d_sum = d_sum + excess
+                        if d > d_max {
+                            d_max = d
+                        }
+                    }
+                }
+
+                if d_sum > 0.00001f32 && d_max > talus_h {
+                    let move_total = 0.45f32 * (d_max - talus_h)
+                    let inv_sum = move_total / d_sum
+                    deltas[idx] = deltas[idx] - move_total
+                    for dir in 0u64..4u64 {
+                        if diffs[dir] > 0.0f32 {
+                            let nx = (gx.to_i32() + ox[dir]).to_u32()
+                            let nz = (gz.to_i32() + oz[dir]).to_u32()
+                            let ni = t.idx(nx, nz)
+                            deltas[ni] = deltas[ni] + diffs[dir] * inv_sum
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0u64..total {
+            t.heights[k] = clamp_h(t.heights[k] + deltas[k])
+        }
+    }
+}
+
+/// Rebalances terrain biome splats (`grass, rock, sand`) from post-erosion slope and elevation
+/// while preserving the carved road weight in channel `3` and renormalizing sum `== 1.0`.
+pub fn rebalance_splats(mut t: TerrainChunk) {
+    let r = t.res
+    if r < 2u32 || t.heights.len() < r.to_u64() * r.to_u64() {
+        return
+    }
+    let min_h = std.f32.INFINITY
+    let max_h = std.f32.NEG_INFINITY
+    for h in t.heights {
+        if std.f32.is_finite(h) {
+            if h < min_h { min_h = h }
+            if h > max_h { max_h = h }
+        }
+    }
+    let span = std.f32.max(1.0f32, max_h - min_h)
+    let cell = t.cell_size()
+
+    for gz in 0u32..r {
+        let wz = t.origin_z + gz.to_f32() * cell
+        for gx in 0u32..r {
+            let wx = t.origin_x + gx.to_f32() * cell
+            let idx = t.idx(gx, gz)
+            let h = t.heights[idx]
+            let h_norm = std.f32.clamp((h - min_h) / span, 0.0f32, 1.0f32)
+            let n = sample_normal(t, wx, wz)
+            let slope = std.f32.clamp(1.0f32 - n.y, 0.0f32, 1.0f32)
+
+            let prev_road = t.splats[idx][3]
+            let road_w = if std.f32.is_finite(prev_road) {
+                std.f32.clamp(prev_road, 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            let rem = 1.0f32 - road_w
+
+            let rock_raw = std.f32.max(
+                std.f32.smoothstep(0.08f32, 0.28f32, slope),
+                std.f32.smoothstep(0.72f32, 0.95f32, h_norm) * 0.7f32,
+            )
+            let sand_raw = (1.0f32 - std.f32.smoothstep(0.04f32, 0.26f32, h_norm)) * (1.0f32 - rock_raw * 0.75f32)
+            let grass_raw = std.f32.max(0.05f32, 1.0f32 - rock_raw - sand_raw * 0.75f32)
+            let bio_sum = grass_raw + rock_raw + sand_raw
+            let inv_bio = if bio_sum > 0.00001f32 { rem / bio_sum } else { 0.0f32 }
+
+            t.splats[idx] = normalize_splat([
+                grass_raw * inv_bio,
+                rock_raw * inv_bio,
+                sand_raw * inv_bio,
+                road_w,
+            ])
+        }
+    }
+}

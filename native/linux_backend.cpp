@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 14 M3 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 18 M4 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -20,6 +20,8 @@ static_assert(sizeof(GpuLight) == 48 && alignof(GpuLight) == 4, "GpuLight ABI mi
 static_assert(sizeof(PostProcessConfig) == 48 && alignof(PostProcessConfig) == 4, "PostProcessConfig ABI mismatch");
 static_assert(sizeof(Sprite2DInstance) == 64 && alignof(Sprite2DInstance) == 4, "Sprite2DInstance ABI mismatch");
 static_assert(sizeof(Light2DInstance) == 36 && alignof(Light2DInstance) == 4, "Light2DInstance ABI mismatch");
+static_assert(sizeof(ParticleInstance) == 48 && alignof(ParticleInstance) == 4, "ParticleInstance ABI mismatch");
+static_assert(sizeof(DebugLine3D) == 48 && alignof(DebugLine3D) == 4, "DebugLine3D ABI mismatch");
 static_assert(sizeof(InputSnapshot) == 60 && alignof(InputSnapshot) == 4, "InputSnapshot ABI mismatch");
 static_assert(sizeof(EditorUiState) == 144 && alignof(EditorUiState) == 8, "EditorUiState ABI mismatch");
 static_assert(sizeof(HierarchyItem) == 48 && alignof(HierarchyItem) == 4, "HierarchyItem ABI mismatch");
@@ -27,6 +29,8 @@ static_assert(sizeof(AssetEntry) == 80 && alignof(AssetEntry) == 4, "AssetEntry 
 static_assert(sizeof(ConsoleEntry) == 132 && alignof(ConsoleEntry) == 1, "ConsoleEntry ABI mismatch");
 static_assert(sizeof(AudioMixerState) == 96 && alignof(AudioMixerState) == 4, "AudioMixerState ABI mismatch");
 static_assert(sizeof(ScriptStudioState) == 64 && alignof(ScriptStudioState) == 4, "ScriptStudioState ABI mismatch");
+static_assert(sizeof(UiQuad2D) == 64 && alignof(UiQuad2D) == 4, "UiQuad2D ABI mismatch");
+static_assert(sizeof(WorldStudioState) == 80 && alignof(WorldStudioState) == 4, "WorldStudioState ABI mismatch");
 
 namespace {
 
@@ -34,6 +38,9 @@ constexpr uint32_t kMaxInstances = 8192u;
 constexpr uint32_t kMaxLights = 64u;
 constexpr uint32_t kMaxSprites = 4096u;
 constexpr uint32_t kMaxLights2D = 64u;
+constexpr uint32_t kMaxParticles = 4096u;
+constexpr uint32_t kMaxDebugLines = 4096u;
+constexpr uint32_t kMaxUiQuads = 256u;
 constexpr uint32_t kNoEntityId = 0xFFFFFFFFu;
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -192,6 +199,12 @@ std::vector<size_t> g_sprite_order;
 
 std::unordered_map<uint32_t, GpuMesh> g_meshes;
 std::unordered_map<uint32_t, GpuTexture> g_textures;
+
+std::vector<ParticleInstance> g_particles;
+std::vector<DebugLine3D> g_debug_lines;
+std::vector<UiQuad2D> g_ui_quads;
+WorldStudioState g_world_ui = {};
+bool g_has_world_ui = false;
 
 float SrgbToLinear(float c) {
     const float x = Clamp01(c);
@@ -1013,6 +1026,70 @@ void Finalize3DFramebuffer(const PostProcessConfig& post) {
     }
 }
 
+bool ClipClipSpaceAxis(float& ax, float& ay, float& az, float& aw,
+                       float& bx, float& by, float& bz, float& bw,
+                       float da, float db) {
+    if (da < 0.0f && db < 0.0f) return false;
+    if (da >= 0.0f && db >= 0.0f) return true;
+    const float denom = da - db;
+    const float t = (std::fabs(denom) > 1e-8f) ? (da / denom) : 0.0f;
+    const float ix = ax + (bx - ax) * t;
+    const float iy = ay + (by - ay) * t;
+    const float iz = az + (bz - az) * t;
+    const float iw = aw + (bw - aw) * t;
+    if (da < 0.0f) {
+        ax = ix; ay = iy; az = iz; aw = iw;
+    } else {
+        bx = ix; by = iy; bz = iz; bw = iw;
+    }
+    return true;
+}
+
+bool ClipSegmentRevZ(float& c0x, float& c0y, float& c0z, float& c0w,
+                     float& c1x, float& c1y, float& c1z, float& c1w) {
+    if (!ClipClipSpaceAxis(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w, c0w - 1e-4f, c1w - 1e-4f)) return false;
+    if (!ClipClipSpaceAxis(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w, c0z, c1z)) return false;
+    if (!ClipClipSpaceAxis(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w, c0w - c0z, c1w - c1z)) return false;
+    return c0w > 1e-6f && c1w > 1e-6f;
+}
+
+bool ClipLineScreen2D(float& x0, float& y0, float& z0,
+                      float& x1, float& y1, float& z1,
+                      float xmin, float ymin, float xmax, float ymax) {
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+
+    auto clip_test = [&](float p, float q) -> bool {
+        if (std::fabs(p) < 1e-8f) return q >= 0.0f;
+        const float r = q / p;
+        if (p < 0.0f) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    };
+
+    if (!clip_test(-dx, x0 - xmin)) return false;
+    if (!clip_test( dx, xmax - x0)) return false;
+    if (!clip_test(-dy, y0 - ymin)) return false;
+    if (!clip_test( dy, ymax - y0)) return false;
+
+    const float nx0 = x0 + dx * t0;
+    const float ny0 = y0 + dy * t0;
+    const float nz0 = z0 + (z1 - z0) * t0;
+    const float nx1 = x0 + dx * t1;
+    const float ny1 = y0 + dy * t1;
+    const float nz1 = z0 + (z1 - z0) * t1;
+    x0 = nx0; y0 = ny0; z0 = nz0;
+    x1 = nx1; y1 = ny1; z1 = nz1;
+    return true;
+}
+
 void DrawGridSegment(const float view_proj[16], const Vec3& a, const Vec3& b,
                      const Vec3& eye, uint8_t cr, uint8_t cg, uint8_t cb, float base_alpha) {
     constexpr int kSteps = 16;
@@ -1030,28 +1107,7 @@ void DrawGridSegment(const float view_proj[16], const Vec3& a, const Vec3& b,
         MulColMajorMat4Vec4(view_proj, p0.x, p0.y, p0.z, 1.0f, c0x, c0y, c0z, c0w);
         MulColMajorMat4Vec4(view_proj, p1.x, p1.y, p1.z, 1.0f, c1x, c1y, c1z, c1w);
 
-        auto clip_seg = [](float& ax, float& ay, float& az, float& aw,
-                           float& bx, float& by, float& bz, float& bw,
-                           float da, float db) -> bool {
-            if (da < 0.0f && db < 0.0f) return false;
-            if (da >= 0.0f && db >= 0.0f) return true;
-            const float denom = da - db;
-            const float t = (std::fabs(denom) > 1e-8f) ? (da / denom) : 0.0f;
-            const float ix = ax + (bx - ax) * t;
-            const float iy = ay + (by - ay) * t;
-            const float iz = az + (bz - az) * t;
-            const float iw = aw + (bw - aw) * t;
-            if (da < 0.0f) {
-                ax = ix; ay = iy; az = iz; aw = iw;
-            } else {
-                bx = ix; by = iy; bz = iz; bw = iw;
-            }
-            return true;
-        };
-
-        if (!clip_seg(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w, c0w - 1e-4f, c1w - 1e-4f)) continue;
-        if (!clip_seg(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w, c0z, c1z)) continue;
-        if (!clip_seg(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w, c0w - c0z, c1w - c1z)) continue;
+        if (!ClipSegmentRevZ(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w)) continue;
 
         const float iw0 = 1.0f / c0w;
         const float iw1 = 1.0f / c1w;
@@ -1116,6 +1172,174 @@ void DrawFloorGrid(const CameraFrame& cam, float alpha_scale) {
                             eye, cr, cg, cb, alpha);
             DrawGridSegment(cam.view_proj, Vec3{f, kGridY, -kExtent}, Vec3{f, kGridY, kExtent},
                             eye, cr, cg, cb, alpha);
+        }
+    }
+}
+
+void DrawDebugLines3D(const CameraFrame& cam) {
+    if (g_debug_lines.empty() || g_width <= 0 || g_height <= 0) return;
+
+    const float fw = static_cast<float>(g_width);
+    const float fh = static_cast<float>(g_height);
+
+    for (const DebugLine3D& line : g_debug_lines) {
+        if (!std::isfinite(line.x0) || !std::isfinite(line.y0) || !std::isfinite(line.z0) ||
+            !std::isfinite(line.x1) || !std::isfinite(line.y1) || !std::isfinite(line.z1) ||
+            !std::isfinite(line.a) || line.a <= 0.002f) {
+            continue;
+        }
+
+        float c0x = 0.0f, c0y = 0.0f, c0z = 0.0f, c0w = 0.0f;
+        float c1x = 0.0f, c1y = 0.0f, c1z = 0.0f, c1w = 0.0f;
+        MulColMajorMat4Vec4(cam.view_proj, line.x0, line.y0, line.z0, 1.0f, c0x, c0y, c0z, c0w);
+        MulColMajorMat4Vec4(cam.view_proj, line.x1, line.y1, line.z1, 1.0f, c1x, c1y, c1z, c1w);
+
+        if (!ClipSegmentRevZ(c0x, c0y, c0z, c0w, c1x, c1y, c1z, c1w)) continue;
+
+        const float iw0 = 1.0f / c0w;
+        const float iw1 = 1.0f / c1w;
+        float x0 = ((c0x * iw0) * 0.5f + 0.5f) * fw;
+        float y0 = (0.5f - (c0y * iw0) * 0.5f) * fh;
+        float z0 = c0z * iw0;
+        float x1 = ((c1x * iw1) * 0.5f + 0.5f) * fw;
+        float y1 = (0.5f - (c1y * iw1) * 0.5f) * fh;
+        float z1 = c1z * iw1;
+
+        if (!ClipLineScreen2D(x0, y0, z0, x1, y1, z1, -4.0f, -4.0f, fw + 4.0f, fh + 4.0f)) {
+            continue;
+        }
+
+        const bool is_path = (line.flags == 1u);
+        const float raw_w = std::isfinite(line.width) ? line.width : 1.0f;
+        const float width_px = std::clamp(is_path ? std::max(raw_w, 2.5f) : raw_w, 1.0f, 3.5f);
+        const float half_w = width_px * 0.5f;
+        const float depth_bias = is_path ? 0.0018f : 0.0012f;
+        const float base_a = Clamp01(line.a);
+        const float cr = Clamp01(std::isfinite(line.r) ? line.r : 1.0f) * 255.0f;
+        const float cg = Clamp01(std::isfinite(line.g) ? line.g : 1.0f) * 255.0f;
+        const float cb = Clamp01(std::isfinite(line.b) ? line.b : 1.0f) * 255.0f;
+
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float len_sq = dx * dx + dy * dy;
+        const int32_t pad = static_cast<int32_t>(std::ceil(half_w + 1.0f));
+
+        auto plot_aa = [&](int32_t px, int32_t py) {
+            if (px < 0 || px >= g_width || py < 0 || py >= g_height) return;
+            const float sx = static_cast<float>(px) + 0.5f;
+            const float sy = static_cast<float>(py) + 0.5f;
+            float t = 0.0f;
+            if (len_sq > 1e-6f) {
+                t = Clamp01(((sx - x0) * dx + (sy - y0) * dy) / len_sq);
+            }
+            const float proj_x = x0 + dx * t;
+            const float proj_y = y0 + dy * t;
+            const float dist = std::hypot(sx - proj_x, sy - proj_y);
+            const float cov = Clamp01((half_w + 0.5f) - dist);
+            if (cov <= 0.01f) return;
+
+            const float z = z0 + (z1 - z0) * t;
+            const size_t idx = static_cast<size_t>(py) * static_cast<size_t>(g_width) + static_cast<size_t>(px);
+            if (z + depth_bias >= g_depth_buf[idx]) {
+                const float alpha = base_a * cov;
+                const float inv_a = 1.0f - alpha;
+                const size_t base = idx * 4u;
+                g_framebuffer[base + 0] = static_cast<uint8_t>(std::clamp(g_framebuffer[base + 0] * inv_a + cr * alpha, 0.0f, 255.0f));
+                g_framebuffer[base + 1] = static_cast<uint8_t>(std::clamp(g_framebuffer[base + 1] * inv_a + cg * alpha, 0.0f, 255.0f));
+                g_framebuffer[base + 2] = static_cast<uint8_t>(std::clamp(g_framebuffer[base + 2] * inv_a + cb * alpha, 0.0f, 255.0f));
+            }
+        };
+
+        if (std::fabs(dx) >= std::fabs(dy)) {
+            const int32_t min_x = std::max<int32_t>(0, static_cast<int32_t>(std::floor(std::min(x0, x1))) - pad);
+            const int32_t max_x = std::min<int32_t>(g_width - 1, static_cast<int32_t>(std::ceil(std::max(x0, x1))) + pad);
+            for (int32_t px = min_x; px <= max_x; ++px) {
+                const float t = (std::fabs(dx) > 1e-5f) ? Clamp01(((static_cast<float>(px) + 0.5f) - x0) / dx) : 0.0f;
+                const int32_t cy = static_cast<int32_t>(std::round(y0 + dy * t));
+                for (int32_t py = cy - pad; py <= cy + pad; ++py) {
+                    plot_aa(px, py);
+                }
+            }
+        } else {
+            const int32_t min_y = std::max<int32_t>(0, static_cast<int32_t>(std::floor(std::min(y0, y1))) - pad);
+            const int32_t max_y = std::min<int32_t>(g_height - 1, static_cast<int32_t>(std::ceil(std::max(y0, y1))) + pad);
+            for (int32_t py = min_y; py <= max_y; ++py) {
+                const float t = (std::fabs(dy) > 1e-5f) ? Clamp01(((static_cast<float>(py) + 0.5f) - y0) / dy) : 0.0f;
+                const int32_t cx = static_cast<int32_t>(std::round(x0 + dx * t));
+                for (int32_t px = cx - pad; px <= cx + pad; ++px) {
+                    plot_aa(px, py);
+                }
+            }
+        }
+    }
+}
+
+void DrawParticles3D(const CameraFrame& cam) {
+    if (g_particles.empty() || g_width <= 0 || g_height <= 0) return;
+    if (g_has_world_ui && g_world_ui.show_particles == 0u) return;
+
+    const float fw = static_cast<float>(g_width);
+    const float fh = static_cast<float>(g_height);
+    float proj_y_scale = std::hypot(cam.view_proj[1], cam.view_proj[5], cam.view_proj[9]);
+    if (!std::isfinite(proj_y_scale) || proj_y_scale <= 1e-4f) {
+        proj_y_scale = 1.8f;
+    }
+
+    for (const ParticleInstance& p : g_particles) {
+        if (!std::isfinite(p.px) || !std::isfinite(p.py) || !std::isfinite(p.pz) ||
+            !std::isfinite(p.size) || !std::isfinite(p.a) || p.size <= 0.0f || p.a <= 0.002f) {
+            continue;
+        }
+
+        float cx = 0.0f, cy = 0.0f, cz = 0.0f, cw = 0.0f;
+        MulColMajorMat4Vec4(cam.view_proj, p.px, p.py, p.pz, 1.0f, cx, cy, cz, cw);
+        if (cw <= 1e-4f) continue;
+
+        const float inv_w = 1.0f / cw;
+        const float ndc_z = cz * inv_w;
+        if (ndc_z < 0.0f || ndc_z > 1.0f) continue;
+
+        const float sx = ((cx * inv_w) * 0.5f + 0.5f) * fw;
+        const float sy = (0.5f - (cy * inv_w) * 0.5f) * fh;
+
+        const float world_rad_px = (p.size * 0.5f * fh * proj_y_scale) * inv_w;
+        const float rad = std::clamp(world_rad_px * 1.45f, 2.5f, 32.0f);
+        const float inv_rad = 1.0f / rad;
+
+        const int32_t min_x = std::max<int32_t>(0, static_cast<int32_t>(std::floor(sx - rad)));
+        const int32_t max_x = std::min<int32_t>(g_width - 1, static_cast<int32_t>(std::ceil(sx + rad)));
+        const int32_t min_y = std::max<int32_t>(0, static_cast<int32_t>(std::floor(sy - rad)));
+        const int32_t max_y = std::min<int32_t>(g_height - 1, static_cast<int32_t>(std::ceil(sy + rad)));
+        if (min_x > max_x || min_y > max_y) continue;
+
+        const float pa = Clamp01(p.a);
+        const float pr = Clamp01(std::isfinite(p.r) ? p.r : 1.0f) * 255.0f;
+        const float pg = Clamp01(std::isfinite(p.g) ? p.g : 0.85f) * 255.0f;
+        const float pb = Clamp01(std::isfinite(p.b) ? p.b : 0.45f) * 255.0f;
+        const float test_z = ndc_z + 0.0008f;
+
+        for (int32_t py = min_y; py <= max_y; ++py) {
+            const float dy = ((static_cast<float>(py) + 0.5f) - sy) * inv_rad;
+            const float dy2 = dy * dy;
+            const size_t row = static_cast<size_t>(py) * static_cast<size_t>(g_width);
+
+            for (int32_t px = min_x; px <= max_x; ++px) {
+                const float dx = ((static_cast<float>(px) + 0.5f) - sx) * inv_rad;
+                const float r2 = dx * dx + dy2;
+                if (r2 >= 1.0f) continue;
+
+                const size_t idx = row + static_cast<size_t>(px);
+                if (test_z < g_depth_buf[idx]) continue;
+
+                const float rim = 1.0f - r2;
+                const float glow = (rim * rim * 0.82f + std::exp(-r2 * 9.5f) * 0.65f) * pa;
+                const float core = std::exp(-r2 * 16.0f) * pa * 0.35f * 255.0f;
+                const size_t base = idx * 4u;
+
+                g_framebuffer[base + 0] = static_cast<uint8_t>(std::min(g_framebuffer[base + 0] + pr * glow + core, 255.0f));
+                g_framebuffer[base + 1] = static_cast<uint8_t>(std::min(g_framebuffer[base + 1] + pg * glow + core * 0.92f, 255.0f));
+                g_framebuffer[base + 2] = static_cast<uint8_t>(std::min(g_framebuffer[base + 2] + pb * glow + core * 0.70f, 255.0f));
+            }
         }
     }
 }
@@ -1352,7 +1576,7 @@ struct Glyph5x7 {
     uint8_t rows[7];
 };
 
-const std::array<Glyph5x7, 54> kFont = {{
+const std::array<Glyph5x7, 55> kFont = {{
     {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
@@ -1407,6 +1631,7 @@ const std::array<Glyph5x7, 54> kFont = {{
     {'[', {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E}},
     {']', {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}},
     {'*', {0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00}},
+    {'&', {0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D}},
 }};
 
 const uint8_t* LookupGlyph(char c) {
@@ -1417,6 +1642,16 @@ const uint8_t* LookupGlyph(char c) {
         if (g.ch == c) return g.rows;
     }
     return kFont[0].rows;
+}
+
+void CopyBoundedLabel(char* dst, size_t dst_cap, const uint8_t* src, size_t src_len) {
+    if (!dst || dst_cap == 0u) return;
+    size_t i = 0u;
+    const size_t max_copy = std::min(dst_cap - 1u, src_len);
+    for (; i < max_copy && src[i] != 0u; ++i) {
+        dst[i] = static_cast<char>(src[i]);
+    }
+    dst[i] = '\0';
 }
 
 void BlendRect(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -1493,14 +1728,16 @@ void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t dr
     BlendRect(0, top_h, 1, g_height - bot_h, 40u, 52u, 72u, 0.85f);
     BlendRect(g_width - 1, top_h, g_width, g_height - bot_h, 40u, 52u, 72u, 0.85f);
 
-    const char* path_label = (render_path == 1u) ? "DEF" : "FWD+";
+    const char* path_label = (g_has_world_ui && g_world_ui.world_mode != 0u)
+        ? "WORLD"
+        : ((render_path == 1u) ? "DEF" : "FWD+");
     const char* shade_label = "LIT";
     if (shading_mode == 1u) shade_label = "NORM";
     else if (shading_mode == 2u) shade_label = "WIRE";
     else if (shading_mode == 3u) shade_label = "CLUST";
 
     char left_buf[96];
-    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.3 | M3 | %s | %s", path_label, shade_label);
+    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.4 | M4 | %s | %s", path_label, shade_label);
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               214u, 56u, 82u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y, left_buf, scale, 224u, 232u, 245u);
@@ -1566,7 +1803,7 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               56u, 189u, 248u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
-             "BLOOD STUDIO V0.3 | M3 | 2D MODE", scale, 224u, 232u, 245u);
+             "BLOOD STUDIO V0.4 | M4 | 2D MODE", scale, 224u, 232u, 245u);
 
     char right_buf[48];
     std::snprintf(right_buf, sizeof(right_buf), "%llu ALLOC/F",
@@ -1761,7 +1998,7 @@ void DrawM3TelemetryOverlay(const AudioMixerState& audio, const ScriptStudioStat
     if (cy + 40 < y1) {
         DrawText(lx, cy, "LUA 5.1", 1, 196u, 152u, 248u);
         cy += 14;
-        std::snprintf(buf, sizeof(buf), "SCRIPTS:%-3u  STEPS:%u",
+        std::snprintf(buf, sizeof(buf), "SCRIPTS:%-3u  CALLS:%u",
                       script.lua_script_count, script.lua_last_steps);
         DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
         cy += 14;
@@ -1801,6 +2038,202 @@ void DrawM3TelemetryOverlay(const AudioMixerState& audio, const ScriptStudioStat
         cy += 14;
         std::snprintf(buf, sizeof(buf), "2D BODIES:%-3u", script.physics_2d_body_count);
         DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    }
+}
+
+void DrawRectBorderThick(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t thickness,
+                         uint8_t r, uint8_t g, uint8_t b, float alpha) {
+    const int32_t t = std::clamp(thickness, 1, 4);
+    for (int32_t i = 0; i < t; ++i) {
+        if (x0 + i >= x1 - i || y0 + i >= y1 - i) break;
+        DrawRectBorder(x0 + i, y0 + i, x1 - i, y1 - i, r, g, b, alpha);
+    }
+}
+
+void DrawGameUiQuads() {
+    if (g_ui_quads.empty() || g_width <= 0 || g_height <= 0) return;
+    if (g_has_world_ui && g_world_ui.show_game_ui == 0u) return;
+
+    for (const UiQuad2D& q : g_ui_quads) {
+        if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.w) || !std::isfinite(q.h) ||
+            q.w <= 0.0f || q.h <= 0.0f || !std::isfinite(q.a) || q.a <= 0.002f) {
+            continue;
+        }
+        const int32_t x0 = static_cast<int32_t>(std::floor(q.x));
+        const int32_t y0 = static_cast<int32_t>(std::floor(q.y));
+        const int32_t x1 = static_cast<int32_t>(std::ceil(q.x + q.w));
+        const int32_t y1 = static_cast<int32_t>(std::ceil(q.y + q.h));
+        if (x1 <= x0 || y1 <= y0) continue;
+
+        const uint8_t cr = FloatToU8(std::isfinite(q.r) ? q.r : 0.1f);
+        const uint8_t cg = FloatToU8(std::isfinite(q.g) ? q.g : 0.1f);
+        const uint8_t cb = FloatToU8(std::isfinite(q.b) ? q.b : 0.15f);
+        const float ca = Clamp01(q.a);
+        const int32_t bpx = (std::isfinite(q.border_px) && q.border_px >= 0.5f)
+            ? std::clamp(static_cast<int32_t>(std::round(q.border_px)), 1, 4)
+            : 0;
+        const uint8_t br = static_cast<uint8_t>(std::min(static_cast<int>(cr) + 52, 255));
+        const uint8_t bg = static_cast<uint8_t>(std::min(static_cast<int>(cg) + 66, 255));
+        const uint8_t bb = static_cast<uint8_t>(std::min(static_cast<int>(cb) + 88, 255));
+
+        char lbl[25];
+        CopyBoundedLabel(lbl, sizeof(lbl), q.label, sizeof(q.label));
+        const int32_t h = y1 - y0;
+        const int32_t ty = y0 + ((h >= 7) ? ((h - 7) / 2) : 0);
+
+        if (q.kind == 0u) {
+            BlendRect(x0, y0, x1, y1, cr, cg, cb, ca);
+            if (bpx > 0) {
+                DrawRectBorderThick(x0, y0, x1, y1, bpx, br, bg, bb, std::max(ca, 0.90f));
+            }
+            if (lbl[0] != '\0') {
+                DrawText(x0 + 8, y0 + 6, lbl, 1, 224u, 234u, 248u);
+            }
+        } else if (q.kind == 1u) {
+            BlendRect(x0, y0, x1, y1, 18u, 24u, 36u, 0.85f);
+            BlendRect(x0, y0, x1, y1, cr, cg, cb, ca);
+            if (h >= 6) {
+                BlendRect(x0, y0, x1, y0 + 2, 255u, 255u, 255u, ca * 0.22f);
+            }
+            if (lbl[0] != '\0') {
+                DrawText(x0 + 7, ty + 1, lbl, 1, 10u, 14u, 22u);
+                DrawText(x0 + 6, ty, lbl, 1, 244u, 248u, 255u);
+            }
+        } else if (q.kind == 2u) {
+            BlendRect(x0, y0, x1, y1, cr, cg, cb, ca);
+            BlendRect(x0, y0, std::min(x0 + 3, x1), y1, br, bg, bb, std::max(ca, 0.95f));
+            DrawRectBorderThick(x0, y0, x1, y1, std::max(bpx, 1), br, bg, bb, std::max(ca, 0.92f));
+            if (lbl[0] != '\0') {
+                DrawText(x0 + 10, ty + 1, lbl, 1, 10u, 14u, 22u);
+                DrawText(x0 + 9, ty, lbl, 1, 236u, 244u, 255u);
+            }
+        } else if (q.kind == 3u && lbl[0] != '\0') {
+            DrawText(x0 + 1, ty + 1, lbl, 1, 10u, 14u, 22u);
+            DrawText(x0, ty, lbl, 1, cr, cg, cb);
+        }
+    }
+}
+
+void DrawM4WorldOverlay(const WorldStudioState& w) {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    const int32_t x1 = g_width - 12;
+    const int32_t x0 = std::max(12, g_width - 316);
+    const int32_t card_w = x1 - x0;
+    const int32_t y0 = top_h + 10;
+    const int32_t y1_limit = g_height - bot_h - 10;
+    const int32_t desired_h = 342;
+    const int32_t y1 = std::min(y0 + desired_h, y1_limit);
+    if (y1 - y0 < 120 || card_w < 180) return;
+
+    // Dark-slate translucent card background + crisp 1px border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.88f);
+    DrawRectBorder(x0, y0, x1, y1, 66u, 88u, 124u, 0.94f);
+
+    // Header band.
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 25, 22u, 31u, 48u, 0.96f);
+    BlendRect(x0 + 1, y0 + 1, x0 + 5, y0 + 25, 56u, 189u, 248u, 1.0f);
+    DrawText(x0 + 12, y0 + 9, "M4 OPEN-WORLD & AI", 1, 232u, 238u, 250u);
+    DrawText(x1 - 42, y0 + 9, "WORLD", 1, 118u, 214u, 248u);
+    BlendRect(x0 + 1, y0 + 25, x1 - 1, y0 + 26, 54u, 72u, 102u, 0.90f);
+
+    const int32_t lx = x0 + 12;
+    const int32_t rx = x1 - 12;
+    int32_t cy = y0 + 34;
+    char buf[96];
+
+    auto draw_divider = [&]() {
+        if (cy + 4 < y1) {
+            BlendRect(lx, cy, rx, cy + 1, 46u, 60u, 84u, 0.85f);
+            cy += 8;
+        }
+    };
+
+    // 1. TERRAIN & WORLD
+    DrawText(lx, cy, "TERRAIN & WORLD", 1, 96u, 214u, 248u);
+    cy += 14;
+    std::snprintf(buf, sizeof(buf), "RES:%uX%u  ERODE:%u",
+                  w.terrain_res, w.terrain_res, w.erosion_iters);
+    DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+    cy += 14;
+    std::snprintf(buf, sizeof(buf), "VOXEL TRIS:%u  FOLIAGE:%u",
+                  w.voxel_tris, w.foliage_count);
+    DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    cy += 14;
+    std::snprintf(buf, sizeof(buf), "CELLS:%u/%u  SPLINE:%u",
+                  w.loaded_cells, w.total_cells, w.spline_points);
+    DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    cy += 14;
+    draw_divider();
+
+    // 2. BLOOD FX
+    if (cy + 42 < y1) {
+        DrawText(lx, cy, "BLOOD FX", 1, 248u, 186u, 78u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "EMITTERS:%u  PARTICLES:%u",
+                      w.particle_emitters, w.active_particles);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "SIMD/CS  ACTIVE:%s",
+                      (w.show_particles != 0u) ? "ON" : "OFF");
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+        cy += 14;
+        draw_divider();
+    }
+
+    // 3. AI & NAVMESH
+    if (cy + 56 < y1) {
+        DrawText(lx, cy, "AI & NAVMESH", 1, 86u, 224u, 196u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "WALKABLE:%u  PATH PTS:%u",
+                      w.nav_walkable_cells, w.nav_path_points);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "CROWD:%u  BT TICKS:%u",
+                      w.crowd_agents, w.ai_bt_ticks);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "FSM:PROVED  NAV:%s",
+                      (w.show_navmesh != 0u) ? "ON" : "OFF");
+        DrawText(lx, cy, buf, 1, 148u, 212u, 134u);
+        cy += 14;
+        draw_divider();
+    }
+
+    // 4. RETAINED UI
+    if (cy + 42 < y1) {
+        DrawText(lx, cy, "RETAINED UI", 1, 196u, 152u, 248u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "NODES:%u  FMT:BUI.JSON", w.ui_node_count);
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "GAME HUD:%s",
+                      (w.show_game_ui != 0u) ? "ON" : "OFF");
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+        cy += 14;
+        draw_divider();
+    }
+
+    // 5. INPUT MAP
+    if (cy + 34 < y1) {
+        const bool clean = (w.input_conflict_count == 0u);
+        DrawText(lx, cy, "INPUT MAP", 1, 96u, 214u, 248u);
+        cy += 14;
+        std::snprintf(buf, sizeof(buf), "ACTIONS:%u  CONFLICTS:%u",
+                      w.input_action_count, w.input_conflict_count);
+        DrawText(lx, cy, buf, 1, clean ? 98u : 244u, clean ? 222u : 92u, clean ? 156u : 98u);
+        cy += 14;
+        const float wind = std::isfinite(w.wind_strength) ? w.wind_strength : 0.0f;
+        const float br = std::isfinite(w.brush_radius) ? w.brush_radius : 1.0f;
+        std::snprintf(buf, sizeof(buf), "BRUSH:%u R=%.1f  WIND:%.2f",
+                      static_cast<unsigned>(w.brush_mode),
+                      static_cast<double>(br),
+                      static_cast<double>(wind));
+        DrawText(lx, cy, buf, 1, 168u, 182u, 206u);
     }
 }
 
@@ -1881,6 +2314,14 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_gbuf.resize(pixels);
     g_gbuf_valid.resize(pixels);
     g_sprite_order.reserve(kMaxSprites);
+    g_particles.reserve(kMaxParticles);
+    g_debug_lines.reserve(kMaxDebugLines);
+    g_ui_quads.reserve(kMaxUiQuads);
+    g_particles.clear();
+    g_debug_lines.clear();
+    g_ui_quads.clear();
+    g_world_ui = WorldStudioState{};
+    g_has_world_ui = false;
 
     g_meshes.clear();
     g_textures.clear();
@@ -2003,10 +2444,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     }
 
     ScriptStudioState script_copy{};
-    bool draw_hud_overlay = false;
+    uint8_t hud_overlay_mode = 0u;
     if (script_ui) {
         script_copy = *script_ui;
-        draw_hud_overlay = (script_ui->hud_overlay_mode == 1u);
+        hud_overlay_mode = script_ui->hud_overlay_mode;
         script_ui->act_bp_run = 0u;
         script_ui->act_lua_reload = 0u;
         script_ui->act_plugin_reload = 0u;
@@ -2035,11 +2476,14 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     // 2D Mode.
     if ((cfg.flags & kPostFlagMode2D) != 0u) {
         Render2DScene(*cam, cfg, sprites, sprite_count, lights2d, light2d_count);
+        DrawGameUiQuads();
         const uint32_t disp_sprites = static_cast<uint32_t>(std::min<size_t>(sprite_count, kMaxSprites));
         const uint32_t disp_l2d = static_cast<uint32_t>(std::min<size_t>(light2d_count, kMaxLights2D));
         DrawStudioChrome2D(disp_sprites, disp_l2d, frame_heap_allocs, fps, frame_ms);
-        if (draw_hud_overlay) {
+        if (hud_overlay_mode == 1u) {
             DrawM3TelemetryOverlay(audio_copy, script_copy);
+        } else if (hud_overlay_mode == 2u && g_has_world_ui) {
+            DrawM4WorldOverlay(g_world_ui);
         }
         return;
     }
@@ -2172,7 +2616,12 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     }
 
     Finalize3DFramebuffer(cfg);
-    DrawFloorGrid(*cam, (shading_mode == 1u) ? 0.35f : 1.0f);
+    if (!(g_has_world_ui && g_world_ui.world_mode != 0u)) {
+        DrawFloorGrid(*cam, (shading_mode == 1u) ? 0.35f : 1.0f);
+    }
+    DrawDebugLines3D(*cam);
+    DrawParticles3D(*cam);
+    DrawGameUiQuads();
 
     const uint32_t display_entities = (ui_entity_count > 0u)
         ? ui_entity_count
@@ -2180,8 +2629,41 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     DrawStudioChrome3D(display_entities, static_cast<uint32_t>(clamped_lights), draw_calls, tri_count,
                        frame_heap_allocs, deferred ? 1u : 0u, shading_mode,
                        gizmo_mode, is_playing, is_paused, fps, frame_ms);
-    if (draw_hud_overlay) {
+    if (hud_overlay_mode == 1u) {
         DrawM3TelemetryOverlay(audio_copy, script_copy);
+    } else if (hud_overlay_mode == 2u && g_has_world_ui) {
+        DrawM4WorldOverlay(g_world_ui);
+    }
+}
+
+void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count,
+                               const DebugLine3D* lines, size_t line_count,
+                               const UiQuad2D* ui_quads, size_t ui_quad_count,
+                               WorldStudioState* world_ui) {
+    g_particles.clear();
+    if (particles && particle_count > 0u) {
+        const size_t n = std::min<size_t>(particle_count, kMaxParticles);
+        g_particles.assign(particles, particles + n);
+    }
+    g_debug_lines.clear();
+    if (lines && line_count > 0u) {
+        const size_t n = std::min<size_t>(line_count, kMaxDebugLines);
+        g_debug_lines.assign(lines, lines + n);
+    }
+    g_ui_quads.clear();
+    if (ui_quads && ui_quad_count > 0u) {
+        const size_t n = std::min<size_t>(ui_quad_count, kMaxUiQuads);
+        g_ui_quads.assign(ui_quads, ui_quads + n);
+    }
+    if (world_ui) {
+        g_world_ui = *world_ui;
+        g_has_world_ui = true;
+        world_ui->act_erode = 0u;
+        world_ui->act_bake_nav = 0u;
+        world_ui->act_rebind_demo = 0u;
+    } else {
+        g_world_ui = WorldStudioState{};
+        g_has_world_ui = false;
     }
 }
 
@@ -2220,6 +2702,11 @@ void gfx_shutdown(void) {
     std::vector<GBufferPixel>().swap(g_gbuf);
     std::vector<uint8_t>().swap(g_gbuf_valid);
     std::vector<size_t>().swap(g_sprite_order);
+    std::vector<ParticleInstance>().swap(g_particles);
+    std::vector<DebugLine3D>().swap(g_debug_lines);
+    std::vector<UiQuad2D>().swap(g_ui_quads);
+    g_world_ui = WorldStudioState{};
+    g_has_world_ui = false;
     g_meshes.clear();
     g_textures.clear();
     g_width = 0;

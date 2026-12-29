@@ -1,7 +1,7 @@
-/// Layout and header-generation tests for `blood_abi` (M3).
+/// Layout and header-generation tests for `blood_abi` (M4).
 namespace blood_abi
 
-test "M3 FFI struct sizes and alignments match the native contract" {
+test "M4 FFI struct sizes and alignments match the native contract" {
     assert std.mem.size_of<MeshVertex>() == 32
     assert std.mem.align_of<MeshVertex>() == 4
 
@@ -23,6 +23,12 @@ test "M3 FFI struct sizes and alignments match the native contract" {
     assert std.mem.size_of<Light2DInstance>() == 36
     assert std.mem.align_of<Light2DInstance>() == 4
 
+    assert std.mem.size_of<ParticleInstance>() == 48
+    assert std.mem.align_of<ParticleInstance>() == 4
+
+    assert std.mem.size_of<DebugLine3D>() == 48
+    assert std.mem.align_of<DebugLine3D>() == 4
+
     assert std.mem.size_of<InputSnapshot>() == 60
     assert std.mem.align_of<InputSnapshot>() == 4
 
@@ -43,9 +49,15 @@ test "M3 FFI struct sizes and alignments match the native contract" {
 
     assert std.mem.size_of<ScriptStudioState>() == 64
     assert std.mem.align_of<ScriptStudioState>() == 4
+
+    assert std.mem.size_of<UiQuad2D>() == 64
+    assert std.mem.align_of<UiQuad2D>() == 4
+
+    assert std.mem.size_of<WorldStudioState>() == 80
+    assert std.mem.align_of<WorldStudioState>() == 4
 }
 
-test "gen_c_header emits include guard, all 14 structs, layout asserts, and all 17 extern C prototypes" {
+test "gen_c_header emits include guard, all 18 structs, layout asserts, and all 18 extern C prototypes" {
     let h = gen_c_header()
     assert h.contains("#ifndef BLOOD_ENGINE_ABI_H")
     assert h.contains("#define BLOOD_ENGINE_ABI_H")
@@ -97,6 +109,26 @@ test "gen_c_header emits include guard, all 14 structs, layout asserts, and all 
     assert h.contains("_Static_assert(_Alignof(Light2DInstance) == 4, \"Light2DInstance: align\");")
     assert h.contains("_Static_assert(offsetof(Light2DInstance, r) == 16, \"Light2DInstance.r: offset\");")
     assert h.contains("_Static_assert(offsetof(Light2DInstance, kind) == 32, \"Light2DInstance.kind: offset\");")
+
+    assert h.contains("typedef struct ParticleInstance {")
+    assert h.contains("_Static_assert(sizeof(ParticleInstance) == 48, \"ParticleInstance: size\");")
+    assert h.contains("_Static_assert(_Alignof(ParticleInstance) == 4, \"ParticleInstance: align\");")
+    assert h.contains("_Static_assert(offsetof(ParticleInstance, px) == 0, \"ParticleInstance.px: offset\");")
+    assert h.contains("_Static_assert(offsetof(ParticleInstance, size) == 12, \"ParticleInstance.size: offset\");")
+    assert h.contains("_Static_assert(offsetof(ParticleInstance, vx) == 16, \"ParticleInstance.vx: offset\");")
+    assert h.contains("_Static_assert(offsetof(ParticleInstance, age_norm) == 28, \"ParticleInstance.age_norm: offset\");")
+    assert h.contains("_Static_assert(offsetof(ParticleInstance, r) == 32, \"ParticleInstance.r: offset\");")
+    assert h.contains("_Static_assert(offsetof(ParticleInstance, a) == 44, \"ParticleInstance.a: offset\");")
+
+    assert h.contains("typedef struct DebugLine3D {")
+    assert h.contains("_Static_assert(sizeof(DebugLine3D) == 48, \"DebugLine3D: size\");")
+    assert h.contains("_Static_assert(_Alignof(DebugLine3D) == 4, \"DebugLine3D: align\");")
+    assert h.contains("_Static_assert(offsetof(DebugLine3D, x0) == 0, \"DebugLine3D.x0: offset\");")
+    assert h.contains("_Static_assert(offsetof(DebugLine3D, width) == 12, \"DebugLine3D.width: offset\");")
+    assert h.contains("_Static_assert(offsetof(DebugLine3D, x1) == 16, \"DebugLine3D.x1: offset\");")
+    assert h.contains("_Static_assert(offsetof(DebugLine3D, flags) == 28, \"DebugLine3D.flags: offset\");")
+    assert h.contains("_Static_assert(offsetof(DebugLine3D, r) == 32, \"DebugLine3D.r: offset\");")
+    assert h.contains("_Static_assert(offsetof(DebugLine3D, a) == 44, \"DebugLine3D.a: offset\");")
 
     assert h.contains("typedef struct InputSnapshot {")
     assert h.contains("_Static_assert(sizeof(InputSnapshot) == 60, \"InputSnapshot: size\");")
@@ -182,6 +214,34 @@ test "gen_c_header emits include guard, all 14 structs, layout asserts, and all 
     assert h.contains("_Static_assert(offsetof(ScriptStudioState, act_plugin_reload) == 62, \"ScriptStudioState.act_plugin_reload: offset\");")
     assert h.contains("_Static_assert(offsetof(ScriptStudioState, hud_overlay_mode) == 63, \"ScriptStudioState.hud_overlay_mode: offset\");")
 
+    assert h.contains("typedef struct UiQuad2D {")
+    assert h.contains("_Static_assert(sizeof(UiQuad2D) == 64, \"UiQuad2D: size\");")
+    assert h.contains("_Static_assert(_Alignof(UiQuad2D) == 4, \"UiQuad2D: align\");")
+    assert h.contains("_Static_assert(offsetof(UiQuad2D, x) == 0, \"UiQuad2D.x: offset\");")
+    assert h.contains("_Static_assert(offsetof(UiQuad2D, r) == 16, \"UiQuad2D.r: offset\");")
+    assert h.contains("_Static_assert(offsetof(UiQuad2D, border_px) == 32, \"UiQuad2D.border_px: offset\");")
+    assert h.contains("_Static_assert(offsetof(UiQuad2D, kind) == 36, \"UiQuad2D.kind: offset\");")
+    assert h.contains("_Static_assert(offsetof(UiQuad2D, label) == 40, \"UiQuad2D.label: offset\");")
+
+    assert h.contains("typedef struct WorldStudioState {")
+    assert h.contains("_Static_assert(sizeof(WorldStudioState) == 80, \"WorldStudioState: size\");")
+    assert h.contains("_Static_assert(_Alignof(WorldStudioState) == 4, \"WorldStudioState: align\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, terrain_res) == 0, \"WorldStudioState.terrain_res: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, loaded_cells) == 16, \"WorldStudioState.loaded_cells: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, nav_walkable_cells) == 32, \"WorldStudioState.nav_walkable_cells: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, ui_node_count) == 48, \"WorldStudioState.ui_node_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, spline_points) == 60, \"WorldStudioState.spline_points: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, world_mode) == 64, \"WorldStudioState.world_mode: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, show_navmesh) == 65, \"WorldStudioState.show_navmesh: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, show_game_ui) == 66, \"WorldStudioState.show_game_ui: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, show_particles) == 67, \"WorldStudioState.show_particles: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, brush_mode) == 68, \"WorldStudioState.brush_mode: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, act_erode) == 69, \"WorldStudioState.act_erode: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, act_bake_nav) == 70, \"WorldStudioState.act_bake_nav: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, act_rebind_demo) == 71, \"WorldStudioState.act_rebind_demo: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, brush_radius) == 72, \"WorldStudioState.brush_radius: offset\");")
+    assert h.contains("_Static_assert(offsetof(WorldStudioState, wind_strength) == 76, \"WorldStudioState.wind_strength: offset\");")
+
     assert h.contains("int32_t gfx_init(const char* title, int32_t width, int32_t height);")
     assert h.contains("int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);")
     assert h.contains("int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len);")
@@ -199,9 +259,10 @@ test "gen_c_header emits include guard, all 14 structs, layout asserts, and all 
     assert h.contains("int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written);")
     assert h.contains("int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len);")
     assert h.contains("void plugin_unload(int32_t handle);")
+    assert h.contains("void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);")
 }
 
-test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU structs" {
+test "gen_hlsl_header emits all 9 GPU struct declarations and omits u8 CPU structs" {
     let h = gen_hlsl_header()
     assert h.contains("SM 6.x StructuredBuffer / scalar-packed layout")
 
@@ -244,6 +305,18 @@ test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU struc
     assert h.contains("float x; // offset 0")
     assert h.contains("uint kind; // offset 32")
 
+    assert h.contains("struct ParticleInstance {")
+    assert h.contains("// abi: size=48 align=4")
+    assert h.contains("float px; // offset 0")
+    assert h.contains("float age_norm; // offset 28")
+    assert h.contains("float a; // offset 44")
+
+    assert h.contains("struct DebugLine3D {")
+    assert h.contains("// abi: size=48 align=4")
+    assert h.contains("float x0; // offset 0")
+    assert h.contains("uint flags; // offset 28")
+    assert h.contains("float a; // offset 44")
+
     assert !h.contains("struct InputSnapshot {")
     assert !h.contains("struct EditorUiState {")
     assert !h.contains("struct HierarchyItem {")
@@ -251,4 +324,6 @@ test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU struc
     assert !h.contains("struct ConsoleEntry {")
     assert !h.contains("struct AudioMixerState {")
     assert !h.contains("struct ScriptStudioState {")
+    assert !h.contains("struct UiQuad2D {")
+    assert !h.contains("struct WorldStudioState {")
 }

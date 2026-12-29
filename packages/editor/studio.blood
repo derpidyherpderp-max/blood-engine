@@ -63,6 +63,19 @@ pub const SHOWCASE_LUA_SOURCE: str = "local t = blood_get_time()\nlocal y = bloo
 pub const SHOWCASE_PEDESTAL_HALF: f32 = 0.75
 pub const SHOWCASE_TORUS_RADIUS: f32 = 0.45
 
+pub const MESH_TERRAIN: u32 = 7u32
+pub const MESH_VOXEL_CAVE: u32 = 8u32
+pub const TEX_TERRAIN_SPLAT: u32 = 14u32
+pub const WORLD_TERRAIN_SIZE: f32 = 48.0
+pub const WORLD_TERRAIN_RES_FULL: u32 = 49u32
+pub const WORLD_TERRAIN_RES_LITE: u32 = 17u32
+pub const WORLD_SPLAT_TEX_SIZE: u32 = 256u32
+pub const WORLD_EROSION_FULL: u32 = 1800u32
+pub const WORLD_EROSION_LITE: u32 = 40u32
+pub const WORLD_SEED: u32 = 0xB100_D404u32
+pub const WORLD_PARTICLE_CAP: u64 = 320u64
+pub const WORLD_CROWD_COUNT: u64 = 6u64
+
 /// Deferred filesystem action returned by `apply_ui_to_scene` so studio logic stays pure.
 @derive(Copy, Eq, Show)
 pub enum UiIoAction {
@@ -122,6 +135,40 @@ pub struct EditorBuffers {
     pub sfx_cooldown_steps: u32,
     pub orb_entity_id: u32,
     pub elapsed_s: f32,
+    pub terrain: blood_world.TerrainChunk,
+    pub terrain_history: blood_world.TerrainHistory,
+    pub terrain_mesh: blood_assets.MeshData,
+    pub cave_mesh: blood_assets.MeshData,
+    pub spline_road: blood_world.SplineRoad,
+    pub foliage: Vec<blood_world.FoliageInstance>,
+    pub foliage_sway: Vec<f32>,
+    pub world_partition: blood_world.WorldPartition,
+    pub particles: blood_world.ParticleSystem,
+    pub navmesh: blood_ai.NavMesh,
+    pub nav_path: Vec<math.Vec3>,
+    pub crowd: blood_ai.CrowdSim,
+    pub bt: blood_ai.BehaviorTree,
+    pub bt_bb: blood_ai.BtBlackboard,
+    pub bt_runner: blood_ai.BtRunner,
+    pub fsm_state: blood_ai.AiFsmState,
+    pub game_ui: blood_ui_game.UiTree,
+    pub input_map: blood_ui_game.InputMap,
+    pub particle_instances: Vec<blood_abi.ParticleInstance>,
+    pub debug_lines: Vec<blood_abi.DebugLine3D>,
+    pub ui_quads: Vec<blood_abi.UiQuad2D>,
+    pub world_cam_pos: math.Vec3,
+    pub world_cam_yaw: f32,
+    pub world_cam_pitch: f32,
+    pub cave_origin: math.Vec3,
+    pub campfire_pos: math.Vec3,
+    pub world_mode: u8,
+    pub show_navmesh: u8,
+    pub show_game_ui: u8,
+    pub show_particles: u8,
+    pub wind_strength: f32,
+    pub brush_radius: f32,
+    pub brush_mode: u8,
+    pub erosion_iters: u32,
 }
 
 /// Builds the deterministic 4-second showcase sequence animating torus spin, orb bob, and torch pulse.
@@ -583,8 +630,134 @@ pub fn step_m3_hot_sim(
     bufs.audio.mix_block(mut blk_view)
 }
 
-/// Shared constructor assembling pre-reserved M2/M3 `EditorBuffers` around `audio_eng`.
-priv fn build_editor_buffers(move audio_eng: blood_audio.AudioEngine, block_frames: u64) -> EditorBuffers {
+/// Constructs a lightweight Surface Nets cave arch mesh for fast VM tests when `full_world` is false.
+priv fn build_lite_cave_mesh(origin: math.Vec3) -> blood_assets.MeshData {
+    let vs = 0.9
+    let nx = 10u32
+    let ny = 8u32
+    let nz = 10u32
+    let vol_origin = math.Vec3.new(
+        origin.x - (nx - 1u32).to_f32() * vs * 0.5,
+        origin.y - 0.6,
+        origin.z - (nz - 1u32).to_f32() * vs * 0.5,
+    )
+    let vol = blood_world.VoxelVolume.new(nx, ny, nz, vs, vol_origin, 4.0)
+    blood_world.apply_box_csg(mut vol, math.Vec3.new(origin.x, origin.y + 2.0, origin.z), math.Vec3.new(2.8, 2.2, 2.4), .Add, 0.5)
+    blood_world.apply_tunnel_csg(
+        mut vol,
+        math.Vec3.new(origin.x, origin.y + 1.6, origin.z - 3.6),
+        math.Vec3.new(origin.x, origin.y + 1.6, origin.z + 3.6),
+        1.35,
+        .Subtract,
+        0.3,
+    )
+    blood_world.extract_surface_nets_mesh(vol)
+}
+
+/// Bakes a NavMesh from `terrain` and computes the valley A* funnel path with spline fallback.
+priv fn bake_world_navmesh_and_path(
+    terrain: blood_world.TerrainChunk,
+    spline_road: blood_world.SplineRoad,
+    full_world: bool,
+) -> (blood_ai.NavMesh, Vec<math.Vec3>) {
+    let cfg = blood_ai.NavBakeConfig {
+        max_slope_deg: if full_world { 40.0 } else { 48.0 },
+        max_step_height: if full_world { 0.85 } else { 2.0 },
+        obstacle_margin: 0u32,
+        min_height: -100.0,
+        max_height: 100.0,
+    }
+    let nav = blood_ai.bake_navmesh(
+        terrain.heights.view_of(),
+        terrain.res,
+        terrain.res,
+        terrain.cell_size(),
+        terrain.origin_x,
+        terrain.origin_z,
+        cfg,
+    )
+    let start_h = blood_world.sample_height(terrain, -1.8, 13.5)
+    let goal_h = blood_world.sample_height(terrain, 0.6, -17.5)
+    let start = math.Vec3.new(-1.8, start_h, 13.5)
+    let goal = math.Vec3.new(0.6, goal_h, -17.5)
+    let path = match blood_ai.find_path(nav, start, goal) {
+        .Some(p) => if p.len() >= 2u64 { p } else { spline_road.sample_polyline(14u32) },
+        .None => spline_road.sample_polyline(14u32),
+    }
+    (nav, path)
+}
+
+/// Builds the 6-agent stylized patrol crowd distributed along the carved valley road.
+priv fn build_world_crowd(
+    terrain: blood_world.TerrainChunk,
+    spline_road: blood_world.SplineRoad,
+    nav_path: [math.Vec3],
+    full_world: bool,
+) -> blood_ai.CrowdSim {
+    let sim = blood_ai.CrowdSim.new(16u64)
+    let ts: [f32; 6] = [0.16, 0.24, 0.34, 0.44, 0.56, 0.66]
+    let x_offs: [f32; 6] = [-0.65, 0.65, -0.55, 0.60, -0.45, 0.50]
+    let goal_ts: [f32; 6] = [0.82, 0.80, 0.78, 0.76, 0.84, 0.86]
+    for i in 0..WORLD_CROWD_COUNT {
+        let p = spline_road.eval_pos(ts[i])
+        let wx = p.x + x_offs[i]
+        let wz = p.z
+        let wy = blood_world.sample_height(terrain, wx, wz)
+        let gp = spline_road.eval_pos(goal_ts[i])
+        let _idx = sim.add_agent(math.Vec3.new(wx, wy, wz), gp.x, gp.z, 0.42, 2.2)
+    }
+    sim.set_shared_path(nav_path)
+    // Detach lead/mid scouts onto forward road goals so the whole S-curve looks lively on frame 1.
+    for i in 2..WORLD_CROWD_COUNT {
+        let gp = spline_road.eval_pos(goal_ts[i])
+        sim.set_agent_goal(i.to_u32(), gp.x, gp.z)
+    }
+    let warm_steps = if full_world { 24u64 } else { 4u64 }
+    let cell = terrain.cell_size()
+    for _ in 0..warm_steps {
+        sim.step(
+            blood_scene.DEFAULT_FIXED_DT,
+            terrain.heights.view_of(),
+            terrain.res,
+            terrain.res,
+            cell,
+            terrain.origin_x,
+            terrain.origin_z,
+        )
+    }
+    sim
+}
+
+/// Builds the 5-emitter Blood FX particle system (campfire sparks, cave brazier, fireflies, valley mist).
+priv fn build_world_particles(
+    terrain: blood_world.TerrainChunk,
+    campfire_pos: math.Vec3,
+    cave_origin: math.Vec3,
+    full_world: bool,
+) -> blood_world.ParticleSystem {
+    let ps = blood_world.ParticleSystem.new(WORLD_PARTICLE_CAP)
+    let _e0 = ps.add_emitter(.CampfireSparks, math.Vec3.new(campfire_pos.x, campfire_pos.y + 0.15, campfire_pos.z), 46.0, 0.72, 101u32)
+    let _e1 = ps.add_emitter(.CampfireSparks, math.Vec3.new(cave_origin.x, cave_origin.y + 0.55, cave_origin.z + 1.2), 34.0, 0.65, 202u32)
+    let h_mid = blood_world.sample_height(terrain, 0.4, 2.5)
+    let h_near = blood_world.sample_height(terrain, -1.0, 11.0)
+    let h_far = blood_world.sample_height(terrain, -0.5, -14.5)
+    let _e2 = ps.add_emitter(.Fireflies, math.Vec3.new(0.4, h_mid + 0.65, 2.5), 24.0, 8.5, 303u32)
+    let _e3 = ps.add_emitter(.Fireflies, math.Vec3.new(-1.0, h_near + 0.65, 11.0), 18.0, 7.0, 404u32)
+    let _e4 = ps.add_emitter(.DustMotes, math.Vec3.new(-0.5, h_far + 1.1, -14.5), 20.0, 9.0, 505u32)
+
+    let warm_steps = if full_world { 120u64 } else { 16u64 }
+    for _ in 0..warm_steps {
+        ps.step_simd(blood_scene.DEFAULT_FIXED_DT)
+    }
+    ps
+}
+
+/// Shared constructor assembling pre-reserved M2/M3/M4 `EditorBuffers` around `audio_eng`.
+priv fn build_editor_buffers(
+    move audio_eng: blood_audio.AudioEngine,
+    block_frames: u64,
+    full_world: bool,
+) -> EditorBuffers {
     let seq_player = blood_anim.SequencePlayer.new(build_showcase_sequence(), true)
     seq_player.scrub(SHOWCASE_SEQ_INITIAL_S)
     seq_player.play()
@@ -594,8 +767,67 @@ priv fn build_editor_buffers(move audio_eng: blood_audio.AudioEngine, block_fram
     seq_values.push(1.0)
     seq_player.sample_all(mut seq_values)
 
+    let terrain_res = if full_world { WORLD_TERRAIN_RES_FULL } else { WORLD_TERRAIN_RES_LITE }
+    let erosion_iters = if full_world { WORLD_EROSION_FULL } else { WORLD_EROSION_LITE }
+    let thermal_iters = if full_world { 6u32 } else { 2u32 }
+    let terrain = blood_world.generate_procedural_terrain(terrain_res, WORLD_TERRAIN_SIZE, WORLD_SEED)
+    blood_world.erode_hydraulic(mut terrain, erosion_iters, WORLD_SEED)
+    blood_world.erode_thermal(mut terrain, thermal_iters, 0.58)
+    let spline_road = blood_world.build_showcase_valley_road()
+    spline_road.carve_into_terrain(mut terrain, 1.8, 2.8)
+    blood_world.rebalance_splats(mut terrain)
+
+    let terrain_mesh = blood_world.build_terrain_mesh(terrain)
+    let cave_x = -2.8
+    let cave_z = -11.0
+    let cave_y = blood_world.sample_height(terrain, cave_x, cave_z) - 0.25
+    let cave_origin = math.Vec3.new(cave_x, cave_y, cave_z)
+    let cave_mesh = if full_world {
+        blood_world.build_showcase_cave_arch(cave_origin)
+    } else {
+        build_lite_cave_mesh(cave_origin)
+    }
+
+    let camp_x = 3.6
+    let camp_z = 3.4
+    let camp_y = blood_world.sample_height(terrain, camp_x, camp_z)
+    let campfire_pos = math.Vec3.new(camp_x, camp_y, camp_z)
+
+    let foliage_cap = if full_world { 56u64 } else { 16u64 }
+    let foliage = blood_world.scatter_foliage(terrain, foliage_cap, 9091u32)
+    let foliage_sway: Vec<f32> = Vec.filled(foliage.len(), 0.0)
+    blood_world.update_foliage_wind(foliage.view_of(), 0.0, 1.0, mut foliage_sway)
+
+    let world_cam_pos = math.Vec3.new(5.5, 9.8, 21.0)
+    let world_partition = blood_world.WorldPartition.new(4u32, 4u32, 12.0, -24.0, -24.0)
+    world_partition.update_focus(world_cam_pos.x, world_cam_pos.z, 26.0)
+
+    let particles = build_world_particles(terrain, campfire_pos, cave_origin, full_world)
+    let particle_instances: Vec<blood_abi.ParticleInstance> = Vec.with_capacity(WORLD_PARTICLE_CAP + 64u64)
+    particles.extract_instances(mut particle_instances)
+
+    let (navmesh, nav_path) = bake_world_navmesh_and_path(terrain, spline_road, full_world)
+    let crowd = build_world_crowd(terrain, spline_road, nav_path.view_of(), full_world)
+
+    let bt = blood_ai.build_guard_patrol_bt()
+    let bt_bb = blood_ai.BtBlackboard.new()
+    bt_bb.set_float(blood_ai.BB_FLOAT_HEALTH, 1.0)
+    bt_bb.set_float(blood_ai.BB_FLOAT_ALERT_LEVEL, 0.25)
+    let bt_runner = blood_ai.BtRunner.new()
+    let _bt_st = bt_runner.tick(bt, mut bt_bb, blood_scene.DEFAULT_FIXED_DT)
+
+    let game_ui = blood_ui_game.UiTree.from_doc(blood_ui_game.build_open_world_hud())
+    game_ui.compute_layout(1280.0, 720.0)
+    let ui_quad_cap = if game_ui.quad_capacity_hint() > 64u64 { game_ui.quad_capacity_hint() } else { 64u64 }
+    let ui_quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(ui_quad_cap)
+    game_ui.extract_quads(mut ui_quads)
+
+    let input_map = blood_ui_game.InputMap.default_open_world()
+    let debug_lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(2048u64)
+    blood_ai.extract_debug_lines(navmesh, nav_path.view_of(), mut debug_lines)
+
     let buffers = EditorBuffers {
-        instances: Vec.with_capacity(256u64),
+        instances: Vec.with_capacity(512u64),
         lights: Vec.with_capacity(64u64),
         sprites: Vec.with_capacity(256u64),
         lights2d: Vec.with_capacity(16u64),
@@ -643,25 +875,59 @@ priv fn build_editor_buffers(move audio_eng: blood_audio.AudioEngine, block_fram
         sfx_cooldown_steps: 0u32,
         orb_entity_id: NO_ENTITY_ID,
         elapsed_s: 0.0,
+        terrain,
+        terrain_history: blood_world.TerrainHistory.new(),
+        terrain_mesh,
+        cave_mesh,
+        spline_road,
+        foliage,
+        foliage_sway,
+        world_partition,
+        particles,
+        navmesh,
+        nav_path,
+        crowd,
+        bt,
+        bt_bb,
+        bt_runner,
+        fsm_state: .Idle,
+        game_ui,
+        input_map,
+        particle_instances,
+        debug_lines,
+        ui_quads,
+        world_cam_pos,
+        world_cam_yaw: -0.2226,
+        world_cam_pitch: -0.2795,
+        cave_origin,
+        campfire_pos,
+        world_mode: 0u8,
+        show_navmesh: 0u8,
+        show_game_ui: 0u8,
+        show_particles: 1u8,
+        wind_strength: 1.0,
+        brush_radius: 4.0,
+        brush_mode: 0u8,
+        erosion_iters,
     }
     populate_physics_2d(mut buffers)
     populate_builtin_assets(mut buffers.assets)
-    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M3 initialized (Physics + Audio DSP + BP/Lua + Plugins)")
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M4 initialized (Open-World + FX + AI/NavMesh + UI + Input)")
     buffers
 }
 
-/// Allocates and reserves M2/M3 `EditorBuffers`, optionally skipping 48 kHz procedural SFX baking for fast VM tests.
+/// Allocates and reserves M2/M3/M4 `EditorBuffers`, optionally skipping heavy baking for fast VM tests.
 pub fn EditorBuffers.with_audio_config(bake_sfx: bool) -> EditorBuffers {
     if bake_sfx {
         let eng = blood_audio.AudioEngine.new(AUDIO_SAMPLE_RATE, AUDIO_BLOCK_FRAMES)
-        build_editor_buffers(move eng, AUDIO_BLOCK_FRAMES)
+        build_editor_buffers(move eng, AUDIO_BLOCK_FRAMES, true)
     } else {
         let eng = blood_audio.AudioEngine.new_with_clips(
             AUDIO_LITE_SAMPLE_RATE,
             AUDIO_LITE_BLOCK_FRAMES,
             Vec.new(),
         )
-        build_editor_buffers(move eng, AUDIO_LITE_BLOCK_FRAMES)
+        build_editor_buffers(move eng, AUDIO_LITE_BLOCK_FRAMES, false)
     }
 }
 
@@ -837,6 +1103,31 @@ priv fn populate_builtin_assets(mut assets: Vec<blood_abi.AssetEntry>) {
             pad2: 0u8,
             id: m3_ids[i],
             label: pack_label_72(m3_labels[i]),
+        })
+    }
+    let m4_kinds: [u8; 5] = [
+        ASSET_KIND_OTHER,
+        ASSET_KIND_MESH,
+        ASSET_KIND_SCRIPT,
+        ASSET_KIND_OTHER,
+        ASSET_KIND_OTHER,
+    ]
+    let m4_ids: [u32; 5] = [30u32, 31u32, 32u32, 33u32, 34u32]
+    let m4_labels: [str; 5] = [
+        "builtin://world/valley.bterrain",
+        "builtin://world/cave_arch.bvoxel",
+        "builtin://ai/guard_patrol.bbt",
+        "builtin://ui/open_world_hud.bui.json",
+        "builtin://input/controls.binput.json",
+    ]
+    for i in 0..5u64 {
+        assets.push(blood_abi.AssetEntry {
+            kind: m4_kinds[i],
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+            id: m4_ids[i],
+            label: pack_label_72(m4_labels[i]),
         })
     }
 }
@@ -1082,12 +1373,12 @@ pub fn create_showcase_scene() -> blood_scene.SceneDoc {
         0.0,
     )
 
-    // Emerald marble-tinted accent capsule.
+    // Emerald marble-tinted accent capsule (nudged left for right-side HUD clearance).
     let _capsule = scene.spawn_mesh_entity(
         "Emerald Capsule",
         blood_ecs.EntityId.NULL,
         blood_assets.MESH_CAPSULE,
-        math.Vec3.new(2.6, 1.35, 0.35),
+        math.Vec3.new(1.95, 1.35, 0.35),
         math.Quat.IDENTITY,
         math.Vec3.new(1.35, 1.35, 1.35),
         hex_srgb_to_linear(0x3Eu8, 0xDEu8, 0x9Cu8),
@@ -1149,7 +1440,7 @@ pub fn populate_showcase_lights(
     })
     // 4: Emerald glow point light illuminating the capsule side.
     out.push(blood_abi.GpuLight {
-        px: 2.5, py: 1.85, pz: 1.8, range: 8.5,
+        px: 2.05, py: 1.85, pz: 1.8, range: 8.5,
         r: 0.20, g: 0.95, b: 0.62, intensity: 2.6,
         dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
     })
@@ -1238,6 +1529,26 @@ pub fn apply_sequence_to_scene(mut scene: blood_scene.SceneDoc, mut bufs: Editor
 
 /// Builds the active frame's `blood_abi.PostProcessConfig` from `bufs` with zero heap allocation.
 pub fn build_active_post_config(bufs: EditorBuffers) -> blood_abi.PostProcessConfig {
+    if bufs.world_mode != 0u8 {
+        let flags: u32 = blood_render.POST_FLAG_IBL
+        if bufs.enable_shadows != 0u8 { flags = flags | blood_render.POST_FLAG_CSM }
+        if bufs.enable_ssao != 0u8 { flags = flags | blood_render.POST_FLAG_SSAO }
+        if bufs.enable_bloom != 0u8 { flags = flags | blood_render.POST_FLAG_BLOOM }
+        return blood_abi.PostProcessConfig {
+            render_path: bufs.render_path.to_u32(),
+            shading_mode: bufs.shading_mode.to_u32(),
+            flags,
+            bloom_threshold: 1.05,
+            bloom_intensity: 0.22,
+            exposure: 0.90,
+            ssao_radius: 0.55,
+            ssao_strength: 0.62,
+            fog_density: 0.0045,
+            fog_r: 0.26,
+            fog_g: 0.42,
+            fog_b: 0.68,
+        }
+    }
     if bufs.mode_2d != 0u8 {
         return blood_abi.PostProcessConfig {
             render_path: 0u32,
@@ -2156,7 +2467,511 @@ pub fn apply_m3_ui(
         bufs.plugin_reload_count = bufs.plugin_reload_count + 1u32
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Plugin reload requested")
     }
-    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode != 0u8 { 1u8 } else { 0u8 }
+    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 2u8 {
+        script_ui.hud_overlay_mode
+    } else {
+        0u8
+    }
+}
+
+/// Updates free-fly open-world camera orientation (`RMB` drag) and position (`WASD` / `Q` / `E`).
+pub fn update_world_camera(mut bufs: EditorBuffers, input: blood_abi.InputSnapshot, dt: f32) {
+    if input.mouse_rmb != 0u8 && input.ui_wants_mouse == 0u8 {
+        bufs.world_cam_yaw = bufs.world_cam_yaw + input.mouse_dx.to_f32() * 0.004
+        bufs.world_cam_pitch = std.f32.clamp(
+            bufs.world_cam_pitch - input.mouse_dy.to_f32() * 0.004,
+            -1.4,
+            1.4,
+        )
+    }
+    if input.ui_wants_keyboard != 0u8 {
+        return
+    }
+    let fwd = camera_forward(bufs.world_cam_yaw, bufs.world_cam_pitch)
+    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let mult = if input.key_shift != 0u8 { 2.2 } else { 1.0 }
+    let speed = 10.0 * mult * dt
+
+    let move_dir = math.Vec3.ZERO
+    if input.key_w != 0u8 { move_dir = move_dir.add(fwd) }
+    if input.key_s != 0u8 { move_dir = move_dir.sub(fwd) }
+    if input.key_d != 0u8 { move_dir = move_dir.add(right) }
+    if input.key_a != 0u8 { move_dir = move_dir.sub(right) }
+    if input.key_e != 0u8 { move_dir = move_dir.add(math.Vec3.Y) }
+    if input.key_q != 0u8 { move_dir = move_dir.sub(math.Vec3.Y) }
+    bufs.world_cam_pos = bufs.world_cam_pos.add(move_dir.scale(speed))
+
+    if input.scroll_delta.abs() > 0.001 && input.ui_wants_mouse == 0u8 {
+        bufs.world_cam_pos = bufs.world_cam_pos.add(fwd.scale(input.scroll_delta * 1.1))
+    }
+}
+
+/// Refreshes the `16x9x24` `ClusterGrid` against an explicit camera pose with zero heap allocation.
+pub fn update_cluster_grid_cam(
+    mut bufs: EditorBuffers,
+    cam_pos: math.Vec3,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) {
+    let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 {
+        aspect
+    } else {
+        16.0 / 9.0
+    }
+    let forward = camera_forward(yaw, pitch)
+    let dir = if forward.length_sq() > 1.0e-6 {
+        forward
+    } else {
+        math.Vec3.new(0.0, 0.0, -1.0)
+    }
+    let view_mat = math.Mat4.look_at_rh(cam_pos, cam_pos.add(dir), math.Vec3.Y)
+    let fov_rad = DEFAULT_FOV_DEG * (std.f32.PI / 180.0)
+    blood_render.assign_lights(
+        mut bufs.cluster_grid,
+        view_mat,
+        DEFAULT_NEAR_Z,
+        DEFAULT_CLUSTER_FAR_Z,
+        fov_rad,
+        safe_aspect,
+        bufs.lights.view_of(),
+    )
+}
+
+/// Refills `out` with the 6 sunlit golden-hour valley, campfire, cave brazier, and sky bounce lights.
+pub fn populate_open_world_lights(bufs: EditorBuffers, mut out: Vec<blood_abi.GpuLight>) {
+    out.clear()
+    let sun = math.Vec3.new(0.55, 0.72, 0.42).normalize_or_zero()
+    let camp_flicker = 5.2 + 0.55 * std.f32.sin(bufs.elapsed_s * 7.5)
+    let cave_flicker = 6.0 + 0.45 * std.f32.sin(bufs.elapsed_s * 5.2)
+
+    // 0: Golden-hour directional sun casting crisp valley relief.
+    out.push(blood_abi.GpuLight {
+        px: 0.0, py: 24.0, pz: 0.0, range: 0.0,
+        r: 1.0, g: 0.94, b: 0.84, intensity: 1.55,
+        dx: sun.x, dy: sun.y, dz: sun.z, kind: LIGHT_KIND_DIR,
+    })
+    // 1: Campfire amber glow beside the winding cobblestone road.
+    out.push(blood_abi.GpuLight {
+        px: bufs.campfire_pos.x, py: bufs.campfire_pos.y + 0.85, pz: bufs.campfire_pos.z, range: 13.0,
+        r: 1.0, g: 0.56, b: 0.18, intensity: camp_flicker,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 2: Warm torch brazier illuminating the interior of the Surface Nets cave arch.
+    out.push(blood_abi.GpuLight {
+        px: bufs.cave_origin.x, py: bufs.cave_origin.y + 1.9, pz: bufs.cave_origin.z + 0.8, range: 15.0,
+        r: 1.0, g: 0.66, b: 0.25, intensity: cave_flicker,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 3: Cool sky/valley shadow bounce from the foreground ridge.
+    out.push(blood_abi.GpuLight {
+        px: -8.0, py: 9.0, pz: 8.0, range: 32.0,
+        r: 0.42, g: 0.68, b: 1.0, intensity: 2.2,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 4: Soft golden firefly bounce illuminating the midground meadow.
+    out.push(blood_abi.GpuLight {
+        px: 0.8, py: 3.2, pz: 4.0, range: 14.0,
+        r: 0.95, g: 0.90, b: 0.36, intensity: 1.8,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 5: Cool teal rim beyond the cave arch exit for atmospheric depth.
+    out.push(blood_abi.GpuLight {
+        px: 1.2, py: 5.5, pz: -18.0, range: 22.0,
+        r: 0.36, g: 0.78, b: 0.95, intensity: 2.6,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+}
+
+/// Steps Milestone 4 warm simulation paths (partition focus, foliage wind, SIMD particles,
+/// crowd RVO, behavior tree, input mapping, retained UI layout/extract, and NavMesh debug lines)
+/// with strictly zero heap allocations on pre-reserved `bufs`.
+pub fn step_m4_hot_sim(
+    mut bufs: EditorBuffers,
+    dt: f32,
+    input: blood_abi.InputSnapshot,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.1 { dt } else { blood_scene.DEFAULT_FIXED_DT }
+    bufs.world_partition.update_focus(bufs.world_cam_pos.x, bufs.world_cam_pos.z, 26.0)
+    blood_world.update_foliage_wind(bufs.foliage.view_of(), bufs.elapsed_s, bufs.wind_strength, mut bufs.foliage_sway)
+
+    if bufs.show_particles != 0u8 {
+        bufs.particles.step_simd(safe_dt)
+        bufs.particles.extract_instances(mut bufs.particle_instances)
+    } else {
+        bufs.particle_instances.clear()
+    }
+
+    let cell = bufs.terrain.cell_size()
+    bufs.crowd.step(
+        safe_dt,
+        bufs.terrain.heights.view_of(),
+        bufs.terrain.res,
+        bufs.terrain.res,
+        cell,
+        bufs.terrain.origin_x,
+        bufs.terrain.origin_z,
+    )
+    let _bt_st = bufs.bt_runner.tick(bufs.bt, mut bufs.bt_bb, safe_dt)
+    bufs.input_map.evaluate_from_snapshot(input)
+
+    if bufs.show_game_ui != 0u8 {
+        bufs.game_ui.compute_layout(vp_w, vp_h)
+        bufs.game_ui.extract_quads(mut bufs.ui_quads)
+    } else {
+        bufs.ui_quads.clear()
+    }
+
+    bufs.debug_lines.clear()
+    if bufs.show_navmesh != 0u8 {
+        blood_ai.extract_debug_lines(bufs.navmesh, bufs.nav_path.view_of(), mut bufs.debug_lines)
+    }
+}
+
+priv fn push_world_mesh_inst(
+    mut out: Vec<blood_abi.RenderInstance>,
+    mesh_id: u32,
+    tex_id: u32,
+    uv_scale: f32,
+    pos: math.Vec3,
+    rot: math.Quat,
+    scale: math.Vec3,
+    r: f32,
+    g: f32,
+    b: f32,
+    metallic: f32,
+    roughness: f32,
+    emissive: f32,
+) {
+    let m = math.Mat4.from_scale_rotation_translation(scale, rot, pos)
+    out.push(blood_abi.RenderInstance {
+        model_c0: [m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w],
+        model_c1: [m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w],
+        model_c2: [m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w],
+        model_c3: [m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w],
+        r,
+        g,
+        b,
+        metallic,
+        roughness,
+        emissive,
+        mesh_id,
+        entity_id: NO_ENTITY_ID,
+        tex_id,
+        material_id: 0u32,
+        flags: blood_ecs.MESH_FLAG_VISIBLE,
+        uv_scale,
+    })
+}
+
+/// Extracts the sunlit M4 Open-World scene (eroded terrain, Surface Nets cave arch, swaying foliage,
+/// campfire/brazier props, and 6 stylized patrol crowd agents) into pre-reserved buffers with zero allocations.
+pub fn build_open_world_frame(
+    mut bufs: EditorBuffers,
+    aspect: f32,
+    dt: f32,
+) -> blood_abi.CameraFrame {
+    let _unused_dt = dt
+    bufs.sprites.clear()
+    bufs.lights2d.clear()
+    bufs.instances.clear()
+
+    populate_open_world_lights(bufs, mut bufs.lights)
+    update_cluster_grid_cam(mut bufs, bufs.world_cam_pos, bufs.world_cam_yaw, bufs.world_cam_pitch, aspect)
+
+    // 1. Eroded valley terrain mesh with baked 256x256 splat albedo texture (uv_scale = 1.0).
+    push_world_mesh_inst(
+        mut bufs.instances,
+        MESH_TERRAIN,
+        TEX_TERRAIN_SPLAT,
+        1.0,
+        math.Vec3.ZERO,
+        math.Quat.IDENTITY,
+        math.Vec3.ONE,
+        1.0, 1.0, 1.0,
+        0.0, 0.88, 0.0,
+    )
+
+    // 2. Surface Nets stone cave arch positioned directly over the winding valley road.
+    push_world_mesh_inst(
+        mut bufs.instances,
+        MESH_VOXEL_CAVE,
+        blood_render.TEX_OPENPBR_MARBLE,
+        1.0,
+        math.Vec3.ZERO,
+        math.Quat.IDENTITY,
+        math.Vec3.ONE,
+        0.50, 0.42, 0.35,
+        0.04, 0.84, 0.0,
+    )
+
+    // 3. Campfire stone ring, crossed oak logs, and glowing ember core beside the road bend.
+    let cp = bufs.campfire_pos
+    let ring_dx: [f32; 4] = [0.46, -0.46, 0.0, 0.0]
+    let ring_dz: [f32; 4] = [0.0, 0.0, 0.46, -0.46]
+    for k in 0..4u64 {
+        push_world_mesh_inst(
+            mut bufs.instances,
+            blood_assets.MESH_SPHERE,
+            blood_render.TEX_OPENPBR_MARBLE,
+            1.0,
+            math.Vec3.new(cp.x + ring_dx[k], cp.y + 0.08, cp.z + ring_dz[k]),
+            math.Quat.IDENTITY,
+            math.Vec3.new(0.32, 0.22, 0.32),
+            0.44, 0.44, 0.46,
+            0.02, 0.88, 0.0,
+        )
+    }
+    push_world_mesh_inst(
+        mut bufs.instances,
+        blood_assets.MESH_CYLINDER,
+        blood_render.TEX_OPENPBR_OAK,
+        1.0,
+        math.Vec3.new(cp.x, cp.y + 0.14, cp.z),
+        math.Quat.from_euler(.Yxz, 0.45, 1.38, 0.0),
+        math.Vec3.new(0.16, 0.92, 0.16),
+        0.46, 0.30, 0.18,
+        0.0, 0.82, 0.0,
+    )
+    push_world_mesh_inst(
+        mut bufs.instances,
+        blood_assets.MESH_CYLINDER,
+        blood_render.TEX_OPENPBR_OAK,
+        1.0,
+        math.Vec3.new(cp.x, cp.y + 0.14, cp.z),
+        math.Quat.from_euler(.Yxz, -0.85, 1.38, 0.0),
+        math.Vec3.new(0.16, 0.92, 0.16),
+        0.42, 0.26, 0.16,
+        0.0, 0.84, 0.0,
+    )
+    push_world_mesh_inst(
+        mut bufs.instances,
+        blood_assets.MESH_SPHERE,
+        0u32,
+        1.0,
+        math.Vec3.new(cp.x, cp.y + 0.26, cp.z),
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.42, 0.42, 0.42),
+        1.0, 0.52, 0.14,
+        0.0, 0.25, 3.2,
+    )
+
+    // 4. Cave arch interior torch brazier anchoring the warm cavern glow.
+    let brazier_pos = math.Vec3.new(bufs.cave_origin.x, bufs.cave_origin.y + 0.28, bufs.cave_origin.z + 1.2)
+    push_world_mesh_inst(
+        mut bufs.instances,
+        blood_assets.MESH_CYLINDER,
+        blood_render.TEX_OPENPBR_MARBLE,
+        1.0,
+        math.Vec3.new(brazier_pos.x, brazier_pos.y, brazier_pos.z),
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.55, 0.52, 0.55),
+        0.38, 0.36, 0.35,
+        0.15, 0.68, 0.0,
+    )
+    push_world_mesh_inst(
+        mut bufs.instances,
+        blood_assets.MESH_SPHERE,
+        0u32,
+        1.0,
+        math.Vec3.new(brazier_pos.x, brazier_pos.y + 0.42, brazier_pos.z),
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.44, 0.44, 0.44),
+        1.0, 0.68, 0.22,
+        0.0, 0.22, 3.0,
+    )
+
+    // 5. Biome-scattered pines, oaks, and slate boulders with gentle harmonic wind sway.
+    let fol_len = bufs.foliage.len()
+    for i in 0..fol_len {
+        let f = bufs.foliage[i]
+        let sway = if i < bufs.foliage_sway.len() { bufs.foliage_sway[i] } else { 0.0 }
+        let sc = std.f32.clamp(f.scale, 0.55, 1.85)
+        let lean = math.Quat.from_euler(.Yxz, f.yaw, 0.0, sway * 0.14).normalize_or_identity()
+        if f.kind == 0u32 {
+            // Stylized pine: oak trunk + two stacked emerald crowns.
+            push_world_mesh_inst(
+                mut bufs.instances,
+                blood_assets.MESH_CYLINDER,
+                blood_render.TEX_OPENPBR_OAK,
+                1.0,
+                math.Vec3.new(f.px, f.py + 0.85 * sc, f.pz),
+                math.Quat.from_rotation_y(f.yaw),
+                math.Vec3.new(0.32 * sc, 1.8 * sc, 0.32 * sc),
+                0.28, 0.15, 0.08,
+                0.0, 0.86, 0.0,
+            )
+            push_world_mesh_inst(
+                mut bufs.instances,
+                blood_assets.MESH_CAPSULE,
+                0u32,
+                1.0,
+                math.Vec3.new(f.px + sway * 0.08, f.py + 1.85 * sc, f.pz),
+                lean,
+                math.Vec3.new(1.35 * sc, 0.72 * sc, 1.35 * sc),
+                0.04, 0.19, 0.06,
+                0.0, 0.78, 0.0,
+            )
+            push_world_mesh_inst(
+                mut bufs.instances,
+                blood_assets.MESH_CAPSULE,
+                0u32,
+                1.0,
+                math.Vec3.new(f.px + sway * 0.14, f.py + 2.75 * sc, f.pz),
+                lean,
+                math.Vec3.new(0.85 * sc, 0.56 * sc, 0.85 * sc),
+                0.07, 0.27, 0.08,
+                0.0, 0.74, 0.0,
+            )
+        } else if f.kind == 1u32 {
+            // Stylized oak: oak trunk + rounded sunlit canopy sphere.
+            push_world_mesh_inst(
+                mut bufs.instances,
+                blood_assets.MESH_CYLINDER,
+                blood_render.TEX_OPENPBR_OAK,
+                1.0,
+                math.Vec3.new(f.px, f.py + 0.80 * sc, f.pz),
+                math.Quat.from_rotation_y(f.yaw),
+                math.Vec3.new(0.38 * sc, 1.65 * sc, 0.38 * sc),
+                0.26, 0.14, 0.08,
+                0.0, 0.86, 0.0,
+            )
+            push_world_mesh_inst(
+                mut bufs.instances,
+                blood_assets.MESH_SPHERE,
+                0u32,
+                1.0,
+                math.Vec3.new(f.px + sway * 0.12, f.py + 2.05 * sc, f.pz),
+                lean,
+                math.Vec3.new(2.10 * sc, 1.60 * sc, 2.00 * sc),
+                0.10, 0.30, 0.06,
+                0.0, 0.78, 0.0,
+            )
+        } else {
+            // Grounded slate boulder.
+            push_world_mesh_inst(
+                mut bufs.instances,
+                blood_assets.MESH_SPHERE,
+                blood_render.TEX_OPENPBR_MARBLE,
+                1.0,
+                math.Vec3.new(f.px, f.py + 0.26 * sc, f.pz),
+                math.Quat.from_rotation_y(f.yaw),
+                math.Vec3.new(1.35 * sc, 0.80 * sc, 1.15 * sc),
+                0.48, 0.50, 0.54,
+                0.05, 0.86, 0.0,
+            )
+        }
+    }
+
+    // 6. Six stylized hero patrol crowd agents traversing the carved cobblestone valley road.
+    let agent_r: [f32; 6] = [0.95, 0.18, 0.98, 0.18, 0.68, 0.98]
+    let agent_g: [f32; 6] = [0.24, 0.62, 0.76, 0.86, 0.34, 0.44]
+    let agent_b: [f32; 6] = [0.28, 0.96, 0.18, 0.54, 0.94, 0.30]
+    let acount = bufs.crowd.agent_count()
+    for i in 0..acount {
+        let pos = bufs.crowd.agent_pos(i.to_u32())
+        let vel = bufs.crowd.agent_vel(i.to_u32())
+        let heading = if vel.length_sq() > 0.01 { std.f32.atan2(vel.x, vel.y) } else { 0.0 }
+        let cidx = i % 6u64
+        push_world_mesh_inst(
+            mut bufs.instances,
+            blood_assets.MESH_CAPSULE,
+            0u32,
+            1.0,
+            math.Vec3.new(pos.x, pos.y + 0.58, pos.z),
+            math.Quat.from_rotation_y(heading),
+            math.Vec3.new(0.62, 0.58, 0.62),
+            agent_r[cidx], agent_g[cidx], agent_b[cidx],
+            0.18, 0.32, 0.12,
+        )
+        push_world_mesh_inst(
+            mut bufs.instances,
+            blood_assets.MESH_SPHERE,
+            0u32,
+            1.0,
+            math.Vec3.new(pos.x, pos.y + 1.30, pos.z),
+            math.Quat.from_rotation_y(heading),
+            math.Vec3.new(0.42, 0.42, 0.42),
+            0.96, 0.94, 0.88,
+            0.05, 0.28, 0.30,
+        )
+    }
+
+    let sun = math.Vec3.new(0.55, 0.72, 0.42).normalize_or_zero()
+    build_camera_frame(bufs.world_cam_pos, bufs.world_cam_yaw, bufs.world_cam_pitch, aspect, sun)
+}
+
+/// Builds the outbound 80-byte `WorldStudioState` telemetry snapshot (zero heap allocation).
+pub fn sync_world_to_ui(bufs: EditorBuffers) -> blood_abi.WorldStudioState {
+    blood_abi.WorldStudioState {
+        terrain_res: bufs.terrain.res,
+        erosion_iters: bufs.erosion_iters,
+        voxel_tris: (bufs.cave_mesh.indices.len() / 3u64).to_u32(),
+        foliage_count: bufs.foliage.len().to_u32(),
+        loaded_cells: bufs.world_partition.loaded_count(),
+        total_cells: bufs.world_partition.total_count(),
+        active_particles: bufs.particles.active_count(),
+        particle_emitters: bufs.particles.emitter_count(),
+        nav_walkable_cells: bufs.navmesh.walkable_count,
+        nav_path_points: bufs.nav_path.len().to_u32(),
+        crowd_agents: bufs.crowd.agent_count().to_u32(),
+        ai_bt_ticks: bufs.bt_runner.ticks,
+        ui_node_count: bufs.game_ui.node_count().to_u32(),
+        input_action_count: bufs.input_map.action_count().to_u32(),
+        input_conflict_count: bufs.input_map.conflict_count(),
+        spline_points: bufs.spline_road.len().to_u32(),
+        world_mode: bufs.world_mode,
+        show_navmesh: bufs.show_navmesh,
+        show_game_ui: bufs.show_game_ui,
+        show_particles: bufs.show_particles,
+        brush_mode: bufs.brush_mode,
+        act_erode: 0u8,
+        act_bake_nav: 0u8,
+        act_rebind_demo: 0u8,
+        brush_radius: bufs.brush_radius,
+        wind_strength: bufs.wind_strength,
+    }
+}
+
+/// Applies returned M4 toggles, brush/wind sliders, and one-shot erosion/nav/rebind actions to `bufs`.
+pub fn apply_m4_ui(mut bufs: EditorBuffers, world_ui: blood_abi.WorldStudioState) {
+    bufs.world_mode = if world_ui.world_mode != 0u8 { 1u8 } else { 0u8 }
+    bufs.show_navmesh = if world_ui.show_navmesh != 0u8 { 1u8 } else { 0u8 }
+    bufs.show_game_ui = if world_ui.show_game_ui != 0u8 { 1u8 } else { 0u8 }
+    bufs.show_particles = if world_ui.show_particles != 0u8 { 1u8 } else { 0u8 }
+    if world_ui.brush_mode <= 4u8 {
+        bufs.brush_mode = world_ui.brush_mode
+    }
+    if std.f32.is_finite(world_ui.brush_radius) {
+        bufs.brush_radius = std.f32.clamp(world_ui.brush_radius, 0.5, 16.0)
+    }
+    if std.f32.is_finite(world_ui.wind_strength) {
+        bufs.wind_strength = std.f32.clamp(world_ui.wind_strength, 0.0, 4.0)
+    }
+
+    if world_ui.act_erode != 0u8 {
+        bufs.terrain_history.push_snapshot(bufs.terrain)
+        let extra = 200u32
+        blood_world.erode_hydraulic(mut bufs.terrain, extra, WORLD_SEED ^ bufs.erosion_iters)
+        blood_world.erode_thermal(mut bufs.terrain, 2u32, 0.58)
+        blood_world.rebalance_splats(mut bufs.terrain)
+        bufs.erosion_iters = bufs.erosion_iters + extra
+        bufs.terrain_mesh = blood_world.build_terrain_mesh(bufs.terrain)
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Applied incremental hydraulic/thermal erosion pass")
+    }
+    if world_ui.act_bake_nav != 0u8 {
+        let (nav, path) = bake_world_navmesh_and_path(bufs.terrain, bufs.spline_road, bufs.terrain.res >= 32u32)
+        bufs.navmesh = nav
+        bufs.nav_path = path
+        bufs.crowd.set_shared_path(bufs.nav_path.view_of())
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Re-baked NavMesh and A* funnel path")
+    }
+    if world_ui.act_rebind_demo != 0u8 {
+        let _ok = bufs.input_map.rebind("jump", .Key { code: blood_ui_game.KEY_R })
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Rebound jump action to R via InputMap")
+    }
 }
 
 /// Returns a zeroed `InputSnapshot` configured for a 1280x720 viewport.

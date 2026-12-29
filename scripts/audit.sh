@@ -5,16 +5,16 @@ export PATH="$HOME/.local/blood:$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SHOT_PHYS_3D="/tmp/blood_m3_physics_3d.png"
-SHOT_PHYS_2D="/tmp/blood_m3_physics_2d.png"
-SHOT_STUDIO_DSP="/tmp/blood_m3_studio_dsp.png"
+SHOT_WORLD="/tmp/blood_m4_world.png"
+SHOT_WORLD_NAV="/tmp/blood_m4_world_navmesh.png"
+SHOT_STUDIO_UI="/tmp/blood_m4_studio_ui.png"
 PLUGIN_SO="/tmp/libblood_plugin_sample.so"
 PLUGIN_SO_ABI="/tmp/libblood_plugin_sample.so.state-abi.json"
 PLUGIN_DYLIB="/tmp/blood_plugin_sample.dylib"
 PLUGIN_DYLIB_ABI="/tmp/blood_plugin_sample.dylib.state-abi.json"
-WIN_IR_PATH="/tmp/blood_m3_win_ir"
+WIN_IR_PATH="/tmp/blood_m4_win_ir"
 
-echo "=== [1/7] blood check --all-errors (all 12 packages) ==="
+echo "=== [1/7] blood check --all-errors (all 15 packages) ==="
 blood check --all-errors
 
 echo "=== [2/7] blood lint ==="
@@ -60,11 +60,11 @@ if not so_abi.get("hash") or so_abi.get("hash") != dy_abi.get("hash"):
 print(f"STATE_ABI_OK schema={so_abi['schema']} hash={so_abi['hash']}")
 PY
 
-echo "=== [6/7] Headless M3 screenshots, pick/smoke/audio-qa/plugin-test & pixel checks ==="
-rm -f "$SHOT_PHYS_3D" "$SHOT_PHYS_2D" "$SHOT_STUDIO_DSP"
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_PHYS_3D" --mode 3d --render-path deferred --shading lit --physics-steps 45 --frames 3
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_PHYS_2D" --mode 2d --physics-steps 30 --frames 3
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_STUDIO_DSP" --mode 3d --render-path deferred --shading lit --physics-steps 45 --hud-overlay --frames 3
+echo "=== [6/7] Headless M4 screenshots, pick/smoke/audio-qa/plugin-test/world-qa & pixel checks ==="
+rm -f "$SHOT_WORLD" "$SHOT_WORLD_NAV" "$SHOT_STUDIO_UI"
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_WORLD" --mode world --render-path deferred --shading lit --frames 4
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_WORLD_NAV" --mode world --render-path deferred --shading lit --navmesh --frames 4
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_STUDIO_UI" --mode world --render-path deferred --shading lit --navmesh --game-ui --hud-overlay --frames 4
 
 PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
 echo "$PICK_OUT"
@@ -82,7 +82,11 @@ PLUGIN_OUT="$(blood run blood_editor.main --release -- --plugin-test "$PLUGIN_SO
 echo "$PLUGIN_OUT"
 echo "$PLUGIN_OUT" | grep -q '^PLUGIN_OK '
 
-python3 - "$SHOT_PHYS_3D" "$SHOT_PHYS_2D" "$SHOT_STUDIO_DSP" <<'PY'
+WORLD_OUT="$(blood run blood_editor.main --release -- --world-qa)"
+echo "$WORLD_OUT"
+echo "$WORLD_OUT" | grep -q '^WORLD_QA_OK '
+
+python3 - "$SHOT_WORLD" "$SHOT_WORLD_NAV" "$SHOT_STUDIO_UI" <<'PY'
 import math
 import struct
 import sys
@@ -181,9 +185,9 @@ def check_png(path: str, min_mean: float, min_stddev: float, min_unique: int) ->
             f"FAIL: {path} failed thresholds (mean>{min_mean}, stddev>{min_stddev}, unique>={min_unique})"
         )
 
-check_png(sys.argv[1], 5.0, 10.0, 64)
-check_png(sys.argv[2], 100.0, 10.0, 64)
-check_png(sys.argv[3], 5.0, 10.0, 64)
+check_png(sys.argv[1], 10.0, 10.0, 64)
+check_png(sys.argv[2], 10.0, 10.0, 64)
+check_png(sys.argv[3], 10.0, 10.0, 64)
 PY
 
 echo "=== [7/7] Windows 11 target IR emission check ==="
@@ -193,4 +197,4 @@ test -s "$WIN_IR_PATH/MANIFEST.txt"
 ls -lh "$WIN_IR_PATH/MANIFEST.txt"
 ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows IR files:", $1}'
 
-echo "=== ALL 7 MILESTONE 3 AUDIT GATES PASSED ==="
+echo "=== ALL 7 MILESTONE 4 AUDIT GATES PASSED ==="

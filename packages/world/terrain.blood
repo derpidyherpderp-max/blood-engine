@@ -1,0 +1,657 @@
+/// Pure-Blood procedural terrain chunk, sculpting brushes, 32-step undo/redo history,
+/// bilinear sampling, mesh extraction, biome splat albedo baking, and physics heightfield export.
+namespace blood_world
+
+/// Maximum number of snapshots retained in [[TerrainHistory]] undo/redo stacks.
+pub const MAX_TERRAIN_UNDO: u64 = 32u64
+
+priv const MIN_TERRAIN_HEIGHT: f32 = -500.0f32
+priv const MAX_TERRAIN_HEIGHT: f32 = 500.0f32
+
+/// Heightfield terrain chunk centered at `(origin_x + world_size * 0.5, origin_z + world_size * 0.5)`.
+///
+/// Splat weights are ordered `[grass, rock, sand, road]` and kept normalized to sum `1.0`.
+pub struct TerrainChunk {
+    pub res: u32,
+    pub world_size: f32,
+    pub origin_x: f32,
+    pub origin_z: f32,
+    pub heights: Vec<f32>,
+    pub splats: Vec<[f32; 4]>,
+}
+
+/// Sculpting brush operation applied over a radial footprint on a [[TerrainChunk]].
+@derive(Copy, Eq, Show)
+pub enum SculptBrushKind {
+    Raise,
+    Lower,
+    Smooth,
+    Flatten,
+    Splat,
+}
+
+priv struct TerrainSnapshot {
+    priv heights: Vec<f32>,
+    priv splats: Vec<[f32; 4]>,
+}
+
+/// Bounded 32-step undo/redo history stack storing full height and splat snapshots.
+pub struct TerrainHistory {
+    priv undo_stack: Vec<TerrainSnapshot>,
+    priv redo_stack: Vec<TerrainSnapshot>,
+}
+
+priv fn sanitize_height(h: f32) -> f32 {
+    if std.f32.is_finite(h) {
+        std.f32.clamp(h, MIN_TERRAIN_HEIGHT, MAX_TERRAIN_HEIGHT)
+    } else {
+        0.0f32
+    }
+}
+
+/// Clamps negative/non-finite splat channels to `0.0` and renormalizes weights to sum `1.0`.
+pub fn normalize_splat(s: [f32; 4]) -> [f32; 4] {
+    let g = if std.f32.is_finite(s[0]) && s[0] > 0.0f32 { s[0] } else { 0.0f32 }
+    let r = if std.f32.is_finite(s[1]) && s[1] > 0.0f32 { s[1] } else { 0.0f32 }
+    let sa = if std.f32.is_finite(s[2]) && s[2] > 0.0f32 { s[2] } else { 0.0f32 }
+    let rd = if std.f32.is_finite(s[3]) && s[3] > 0.0f32 { s[3] } else { 0.0f32 }
+    let sum = g + r + sa + rd
+    if sum > 0.000001f32 && std.f32.is_finite(sum) {
+        let inv = 1.0f32 / sum
+        [g * inv, r * inv, sa * inv, rd * inv]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn clone_f32_vec(src: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for v in src {
+        out.push(v)
+    }
+    out
+}
+
+priv fn clone_splat_vec(src: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = Vec.with_capacity(src.len())
+    for v in src {
+        out.push(v)
+    }
+    out
+}
+
+priv fn copy_f32_into(src: [f32], mut dst: Vec<f32>) {
+    dst.clear()
+    for v in src {
+        dst.push(v)
+    }
+}
+
+priv fn copy_splat_into(src: [[f32; 4]], mut dst: Vec<[f32; 4]>) {
+    dst.clear()
+    for v in src {
+        dst.push(v)
+    }
+}
+
+priv fn capture_snapshot(t: TerrainChunk) -> TerrainSnapshot {
+    TerrainSnapshot {
+        heights: clone_f32_vec(t.heights.view_of()),
+        splats: clone_splat_vec(t.splats.view_of()),
+    }
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_i32_to_u32(v: i32, hi: u32) -> u32 {
+    if v <= 0 {
+        0u32
+    } else {
+        let u = v.to_u32()
+        if u > hi { hi } else { u }
+    }
+}
+
+priv fn make_vertex(
+    px: f32,
+    py: f32,
+    pz: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    u: f32,
+    v: f32,
+) -> blood_assets.Vertex {
+    blood_assets.Vertex { px, py, pz, nx, ny, nz, u, v }
+}
+
+priv fn unit_normal_or_up(nx: f32, ny: f32, nz: f32) -> math.Vec3 {
+    match math.Vec3.new(nx, ny, nz).try_normalize() {
+        .Some(n) => n,
+        .None => math.Vec3.Y,
+    }
+}
+
+/// Grid cell spacing in world meters (`world_size / (res - 1)`).
+pub fn TerrainChunk.cell_size(t: TerrainChunk) -> f32 {
+    let denom = if t.res > 1u32 { (t.res - 1u32).to_f32() } else { 1.0f32 }
+    t.world_size / denom
+}
+
+/// Row-major flat buffer index for grid coordinates `(gx, gz)`.
+pub fn TerrainChunk.idx(t: TerrainChunk, gx: u32, gz: u32) -> u64 {
+    gz.to_u64() * t.res.to_u64() + gx.to_u64()
+}
+
+/// World-space X coordinate for grid column `gx`.
+pub fn TerrainChunk.grid_x_to_world(t: TerrainChunk, gx: u32) -> f32 {
+    t.origin_x + gx.to_f32() * t.cell_size()
+}
+
+/// World-space Z coordinate for grid row `gz`.
+pub fn TerrainChunk.grid_z_to_world(t: TerrainChunk, gz: u32) -> f32 {
+    t.origin_z + gz.to_f32() * t.cell_size()
+}
+
+/// Generates a scenic valley-and-ridge terrain chunk centered at `(0, 0)` spanning
+/// `[-world_size/2, +world_size/2]` using multi-octave `noise.Noise.fractal2` FBM.
+pub fn generate_procedural_terrain(res: u32, world_size: f32, seed: u32) -> TerrainChunk {
+    let r = clamp_u32(res, 4u32, 512u32)
+    let ws = if std.f32.is_finite(world_size) && world_size > 1.0f32 { world_size } else { 64.0f32 }
+    let half = ws * 0.5f32
+    let origin_x = -half
+    let origin_z = -half
+    let total = r.to_u64() * r.to_u64()
+    let heights: Vec<f32> = Vec.with_capacity(total)
+    let splats: Vec<[f32; 4]> = Vec.with_capacity(total)
+
+    let n_base = noise.Noise { seed }
+    let n_ridge = noise.Noise { seed: seed ^ 0x51F2A3C7u32 }
+    let fbm_spec = noise.Fractal {
+        basis: .Perlin,
+        kind: .Fbm,
+        octaves: 5u32,
+        lacunarity: 2.05f32,
+        gain: 0.48f32,
+    }
+    let ridge_spec = noise.Fractal {
+        basis: .Simplex,
+        kind: .Ridged,
+        octaves: 4u32,
+        lacunarity: 2.1f32,
+        gain: 0.5f32,
+    }
+
+    let inv_res = 1.0f32 / (r - 1u32).to_f32()
+    let height_scale = ws * 0.22f32
+
+    for gz in 0u32..r {
+        let vz = gz.to_f32() * inv_res
+        let wz = origin_z + vz * ws
+        let nz_norm = vz * 2.0f32 - 1.0f32
+        for gx in 0u32..r {
+            let ux = gx.to_f32() * inv_res
+            let wx = origin_x + ux * ws
+            let nx_norm = ux * 2.0f32 - 1.0f32
+
+            // Winding valley corridor opening along Z through the center of the chunk.
+            let valley_center = std.f32.sin(nz_norm * 1.9f32) * 0.16f32
+            let dist_valley = std.f32.abs(nx_norm - valley_center)
+            let valley_mask = std.f32.smoothstep(0.14f32, 0.78f32, dist_valley)
+
+            // Amphitheater back/side rim framing the valley vista.
+            let radial = std.f32.sqrt(nx_norm * nx_norm + nz_norm * nz_norm)
+            let rim = std.f32.smoothstep(0.48f32, 1.18f32, radial)
+
+            let fbm = n_base.fractal2(wx * 0.045f32, wz * 0.045f32, fbm_spec).value
+            let ridge = n_ridge.fractal2(wx * 0.032f32, wz * 0.032f32, ridge_spec).value
+            let detail = n_base.perlin2(wx * 0.16f32, wz * 0.16f32).value * 0.045f32
+
+            let valley_floor = 0.04f32 * fbm + 0.02f32 * std.f32.sin(nz_norm * 2.4f32)
+            let hills = (fbm * 0.36f32 + 0.24f32) * valley_mask
+            let mountains = (ridge * 0.55f32 + 0.25f32) * (rim * 0.85f32 + valley_mask * 0.28f32)
+            let raw_h = (valley_floor + hills + mountains + detail) * height_scale
+
+            // Gently bowl-shape the foreground valley opening so camera views stay clear.
+            let opening_clear = 1.0f32 - 0.55f32 * (1.0f32 - std.f32.smoothstep(0.05f32, 0.55f32, std.f32.abs(nx_norm))) * std.f32.smoothstep(0.1f32, 0.85f32, nz_norm)
+            let h = sanitize_height(raw_h * opening_clear)
+            heights.push(h)
+            splats.push([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+    }
+
+    let chunk = TerrainChunk {
+        res: r,
+        world_size: ws,
+        origin_x,
+        origin_z,
+        heights,
+        splats,
+    }
+    assign_initial_splats(mut chunk)
+    chunk
+}
+
+priv fn assign_initial_splats(mut t: TerrainChunk) {
+    let min_h = std.f32.INFINITY
+    let max_h = std.f32.NEG_INFINITY
+    for h in t.heights {
+        if h < min_h { min_h = h }
+        if h > max_h { max_h = h }
+    }
+    let span = std.f32.max(1.0f32, max_h - min_h)
+    let r = t.res
+    let cell = t.cell_size()
+
+    for gz in 0u32..r {
+        let wz = t.origin_z + gz.to_f32() * cell
+        for gx in 0u32..r {
+            let wx = t.origin_x + gx.to_f32() * cell
+            let i = t.idx(gx, gz)
+            let h = t.heights[i]
+            let h_norm = std.f32.clamp((h - min_h) / span, 0.0f32, 1.0f32)
+            let n = sample_normal(t, wx, wz)
+            let slope = std.f32.clamp(1.0f32 - n.y, 0.0f32, 1.0f32)
+
+            let rock_w = std.f32.max(
+                std.f32.smoothstep(0.08f32, 0.30f32, slope),
+                std.f32.smoothstep(0.70f32, 0.94f32, h_norm) * 0.75f32,
+            )
+            let sand_w = (1.0f32 - std.f32.smoothstep(0.04f32, 0.25f32, h_norm)) * (1.0f32 - rock_w * 0.7f32)
+            let grass_w = std.f32.max(0.0f32, 1.0f32 - rock_w - sand_w * 0.8f32)
+            t.splats[i] = normalize_splat([grass_w, rock_w, sand_w, 0.0f32])
+        }
+    }
+}
+
+/// Bilinearly samples terrain height at world coordinates `(wx, wz)`, clamping to chunk bounds.
+pub fn sample_height(t: TerrainChunk, wx: f32, wz: f32) -> f32 {
+    if t.res < 2u32 || t.heights.len() < t.res.to_u64() * t.res.to_u64() {
+        return 0.0f32
+    }
+    let sx = if std.f32.is_finite(wx) { wx } else { 0.0f32 }
+    let sz = if std.f32.is_finite(wz) { wz } else { 0.0f32 }
+    let max_f = (t.res - 1u32).to_f32()
+    let inv_cell = 1.0f32 / t.cell_size()
+    let gx_f = std.f32.clamp((sx - t.origin_x) * inv_cell, 0.0f32, max_f)
+    let gz_f = std.f32.clamp((sz - t.origin_z) * inv_cell, 0.0f32, max_f)
+    let x0 = std.f32.floor(gx_f).to_u32()
+    let z0 = std.f32.floor(gz_f).to_u32()
+    let x1 = if x0 + 1u32 < t.res { x0 + 1u32 } else { x0 }
+    let z1 = if z0 + 1u32 < t.res { z0 + 1u32 } else { z0 }
+    let tx = gx_f - x0.to_f32()
+    let tz = gz_f - z0.to_f32()
+
+    let h00 = t.heights[t.idx(x0, z0)]
+    let h10 = t.heights[t.idx(x1, z0)]
+    let h01 = t.heights[t.idx(x0, z1)]
+    let h11 = t.heights[t.idx(x1, z1)]
+    let hx0 = h00 + (h10 - h00) * tx
+    let hx1 = h01 + (h11 - h01) * tx
+    sanitize_height(hx0 + (hx1 - hx0) * tz)
+}
+
+/// Bilinearly samples terrain biome splat weights `[grass, rock, sand, road]` at `(wx, wz)`.
+pub fn sample_splat(t: TerrainChunk, wx: f32, wz: f32) -> [f32; 4] {
+    if t.res < 2u32 || t.splats.len() < t.res.to_u64() * t.res.to_u64() {
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let sx = if std.f32.is_finite(wx) { wx } else { 0.0f32 }
+    let sz = if std.f32.is_finite(wz) { wz } else { 0.0f32 }
+    let max_f = (t.res - 1u32).to_f32()
+    let inv_cell = 1.0f32 / t.cell_size()
+    let gx_f = std.f32.clamp((sx - t.origin_x) * inv_cell, 0.0f32, max_f)
+    let gz_f = std.f32.clamp((sz - t.origin_z) * inv_cell, 0.0f32, max_f)
+    let x0 = std.f32.floor(gx_f).to_u32()
+    let z0 = std.f32.floor(gz_f).to_u32()
+    let x1 = if x0 + 1u32 < t.res { x0 + 1u32 } else { x0 }
+    let z1 = if z0 + 1u32 < t.res { z0 + 1u32 } else { z0 }
+    let tx = gx_f - x0.to_f32()
+    let tz = gz_f - z0.to_f32()
+
+    let s00 = t.splats[t.idx(x0, z0)]
+    let s10 = t.splats[t.idx(x1, z0)]
+    let s01 = t.splats[t.idx(x0, z1)]
+    let s11 = t.splats[t.idx(x1, z1)]
+    let w00 = (1.0f32 - tx) * (1.0f32 - tz)
+    let w10 = tx * (1.0f32 - tz)
+    let w01 = (1.0f32 - tx) * tz
+    let w11 = tx * tz
+    normalize_splat([
+        s00[0] * w00 + s10[0] * w10 + s01[0] * w01 + s11[0] * w11,
+        s00[1] * w00 + s10[1] * w10 + s01[1] * w01 + s11[1] * w11,
+        s00[2] * w00 + s10[2] * w10 + s01[2] * w01 + s11[2] * w11,
+        s00[3] * w00 + s10[3] * w10 + s01[3] * w01 + s11[3] * w11,
+    ])
+}
+
+/// Computes a smooth upward surface normal at world coordinates `(wx, wz)` using central differences.
+pub fn sample_normal(t: TerrainChunk, wx: f32, wz: f32) -> math.Vec3 {
+    let eps = std.f32.max(0.05f32, t.cell_size() * 0.5f32)
+    let hl = sample_height(t, wx - eps, wz)
+    let hr = sample_height(t, wx + eps, wz)
+    let hd = sample_height(t, wx, wz - eps)
+    let hu = sample_height(t, wx, wz + eps)
+    unit_normal_or_up(hl - hr, 2.0f32 * eps, hd - hu)
+}
+
+/// Applies a radial terrain sculpting or splat painting brush centered at `(wx, wz)`.
+pub fn apply_sculpt_brush(
+    mut t: TerrainChunk,
+    wx: f32,
+    wz: f32,
+    radius: f32,
+    strength: f32,
+    kind: SculptBrushKind,
+    splat_idx: u32,
+) {
+    if t.res < 2u32 || !std.f32.is_finite(wx) || !std.f32.is_finite(wz) {
+        return
+    }
+    let rad = if std.f32.is_finite(radius) && radius > 0.01f32 { radius } else { return }
+    let str_v = if std.f32.is_finite(strength) { std.f32.clamp(strength, -20.0f32, 20.0f32) } else { return }
+    let cell = t.cell_size()
+    let inv_cell = 1.0f32 / cell
+    let max_i = t.res - 1u32
+
+    let min_x = clamp_i32_to_u32(std.f32.floor((wx - rad - t.origin_x) * inv_cell).to_i32(), max_i)
+    let max_x = clamp_i32_to_u32(std.f32.ceil((wx + rad - t.origin_x) * inv_cell).to_i32(), max_i)
+    let min_z = clamp_i32_to_u32(std.f32.floor((wz - rad - t.origin_z) * inv_cell).to_i32(), max_i)
+    let max_z = clamp_i32_to_u32(std.f32.ceil((wz + rad - t.origin_z) * inv_cell).to_i32(), max_i)
+
+    let target_h = sample_height(t, wx, wz)
+    let rad_sq = rad * rad
+    let inv_rad = 1.0f32 / rad
+    let ch = splat_idx % 4u32
+
+    // Snapshot heights once when smoothing so brush output is symmetric and order-independent.
+    let smooth_src: Vec<f32> = match kind {
+        .Smooth => clone_f32_vec(t.heights.view_of()),
+        _ => Vec.new(),
+    }
+
+    for gz in min_z..(max_z + 1u32) {
+        let pz = t.origin_z + gz.to_f32() * cell
+        let dz = pz - wz
+        for gx in min_x..(max_x + 1u32) {
+            let px = t.origin_x + gx.to_f32() * cell
+            let dx = px - wx
+            let dist_sq = dx * dx + dz * dz
+            if dist_sq > rad_sq {
+                continue
+            }
+            let dist = std.f32.sqrt(dist_sq)
+            let q = std.f32.clamp(1.0f32 - dist * inv_rad, 0.0f32, 1.0f32)
+            let falloff = q * q
+            let idx = t.idx(gx, gz)
+
+            match kind {
+                .Raise => {
+                    t.heights[idx] = sanitize_height(t.heights[idx] + str_v * falloff)
+                },
+                .Lower => {
+                    t.heights[idx] = sanitize_height(t.heights[idx] - str_v * falloff)
+                },
+                .Flatten => {
+                    let blend = std.f32.clamp(std.f32.abs(str_v) * falloff, 0.0f32, 1.0f32)
+                    let cur = t.heights[idx]
+                    t.heights[idx] = sanitize_height(cur + (target_h - cur) * blend)
+                },
+                .Smooth => {
+                    let x_l = if gx > 0u32 { gx - 1u32 } else { gx }
+                    let x_r = if gx + 1u32 < t.res { gx + 1u32 } else { gx }
+                    let z_d = if gz > 0u32 { gz - 1u32 } else { gz }
+                    let z_u = if gz + 1u32 < t.res { gz + 1u32 } else { gz }
+                    let avg = (smooth_src[t.idx(x_l, gz)]
+                        + smooth_src[t.idx(x_r, gz)]
+                        + smooth_src[t.idx(gx, z_d)]
+                        + smooth_src[t.idx(gx, z_u)]
+                        + smooth_src[idx] * 2.0f32) * (1.0f32 / 6.0f32)
+                    let blend = std.f32.clamp(std.f32.abs(str_v) * falloff, 0.0f32, 1.0f32)
+                    let cur = smooth_src[idx]
+                    t.heights[idx] = sanitize_height(cur + (avg - cur) * blend)
+                },
+                .Splat => {
+                    let s = t.splats[idx]
+                    let delta = std.f32.max(0.0f32, str_v) * falloff
+                    s[ch.to_u64()] = s[ch.to_u64()] + delta
+                    t.splats[idx] = normalize_splat(s)
+                },
+            }
+        }
+    }
+}
+
+/// Creates an empty 32-step terrain undo/redo history.
+pub fn TerrainHistory.new() -> TerrainHistory {
+    TerrainHistory {
+        undo_stack: Vec.with_capacity(MAX_TERRAIN_UNDO),
+        redo_stack: Vec.with_capacity(MAX_TERRAIN_UNDO),
+    }
+}
+
+priv fn push_capped_snapshot(mut stack: Vec<TerrainSnapshot>, move snap: TerrainSnapshot) {
+    if stack.len() >= MAX_TERRAIN_UNDO {
+        let removed = try {
+            let _dropped = stack.remove(0u64)?
+            true
+        } catch {
+            std.NotFound => false
+        }
+        if !removed {
+            stack.clear()
+        }
+    }
+    stack.push(move snap)
+}
+
+/// Records the current terrain state onto the undo stack and clears redo history.
+pub fn TerrainHistory.push_snapshot(mut h: TerrainHistory, t: TerrainChunk) {
+    h.redo_stack.clear()
+    push_capped_snapshot(mut h.undo_stack, move capture_snapshot(t))
+}
+
+/// Returns `true` when at least one undo snapshot is available.
+pub fn TerrainHistory.can_undo(h: TerrainHistory) -> bool {
+    h.undo_stack.len() > 0u64
+}
+
+/// Returns `true` when at least one redo snapshot is available.
+pub fn TerrainHistory.can_redo(h: TerrainHistory) -> bool {
+    h.redo_stack.len() > 0u64
+}
+
+/// Number of stored undo snapshots.
+pub fn TerrainHistory.undo_len(h: TerrainHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+/// Number of stored redo snapshots.
+pub fn TerrainHistory.redo_len(h: TerrainHistory) -> u64 {
+    h.redo_stack.len()
+}
+
+/// Restores the most recent undo snapshot into `t`, pushing the displaced state onto redo.
+pub fn TerrainHistory.undo(mut h: TerrainHistory, mut t: TerrainChunk) -> bool {
+    if h.undo_stack.len() == 0u64 {
+        return false
+    }
+    let current = capture_snapshot(t)
+    let maybe_restored: Option<TerrainSnapshot> = try {
+        Option.Some(h.undo_stack.pop()?)
+    } catch {
+        std.NotFound => Option.None
+    }
+    let restored = match maybe_restored {
+        .Some(snap) => snap,
+        .None => return false,
+    }
+    push_capped_snapshot(mut h.redo_stack, move current)
+    copy_f32_into(restored.heights.view_of(), mut t.heights)
+    copy_splat_into(restored.splats.view_of(), mut t.splats)
+    true
+}
+
+/// Re-applies the most recently undone snapshot into `t`, pushing the current state onto undo.
+pub fn TerrainHistory.redo(mut h: TerrainHistory, mut t: TerrainChunk) -> bool {
+    if h.redo_stack.len() == 0u64 {
+        return false
+    }
+    let current = capture_snapshot(t)
+    let maybe_restored: Option<TerrainSnapshot> = try {
+        Option.Some(h.redo_stack.pop()?)
+    } catch {
+        std.NotFound => Option.None
+    }
+    let restored = match maybe_restored {
+        .Some(snap) => snap,
+        .None => return false,
+    }
+    push_capped_snapshot(mut h.undo_stack, move current)
+    copy_f32_into(restored.heights.view_of(), mut t.heights)
+    copy_splat_into(restored.splats.view_of(), mut t.splats)
+    true
+}
+
+/// Builds an indexed CCW triangle mesh with smooth normals and `[0, 1]` UVs.
+pub fn build_terrain_mesh(t: TerrainChunk) -> blood_assets.MeshData {
+    let r = t.res
+    let v_count = r.to_u64() * r.to_u64()
+    let quad_cnt = if r > 1u32 { (r - 1u32).to_u64() * (r - 1u32).to_u64() } else { 0u64 }
+    let vertices: Vec<blood_assets.Vertex> = Vec.with_capacity(v_count)
+    let indices: Vec<u32> = Vec.with_capacity(quad_cnt * 6u64)
+
+    let cell = t.cell_size()
+    let inv_r = if r > 1u32 { 1.0f32 / (r - 1u32).to_f32() } else { 1.0f32 }
+
+    for gz in 0u32..r {
+        let wz = t.origin_z + gz.to_f32() * cell
+        let v_uv = gz.to_f32() * inv_r
+        for gx in 0u32..r {
+            let wx = t.origin_x + gx.to_f32() * cell
+            let u_uv = gx.to_f32() * inv_r
+            let wy = sanitize_height(t.heights[t.idx(gx, gz)])
+            let n = sample_normal(t, wx, wz)
+            vertices.push(make_vertex(wx, wy, wz, n.x, n.y, n.z, u_uv, v_uv))
+        }
+    }
+
+    if r > 1u32 {
+        for gz in 0u32..(r - 1u32) {
+            let row0 = gz * r
+            let row1 = (gz + 1u32) * r
+            for gx in 0u32..(r - 1u32) {
+                let i00 = row0 + gx
+                let i10 = i00 + 1u32
+                let i01 = row1 + gx
+                let i11 = i01 + 1u32
+                // CCW outward winding for +Y up in right-handed coordinates.
+                indices.push(i00)
+                indices.push(i01)
+                indices.push(i11)
+                indices.push(i00)
+                indices.push(i11)
+                indices.push(i10)
+            }
+        }
+    }
+
+    let bounds = blood_assets.compute_bounds(vertices.view_of())
+    blood_assets.MeshData {
+        name: "terrain_chunk",
+        vertices,
+        indices,
+        bounds,
+    }
+}
+
+priv fn to_u8_color(v: f32) -> u8 {
+    std.f32.clamp(v * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+}
+
+/// Bakes a crisp `tex_size × tex_size` RGBA8 biome albedo texture blending grass,
+/// stratified rock, valley sand, and Worley cobblestone road with procedural micro-noise.
+pub fn bake_splat_albedo_rgba(t: TerrainChunk, tex_size: u32) -> Vec<u8> {
+    let ts = clamp_u32(tex_size, 8u32, 1024u32)
+    let out: Vec<u8> = Vec.with_capacity(ts.to_u64() * ts.to_u64() * 4u64)
+    let inv_ts = 1.0f32 / (ts - 1u32).to_f32()
+    let micro_noise = noise.Noise { seed: 7331u32 }
+    let detail_spec = noise.Fractal {
+        basis: .Value,
+        kind: .Fbm,
+        octaves: 3u32,
+        lacunarity: 2.2f32,
+        gain: 0.5f32,
+    }
+
+    for py in 0u32..ts {
+        let v = py.to_f32() * inv_ts
+        let wz = t.origin_z + v * t.world_size
+        for px in 0u32..ts {
+            let u = px.to_f32() * inv_ts
+            let wx = t.origin_x + u * t.world_size
+            let s = sample_splat(t, wx, wz)
+            let h = sample_height(t, wx, wz)
+            let n = sample_normal(t, wx, wz)
+            let slope = std.f32.clamp(1.0f32 - n.y, 0.0f32, 1.0f32)
+
+            let macro_n = micro_noise.fractal2(u * 12.0f32, v * 12.0f32, detail_spec).value
+            let fine_n = noise.periodic_fbm2(u * 24.0f32, v * 24.0f32, 24, 24, 2u32, 0.5f32, 919u32)
+
+            // Grass: lush meadow greens shifted with warm clover/moss variation.
+            let g_var = 0.5f32 + 0.5f32 * macro_n
+            let gr = 0.19f32 + 0.11f32 * g_var + fine_n * 0.05f32
+            let gg = 0.39f32 + 0.15f32 * g_var + fine_n * 0.07f32
+            let gb = 0.14f32 + 0.05f32 * (1.0f32 - g_var) + fine_n * 0.03f32
+
+            // Rock: cool alpine granite with horizontal sedimentary strata.
+            let strata = std.f32.sin(h * 1.45f32 + macro_n * 3.2f32) * 0.5f32 + 0.5f32
+            let rk_tone = 0.34f32 + 0.18f32 * strata + fine_n * 0.06f32
+            let rr = rk_tone * 0.96f32
+            let rg = rk_tone * 0.98f32
+            let rb = rk_tone * 1.04f32
+
+            // Sand: warm riverbank silt with fine pebble grain.
+            let sd_tone = 0.68f32 + 0.10f32 * macro_n + fine_n * 0.06f32
+            let sr = std.f32.clamp(sd_tone * 1.04f32, 0.0f32, 1.0f32)
+            let sg = std.f32.clamp(sd_tone * 0.92f32, 0.0f32, 1.0f32)
+            let sb = std.f32.clamp(sd_tone * 0.68f32, 0.0f32, 1.0f32)
+
+            // Road: cobblestone blocks from periodic Worley cells with dark mortar seams.
+            let cell_hit = noise.periodic_worley2(u * 28.0f32, v * 28.0f32, 28, 28, 0.72f32, 2027u32)
+            let stone_shade = 0.78f32 + 0.34f32 * noise.cell_hash01(cell_hit.cell_id, 0u32)
+            let mortar = std.f32.smoothstep(0.03f32, 0.11f32, cell_hit.edge)
+            let cb_base = (0.18f32 + 0.38f32 * mortar) * stone_shade + fine_n * 0.04f32
+            let cr = cb_base * 1.02f32
+            let cg = cb_base * 0.97f32
+            let cb = cb_base * 0.90f32
+
+            let ao = 1.0f32 - slope * 0.24f32
+            let r_col = (gr * s[0] + rr * s[1] + sr * s[2] + cr * s[3]) * ao
+            let g_col = (gg * s[0] + rg * s[1] + sg * s[2] + cg * s[3]) * ao
+            let b_col = (gb * s[0] + rb * s[1] + sb * s[2] + cb * s[3]) * ao
+
+            out.push(to_u8_color(r_col))
+            out.push(to_u8_color(g_col))
+            out.push(to_u8_color(b_col))
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// Converts a [[TerrainChunk]] into a `blood_physics.HeightfieldData` collider.
+pub fn to_heightfield_data(t: TerrainChunk) -> blood_physics.HeightfieldData {
+    let cell = t.cell_size()
+    let heights_copy = clone_f32_vec(t.heights.view_of())
+    blood_physics.HeightfieldData.from_heights(
+        t.res,
+        t.res,
+        cell,
+        cell,
+        math.Vec3.new(t.origin_x, 0.0f32, t.origin_z),
+        move heights_copy,
+    )
+}

@@ -1,0 +1,594 @@
+/// Zero-allocation flat index-based Behavior Tree with fixed-slot blackboard
+/// and iterative tick execution.
+namespace blood_ai
+
+/// Number of float and bool slots in `BtBlackboard`.
+pub const BT_BB_SLOTS: u64 = 16u64
+
+/// Sentinel node index representing no node or unset root.
+pub const BT_NO_NODE: u32 = 0xffff_ffffu32
+
+/// Pre-allocated node capacity for `BtRunner.new()`.
+pub const BT_DEFAULT_NODE_CAP: u64 = 64u64
+
+/// Guard patrol blackboard bool slot indices.
+pub const BB_BOOL_TARGET_VISIBLE: u32 = 0u32
+pub const BB_BOOL_LOW_HEALTH: u32 = 1u32
+pub const BB_BOOL_IN_ATTACK_RANGE: u32 = 2u32
+
+/// Guard patrol blackboard float slot indices.
+pub const BB_FLOAT_HEALTH: u32 = 0u32
+pub const BB_FLOAT_DIST_TO_TARGET: u32 = 1u32
+pub const BB_FLOAT_ALERT_LEVEL: u32 = 2u32
+pub const BB_FLOAT_PATROL_PROGRESS: u32 = 3u32
+pub const BB_FLOAT_LAST_ACTION: u32 = 4u32
+
+/// Encoded action IDs recorded by guard leaf actions.
+pub const BT_ACTION_NONE: u32 = 0u32
+pub const BT_ACTION_PATROL: u32 = 1u32
+pub const BT_ACTION_CHASE: u32 = 2u32
+pub const BT_ACTION_ATTACK: u32 = 3u32
+pub const BT_ACTION_FLEE: u32 = 4u32
+
+/// Evaluation outcome of a Behavior Tree node tick.
+@derive(Copy, Eq, Show)
+pub enum BtStatus {
+    Success,
+    Failure,
+    Running,
+}
+
+/// Fixed-slot, heap-free Behavior Tree blackboard.
+pub struct BtBlackboard {
+    pub floats: [f32; 16],
+    pub bools: [u8; 16],
+    pub tick_count: u32,
+}
+
+/// Creates a zeroed `BtBlackboard`.
+pub fn BtBlackboard.new() -> BtBlackboard {
+    BtBlackboard {
+        floats: [0.0; 16],
+        bools: [0u8; 16],
+        tick_count: 0u32,
+    }
+}
+
+/// Reads float slot `slot`, returning `0.0` when out of bounds.
+pub fn BtBlackboard.get_float(bb: BtBlackboard, slot: u32) -> f32 {
+    let i = slot.to_u64()
+    if i < BT_BB_SLOTS { bb.floats[i] } else { 0.0 }
+}
+
+/// Writes float slot `slot`, ignoring out-of-bounds indices.
+pub fn BtBlackboard.set_float(mut bb: BtBlackboard, slot: u32, val: f32) {
+    let i = slot.to_u64()
+    if i < BT_BB_SLOTS && std.f32.is_finite(val) {
+        bb.floats[i] = val
+    }
+}
+
+/// Reads bool slot `slot`, returning `false` when out of bounds.
+pub fn BtBlackboard.get_bool(bb: BtBlackboard, slot: u32) -> bool {
+    let i = slot.to_u64()
+    i < BT_BB_SLOTS && bb.bools[i] != 0u8
+}
+
+/// Writes bool slot `slot`, ignoring out-of-bounds indices.
+pub fn BtBlackboard.set_bool(mut bb: BtBlackboard, slot: u32, val: bool) {
+    let i = slot.to_u64()
+    if i < BT_BB_SLOTS {
+        bb.bools[i] = if val { 1u8 } else { 0u8 }
+    }
+}
+
+/// Node opcode inside a flat index-based `BehaviorTree`.
+@derive(Copy, Eq, Show)
+pub enum BtNodeKind {
+    Sequence,
+    Selector,
+    Parallel,
+    Inverter,
+    Repeater,
+    Wait,
+    CheckBool,
+    CheckFloatGt,
+    SetBool,
+    SetFloat,
+    ActionPatrol,
+    ActionChase,
+    ActionAttack,
+    ActionFlee,
+}
+
+/// Flat Behavior Tree node referencing children through `BehaviorTree.children`.
+@derive(Copy)
+pub struct BtNode {
+    pub kind: BtNodeKind,
+    pub slot: u32,
+    pub param: f32,
+    pub count: u32,
+    pub first_child: u32,
+    pub child_count: u32,
+}
+
+/// Flat index-based Behavior Tree graph.
+pub struct BehaviorTree {
+    pub nodes: Vec<BtNode>,
+    pub children: Vec<u32>,
+    pub root: u32,
+}
+
+/// Creates an empty `BehaviorTree`.
+pub fn BehaviorTree.new() -> BehaviorTree {
+    BehaviorTree {
+        nodes: Vec.with_capacity(16u64),
+        children: Vec.with_capacity(32u64),
+        root: BT_NO_NODE,
+    }
+}
+
+/// Appends a leaf node and returns its node index.
+pub fn BehaviorTree.add_leaf(
+    mut tree: BehaviorTree,
+    kind: BtNodeKind,
+    slot: u32,
+    param: f32,
+    count: u32,
+) -> u32 {
+    let idx = tree.nodes.len().to_u32()
+    tree.nodes.push(BtNode {
+        kind,
+        slot,
+        param,
+        count,
+        first_child: 0u32,
+        child_count: 0u32,
+    })
+    idx
+}
+
+/// Appends a single-child decorator node and returns its node index.
+pub fn BehaviorTree.add_decorator(
+    mut tree: BehaviorTree,
+    kind: BtNodeKind,
+    child: u32,
+    count: u32,
+) -> u32 {
+    let first = tree.children.len().to_u32()
+    tree.children.push(child)
+    let idx = tree.nodes.len().to_u32()
+    tree.nodes.push(BtNode {
+        kind,
+        slot: 0u32,
+        param: 0.0,
+        count,
+        first_child: first,
+        child_count: 1u32,
+    })
+    idx
+}
+
+/// Appends a composite node (`Sequence`, `Selector`, or `Parallel`) referencing `child_ids`.
+/// For `Parallel`, `count == 0` requires all children to succeed; `count >= 1` requires `count`.
+pub fn BehaviorTree.add_composite(
+    mut tree: BehaviorTree,
+    kind: BtNodeKind,
+    child_ids: [u32],
+    count: u32,
+) -> u32 {
+    let first = tree.children.len().to_u32()
+    for i in 0u64..child_ids.len() {
+        tree.children.push(child_ids[i])
+    }
+    let idx = tree.nodes.len().to_u32()
+    tree.nodes.push(BtNode {
+        kind,
+        slot: 0u32,
+        param: 0.0,
+        count,
+        first_child: first,
+        child_count: child_ids.len().to_u32(),
+    })
+    idx
+}
+
+/// Sets the tree root node index.
+pub fn BehaviorTree.set_root(mut tree: BehaviorTree, root: u32) {
+    tree.root = root
+}
+
+/// Returns the total number of nodes in `tree`.
+pub fn BehaviorTree.node_count(tree: BehaviorTree) -> u64 {
+    tree.nodes.len()
+}
+
+/// Stateful, zero-allocation iterative runner for `BehaviorTree`.
+pub struct BtRunner {
+    pub ticks: u32,
+    pub last_action: u32,
+    priv timers: Vec<f32>,
+    priv repeat_counts: Vec<u32>,
+    priv stack_node: Vec<u32>,
+    priv stack_child: Vec<u32>,
+    priv stack_succ: Vec<u32>,
+    priv stack_fail: Vec<u32>,
+    priv stack_run: Vec<u32>,
+}
+
+/// Creates a `BtRunner` with default pre-allocated storage for `64` nodes.
+pub fn BtRunner.new() -> BtRunner {
+    BtRunner.with_capacity(BT_DEFAULT_NODE_CAP)
+}
+
+/// Creates a `BtRunner` pre-allocated for at least `node_cap` nodes.
+pub fn BtRunner.with_capacity(node_cap: u64) -> BtRunner {
+    let cap = if node_cap > BT_DEFAULT_NODE_CAP { node_cap } else { BT_DEFAULT_NODE_CAP }
+    BtRunner {
+        ticks: 0u32,
+        last_action: BT_ACTION_NONE,
+        timers: Vec.filled<f32>(cap, 0.0),
+        repeat_counts: Vec.filled<u32>(cap, 0u32),
+        stack_node: Vec.filled<u32>(cap, BT_NO_NODE),
+        stack_child: Vec.filled<u32>(cap, 0u32),
+        stack_succ: Vec.filled<u32>(cap, 0u32),
+        stack_fail: Vec.filled<u32>(cap, 0u32),
+        stack_run: Vec.filled<u32>(cap, 0u32),
+    }
+}
+
+/// Clears all node timers and repeat counters without reallocating.
+pub fn BtRunner.reset(mut runner: BtRunner) {
+    for i in 0u64..runner.timers.len() {
+        runner.timers[i] = 0.0
+    }
+    for i in 0u64..runner.repeat_counts.len() {
+        runner.repeat_counts[i] = 0u32
+    }
+    runner.last_action = BT_ACTION_NONE
+}
+
+priv fn eval_leaf(
+    mut runner: BtRunner,
+    node: BtNode,
+    node_idx: u64,
+    mut bb: BtBlackboard,
+    dt: f32,
+) -> BtStatus {
+    match (node.kind) {
+        .Wait => {
+            if node_idx >= runner.timers.len() {
+                return .Failure
+            }
+            let elapsed = runner.timers[node_idx] + dt
+            if elapsed >= node.param {
+                runner.timers[node_idx] = 0.0
+                .Success
+            } else {
+                runner.timers[node_idx] = elapsed
+                .Running
+            }
+        }
+        .CheckBool => if bb.get_bool(node.slot) { .Success } else { .Failure }
+        .CheckFloatGt => if bb.get_float(node.slot) > node.param { .Success } else { .Failure }
+        .SetBool => {
+            bb.set_bool(node.slot, node.count != 0u32)
+            .Success
+        }
+        .SetFloat => {
+            bb.set_float(node.slot, node.param)
+            .Success
+        }
+        .ActionPatrol => {
+            let p = bb.get_float(BB_FLOAT_PATROL_PROGRESS) + dt
+            bb.set_float(BB_FLOAT_PATROL_PROGRESS, p)
+            bb.set_float(BB_FLOAT_LAST_ACTION, BT_ACTION_PATROL.to_f32())
+            runner.last_action = BT_ACTION_PATROL
+            .Success
+        }
+        .ActionChase => {
+            bb.set_float(BB_FLOAT_LAST_ACTION, BT_ACTION_CHASE.to_f32())
+            runner.last_action = BT_ACTION_CHASE
+            .Success
+        }
+        .ActionAttack => {
+            bb.set_float(BB_FLOAT_LAST_ACTION, BT_ACTION_ATTACK.to_f32())
+            runner.last_action = BT_ACTION_ATTACK
+            .Success
+        }
+        .ActionFlee => {
+            bb.set_float(BB_FLOAT_LAST_ACTION, BT_ACTION_FLEE.to_f32())
+            runner.last_action = BT_ACTION_FLEE
+            .Success
+        }
+        _ => .Failure,
+    }
+}
+
+priv fn is_leaf_kind(kind: BtNodeKind) -> bool {
+    match (kind) {
+        .Sequence | .Selector | .Parallel | .Inverter | .Repeater => false,
+        _ => true,
+    }
+}
+
+/// Evaluates `tree` from `tree.root` iteratively using pre-allocated stack storage with
+/// zero heap allocations. Increments both `runner.ticks` and `bb.tick_count`.
+pub fn BtRunner.tick(
+    mut runner: BtRunner,
+    tree: BehaviorTree,
+    mut bb: BtBlackboard,
+    dt: f32,
+) -> BtStatus {
+    let safe_dt = if std.f32.is_finite(dt) && dt >= 0.0 { dt } else { 0.0 }
+    runner.ticks = runner.ticks + 1u32
+    bb.tick_count = bb.tick_count + 1u32
+
+    let node_len = tree.nodes.len()
+    let child_len = tree.children.len()
+    let stack_cap = runner.stack_node.len()
+    if tree.root == BT_NO_NODE || tree.root.to_u64() >= node_len || stack_cap == 0u64 {
+        return .Failure
+    }
+
+    let sp = 1u64
+    runner.stack_node[0u64] = tree.root
+    runner.stack_child[0u64] = 0u32
+    runner.stack_succ[0u64] = 0u32
+    runner.stack_fail[0u64] = 0u32
+    runner.stack_run[0u64] = 0u32
+
+    let has_child_res = false
+    let child_res = BtStatus.Failure
+    let root_res = BtStatus.Failure
+    let max_iters = node_len * 8u64 + 16u64
+    let iters = 0u64
+
+    while sp > 0u64 && iters < max_iters {
+        iters = iters + 1u64
+        let top = sp - 1u64
+        let nid = runner.stack_node[top].to_u64()
+        if nid >= node_len {
+            child_res = .Failure
+            has_child_res = true
+            sp = sp - 1u64
+            continue
+        }
+        let node = tree.nodes[nid]
+
+        if !has_child_res && is_leaf_kind(node.kind) {
+            child_res = eval_leaf(mut runner, node, nid, mut bb, safe_dt)
+            has_child_res = true
+            sp = sp - 1u64
+            continue
+        }
+
+        match (node.kind) {
+            .Sequence => {
+                if has_child_res {
+                    has_child_res = false
+                    if child_res is .Failure || child_res is .Running {
+                        sp = sp - 1u64
+                        has_child_res = true
+                        continue
+                    }
+                    runner.stack_child[top] = runner.stack_child[top] + 1u32
+                }
+                let ci = runner.stack_child[top]
+                if ci >= node.child_count {
+                    child_res = .Success
+                    has_child_res = true
+                    sp = sp - 1u64
+                } else {
+                    let c_pos = node.first_child.to_u64() + ci.to_u64()
+                    if c_pos >= child_len || sp >= stack_cap {
+                        child_res = .Failure
+                        has_child_res = true
+                        sp = sp - 1u64
+                    } else {
+                        runner.stack_node[sp] = tree.children[c_pos]
+                        runner.stack_child[sp] = 0u32
+                        runner.stack_succ[sp] = 0u32
+                        runner.stack_fail[sp] = 0u32
+                        runner.stack_run[sp] = 0u32
+                        sp = sp + 1u64
+                    }
+                }
+            }
+            .Selector => {
+                if has_child_res {
+                    has_child_res = false
+                    if child_res is .Success || child_res is .Running {
+                        sp = sp - 1u64
+                        has_child_res = true
+                        continue
+                    }
+                    runner.stack_child[top] = runner.stack_child[top] + 1u32
+                }
+                let ci = runner.stack_child[top]
+                if ci >= node.child_count {
+                    child_res = .Failure
+                    has_child_res = true
+                    sp = sp - 1u64
+                } else {
+                    let c_pos = node.first_child.to_u64() + ci.to_u64()
+                    if c_pos >= child_len || sp >= stack_cap {
+                        child_res = .Failure
+                        has_child_res = true
+                        sp = sp - 1u64
+                    } else {
+                        runner.stack_node[sp] = tree.children[c_pos]
+                        runner.stack_child[sp] = 0u32
+                        runner.stack_succ[sp] = 0u32
+                        runner.stack_fail[sp] = 0u32
+                        runner.stack_run[sp] = 0u32
+                        sp = sp + 1u64
+                    }
+                }
+            }
+            .Parallel => {
+                if has_child_res {
+                    has_child_res = false
+                    match (child_res) {
+                        .Success => runner.stack_succ[top] = runner.stack_succ[top] + 1u32,
+                        .Failure => runner.stack_fail[top] = runner.stack_fail[top] + 1u32,
+                        .Running => runner.stack_run[top] = runner.stack_run[top] + 1u32,
+                    }
+                    runner.stack_child[top] = runner.stack_child[top] + 1u32
+                }
+                let ci = runner.stack_child[top]
+                if ci >= node.child_count {
+                    let req = if node.count == 0u32 || node.count > node.child_count {
+                        node.child_count
+                    } else {
+                        node.count
+                    }
+                    let succ = runner.stack_succ[top]
+                    let fail = runner.stack_fail[top]
+                    if node.child_count == 0u32 || succ >= req {
+                        child_res = .Success
+                    } else if fail > node.child_count - req {
+                        child_res = .Failure
+                    } else {
+                        child_res = .Running
+                    }
+                    has_child_res = true
+                    sp = sp - 1u64
+                } else {
+                    let c_pos = node.first_child.to_u64() + ci.to_u64()
+                    if c_pos >= child_len || sp >= stack_cap {
+                        child_res = .Failure
+                        has_child_res = true
+                        sp = sp - 1u64
+                    } else {
+                        runner.stack_node[sp] = tree.children[c_pos]
+                        runner.stack_child[sp] = 0u32
+                        runner.stack_succ[sp] = 0u32
+                        runner.stack_fail[sp] = 0u32
+                        runner.stack_run[sp] = 0u32
+                        sp = sp + 1u64
+                    }
+                }
+            }
+            .Inverter => {
+                if has_child_res {
+                    child_res = match (child_res) {
+                        .Success => .Failure,
+                        .Failure => .Success,
+                        .Running => .Running,
+                    }
+                    sp = sp - 1u64
+                    continue
+                }
+                if node.child_count == 0u32 || node.first_child.to_u64() >= child_len || sp >= stack_cap {
+                    child_res = .Failure
+                    has_child_res = true
+                    sp = sp - 1u64
+                } else {
+                    runner.stack_node[sp] = tree.children[node.first_child.to_u64()]
+                    runner.stack_child[sp] = 0u32
+                    runner.stack_succ[sp] = 0u32
+                    runner.stack_fail[sp] = 0u32
+                    runner.stack_run[sp] = 0u32
+                    sp = sp + 1u64
+                }
+            }
+            .Repeater => {
+                if has_child_res {
+                    if nid >= runner.repeat_counts.len() {
+                        child_res = .Failure
+                        sp = sp - 1u64
+                        continue
+                    }
+                    child_res = match (child_res) {
+                        .Running => .Running,
+                        .Failure => {
+                            runner.repeat_counts[nid] = 0u32
+                            .Failure
+                        }
+                        .Success => {
+                            if node.count == 0u32 {
+                                .Running
+                            } else {
+                                let done = runner.repeat_counts[nid] + 1u32
+                                if done >= node.count {
+                                    runner.repeat_counts[nid] = 0u32
+                                    .Success
+                                } else {
+                                    runner.repeat_counts[nid] = done
+                                    .Running
+                                }
+                            }
+                        }
+                    }
+                    sp = sp - 1u64
+                    continue
+                }
+                if node.child_count == 0u32 || node.first_child.to_u64() >= child_len || sp >= stack_cap {
+                    child_res = .Failure
+                    has_child_res = true
+                    sp = sp - 1u64
+                } else {
+                    runner.stack_node[sp] = tree.children[node.first_child.to_u64()]
+                    runner.stack_child[sp] = 0u32
+                    runner.stack_succ[sp] = 0u32
+                    runner.stack_fail[sp] = 0u32
+                    runner.stack_run[sp] = 0u32
+                    sp = sp + 1u64
+                }
+            }
+            _ => {
+                child_res = .Failure
+                has_child_res = true
+                sp = sp - 1u64
+            }
+        }
+    }
+
+    if has_child_res {
+        root_res = child_res
+    }
+    root_res
+}
+
+/// Builds the showcase reactive guard patrol Behavior Tree:
+/// 1. `LowHealth` -> `Flee`
+/// 2. `TargetVisible && InAttackRange` -> `Attack`
+/// 3. `TargetVisible` -> `Chase`
+/// 4. `!TargetVisible` -> clear alert level & `Patrol`
+pub fn build_guard_patrol_bt() -> BehaviorTree {
+    let t = BehaviorTree.new()
+
+    // Branch 1: LowHealth -> Flee
+    let chk_low = t.add_leaf(.CheckBool, BB_BOOL_LOW_HEALTH, 0.0, 0u32)
+    let act_flee = t.add_leaf(.ActionFlee, 0u32, 0.0, 0u32)
+    let seq_flee_children: [u32; 2] = [chk_low, act_flee]
+    let seq_flee = t.add_composite(.Sequence, seq_flee_children, 0u32)
+
+    // Branch 2: TargetVisible && InAttackRange -> Attack
+    let chk_vis_atk = t.add_leaf(.CheckBool, BB_BOOL_TARGET_VISIBLE, 0.0, 0u32)
+    let chk_range = t.add_leaf(.CheckBool, BB_BOOL_IN_ATTACK_RANGE, 0.0, 0u32)
+    let act_atk = t.add_leaf(.ActionAttack, 0u32, 0.0, 0u32)
+    let seq_atk_children: [u32; 3] = [chk_vis_atk, chk_range, act_atk]
+    let seq_atk = t.add_composite(.Sequence, seq_atk_children, 0u32)
+
+    // Branch 3: TargetVisible -> Raise alert & Chase
+    let chk_vis_chase = t.add_leaf(.CheckBool, BB_BOOL_TARGET_VISIBLE, 0.0, 0u32)
+    let set_alert = t.add_leaf(.SetFloat, BB_FLOAT_ALERT_LEVEL, 1.0, 0u32)
+    let act_chase = t.add_leaf(.ActionChase, 0u32, 0.0, 0u32)
+    let seq_chase_children: [u32; 3] = [chk_vis_chase, set_alert, act_chase]
+    let seq_chase = t.add_composite(.Sequence, seq_chase_children, 0u32)
+
+    // Branch 4: !TargetVisible -> Clear alert & Patrol
+    let chk_vis_pat = t.add_leaf(.CheckBool, BB_BOOL_TARGET_VISIBLE, 0.0, 0u32)
+    let inv_vis = t.add_decorator(.Inverter, chk_vis_pat, 0u32)
+    let clr_alert = t.add_leaf(.SetFloat, BB_FLOAT_ALERT_LEVEL, 0.0, 0u32)
+    let act_patrol = t.add_leaf(.ActionPatrol, 0u32, 0.0, 0u32)
+    let seq_pat_children: [u32; 3] = [inv_vis, clr_alert, act_patrol]
+    let seq_pat = t.add_composite(.Sequence, seq_pat_children, 0u32)
+
+    let root_children: [u32; 4] = [seq_flee, seq_atk, seq_chase, seq_pat]
+    let root = t.add_composite(.Selector, root_children, 0u32)
+    t.set_root(root)
+    t
+}

@@ -219,6 +219,64 @@ _Static_assert(offsetof(Light2DInstance, b) == 24, "Light2DInstance.b: offset");
 _Static_assert(offsetof(Light2DInstance, intensity) == 28, "Light2DInstance.intensity: offset");
 _Static_assert(offsetof(Light2DInstance, kind) == 32, "Light2DInstance.kind: offset");
 
+typedef struct ParticleInstance {
+    float px;
+    float py;
+    float pz;
+    float size;
+    float vx;
+    float vy;
+    float vz;
+    float age_norm;
+    float r;
+    float g;
+    float b;
+    float a;
+} ParticleInstance;
+_Static_assert(sizeof(ParticleInstance) == 48, "ParticleInstance: size");
+_Static_assert(_Alignof(ParticleInstance) == 4, "ParticleInstance: align");
+_Static_assert(offsetof(ParticleInstance, px) == 0, "ParticleInstance.px: offset");
+_Static_assert(offsetof(ParticleInstance, py) == 4, "ParticleInstance.py: offset");
+_Static_assert(offsetof(ParticleInstance, pz) == 8, "ParticleInstance.pz: offset");
+_Static_assert(offsetof(ParticleInstance, size) == 12, "ParticleInstance.size: offset");
+_Static_assert(offsetof(ParticleInstance, vx) == 16, "ParticleInstance.vx: offset");
+_Static_assert(offsetof(ParticleInstance, vy) == 20, "ParticleInstance.vy: offset");
+_Static_assert(offsetof(ParticleInstance, vz) == 24, "ParticleInstance.vz: offset");
+_Static_assert(offsetof(ParticleInstance, age_norm) == 28, "ParticleInstance.age_norm: offset");
+_Static_assert(offsetof(ParticleInstance, r) == 32, "ParticleInstance.r: offset");
+_Static_assert(offsetof(ParticleInstance, g) == 36, "ParticleInstance.g: offset");
+_Static_assert(offsetof(ParticleInstance, b) == 40, "ParticleInstance.b: offset");
+_Static_assert(offsetof(ParticleInstance, a) == 44, "ParticleInstance.a: offset");
+
+typedef struct DebugLine3D {
+    float x0;
+    float y0;
+    float z0;
+    float width;
+    float x1;
+    float y1;
+    float z1;
+    uint32_t flags;
+    float r;
+    float g;
+    float b;
+    float a;
+} DebugLine3D;
+_Static_assert(sizeof(DebugLine3D) == 48, "DebugLine3D: size");
+_Static_assert(_Alignof(DebugLine3D) == 4, "DebugLine3D: align");
+_Static_assert(offsetof(DebugLine3D, x0) == 0, "DebugLine3D.x0: offset");
+_Static_assert(offsetof(DebugLine3D, y0) == 4, "DebugLine3D.y0: offset");
+_Static_assert(offsetof(DebugLine3D, z0) == 8, "DebugLine3D.z0: offset");
+_Static_assert(offsetof(DebugLine3D, width) == 12, "DebugLine3D.width: offset");
+_Static_assert(offsetof(DebugLine3D, x1) == 16, "DebugLine3D.x1: offset");
+_Static_assert(offsetof(DebugLine3D, y1) == 20, "DebugLine3D.y1: offset");
+_Static_assert(offsetof(DebugLine3D, z1) == 24, "DebugLine3D.z1: offset");
+_Static_assert(offsetof(DebugLine3D, flags) == 28, "DebugLine3D.flags: offset");
+_Static_assert(offsetof(DebugLine3D, r) == 32, "DebugLine3D.r: offset");
+_Static_assert(offsetof(DebugLine3D, g) == 36, "DebugLine3D.g: offset");
+_Static_assert(offsetof(DebugLine3D, b) == 40, "DebugLine3D.b: offset");
+_Static_assert(offsetof(DebugLine3D, a) == 44, "DebugLine3D.a: offset");
+
 typedef struct InputSnapshot {
     uint8_t should_close;
     uint8_t key_esc;
@@ -552,6 +610,90 @@ _Static_assert(offsetof(ScriptStudioState, act_lua_reload) == 61, "ScriptStudioS
 _Static_assert(offsetof(ScriptStudioState, act_plugin_reload) == 62, "ScriptStudioState.act_plugin_reload: offset");
 _Static_assert(offsetof(ScriptStudioState, hud_overlay_mode) == 63, "ScriptStudioState.hud_overlay_mode: offset");
 
+typedef struct UiQuad2D {
+    float x;
+    float y;
+    float w;
+    float h;
+    float r;
+    float g;
+    float b;
+    float a;
+    float border_px;
+    uint32_t kind;
+    uint8_t label[24];
+} UiQuad2D;
+_Static_assert(sizeof(UiQuad2D) == 64, "UiQuad2D: size");
+_Static_assert(_Alignof(UiQuad2D) == 4, "UiQuad2D: align");
+_Static_assert(offsetof(UiQuad2D, x) == 0, "UiQuad2D.x: offset");
+_Static_assert(offsetof(UiQuad2D, y) == 4, "UiQuad2D.y: offset");
+_Static_assert(offsetof(UiQuad2D, w) == 8, "UiQuad2D.w: offset");
+_Static_assert(offsetof(UiQuad2D, h) == 12, "UiQuad2D.h: offset");
+_Static_assert(offsetof(UiQuad2D, r) == 16, "UiQuad2D.r: offset");
+_Static_assert(offsetof(UiQuad2D, g) == 20, "UiQuad2D.g: offset");
+_Static_assert(offsetof(UiQuad2D, b) == 24, "UiQuad2D.b: offset");
+_Static_assert(offsetof(UiQuad2D, a) == 28, "UiQuad2D.a: offset");
+_Static_assert(offsetof(UiQuad2D, border_px) == 32, "UiQuad2D.border_px: offset");
+_Static_assert(offsetof(UiQuad2D, kind) == 36, "UiQuad2D.kind: offset");
+_Static_assert(offsetof(UiQuad2D, label) == 40, "UiQuad2D.label: offset");
+
+typedef struct WorldStudioState {
+    uint32_t terrain_res;
+    uint32_t erosion_iters;
+    uint32_t voxel_tris;
+    uint32_t foliage_count;
+    uint32_t loaded_cells;
+    uint32_t total_cells;
+    uint32_t active_particles;
+    uint32_t particle_emitters;
+    uint32_t nav_walkable_cells;
+    uint32_t nav_path_points;
+    uint32_t crowd_agents;
+    uint32_t ai_bt_ticks;
+    uint32_t ui_node_count;
+    uint32_t input_action_count;
+    uint32_t input_conflict_count;
+    uint32_t spline_points;
+    uint8_t world_mode;
+    uint8_t show_navmesh;
+    uint8_t show_game_ui;
+    uint8_t show_particles;
+    uint8_t brush_mode;
+    uint8_t act_erode;
+    uint8_t act_bake_nav;
+    uint8_t act_rebind_demo;
+    float brush_radius;
+    float wind_strength;
+} WorldStudioState;
+_Static_assert(sizeof(WorldStudioState) == 80, "WorldStudioState: size");
+_Static_assert(_Alignof(WorldStudioState) == 4, "WorldStudioState: align");
+_Static_assert(offsetof(WorldStudioState, terrain_res) == 0, "WorldStudioState.terrain_res: offset");
+_Static_assert(offsetof(WorldStudioState, erosion_iters) == 4, "WorldStudioState.erosion_iters: offset");
+_Static_assert(offsetof(WorldStudioState, voxel_tris) == 8, "WorldStudioState.voxel_tris: offset");
+_Static_assert(offsetof(WorldStudioState, foliage_count) == 12, "WorldStudioState.foliage_count: offset");
+_Static_assert(offsetof(WorldStudioState, loaded_cells) == 16, "WorldStudioState.loaded_cells: offset");
+_Static_assert(offsetof(WorldStudioState, total_cells) == 20, "WorldStudioState.total_cells: offset");
+_Static_assert(offsetof(WorldStudioState, active_particles) == 24, "WorldStudioState.active_particles: offset");
+_Static_assert(offsetof(WorldStudioState, particle_emitters) == 28, "WorldStudioState.particle_emitters: offset");
+_Static_assert(offsetof(WorldStudioState, nav_walkable_cells) == 32, "WorldStudioState.nav_walkable_cells: offset");
+_Static_assert(offsetof(WorldStudioState, nav_path_points) == 36, "WorldStudioState.nav_path_points: offset");
+_Static_assert(offsetof(WorldStudioState, crowd_agents) == 40, "WorldStudioState.crowd_agents: offset");
+_Static_assert(offsetof(WorldStudioState, ai_bt_ticks) == 44, "WorldStudioState.ai_bt_ticks: offset");
+_Static_assert(offsetof(WorldStudioState, ui_node_count) == 48, "WorldStudioState.ui_node_count: offset");
+_Static_assert(offsetof(WorldStudioState, input_action_count) == 52, "WorldStudioState.input_action_count: offset");
+_Static_assert(offsetof(WorldStudioState, input_conflict_count) == 56, "WorldStudioState.input_conflict_count: offset");
+_Static_assert(offsetof(WorldStudioState, spline_points) == 60, "WorldStudioState.spline_points: offset");
+_Static_assert(offsetof(WorldStudioState, world_mode) == 64, "WorldStudioState.world_mode: offset");
+_Static_assert(offsetof(WorldStudioState, show_navmesh) == 65, "WorldStudioState.show_navmesh: offset");
+_Static_assert(offsetof(WorldStudioState, show_game_ui) == 66, "WorldStudioState.show_game_ui: offset");
+_Static_assert(offsetof(WorldStudioState, show_particles) == 67, "WorldStudioState.show_particles: offset");
+_Static_assert(offsetof(WorldStudioState, brush_mode) == 68, "WorldStudioState.brush_mode: offset");
+_Static_assert(offsetof(WorldStudioState, act_erode) == 69, "WorldStudioState.act_erode: offset");
+_Static_assert(offsetof(WorldStudioState, act_bake_nav) == 70, "WorldStudioState.act_bake_nav: offset");
+_Static_assert(offsetof(WorldStudioState, act_rebind_demo) == 71, "WorldStudioState.act_rebind_demo: offset");
+_Static_assert(offsetof(WorldStudioState, brush_radius) == 72, "WorldStudioState.brush_radius: offset");
+_Static_assert(offsetof(WorldStudioState, wind_strength) == 76, "WorldStudioState.wind_strength: offset");
+
 // Native backend entry points implemented by d3d12_backend.cpp and linux_backend.cpp.
 #ifdef __cplusplus
 extern "C" {
@@ -574,6 +716,7 @@ int32_t plugin_step(int32_t handle, float dt, uint32_t entity_count, float* out_
 int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, uint32_t* out_written);
 int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len);
 void plugin_unload(int32_t handle);
+void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);
 
 #ifdef __cplusplus
 }

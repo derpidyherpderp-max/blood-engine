@@ -1,0 +1,789 @@
+/// Heightfield-baked NavMesh backed by `graph.CsrDiGraph<(), u64>`, with 8-neighbor
+/// millimeter edge weights, admissible Euclidean A* search, 2D line-of-sight string-pulling
+/// (funnel smoothing), and capped `blood_abi.DebugLine3D` overlay extraction.
+namespace blood_ai
+
+/// Sentinel node index stored in `NavMesh.cell_to_node` for unwalkable grid cells.
+pub const INVALID_NODE: u32 = 0xffff_ffffu32
+
+/// Heightfield bake parameters controlling walkability classification and obstacle dilation.
+@derive(Copy)
+pub struct NavBakeConfig {
+    pub max_slope_deg: f32,
+    pub max_step_height: f32,
+    pub obstacle_margin: u32,
+    pub min_height: f32,
+    pub max_height: f32,
+}
+
+/// Returns default walkability thresholds suitable for gentle-to-moderate terrain.
+pub fn NavBakeConfig.default() -> NavBakeConfig {
+    NavBakeConfig {
+        max_slope_deg: 38.0,
+        max_step_height: 0.75,
+        obstacle_margin: 0u32,
+        min_height: -100.0,
+        max_height: 100.0,
+    }
+}
+
+/// Baked grid navigation mesh paired with a compact CSR directed graph for A* queries.
+pub struct NavMesh {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_size: f32,
+    pub origin_x: f32,
+    pub origin_z: f32,
+    pub max_step_height: f32,
+    pub heights: Vec<f32>,
+    pub walkable: Vec<u8>,
+    pub cell_to_node: Vec<u32>,
+    pub node_to_cell: Vec<u32>,
+    pub walkable_count: u32,
+    pub graph: graph.CsrDiGraph<(), u64>,
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn deg_to_rad_f32(deg: f32) -> f32 {
+    deg * 0.017453292519943295
+}
+
+priv fn cell_idx(col: u32, row: u32, cols: u32) -> u64 {
+    row.to_u64() * cols.to_u64() + col.to_u64()
+}
+
+priv fn cell_height(heights: [f32], cols: u32, col: u32, row: u32) -> f32 {
+    let idx = cell_idx(col, row, cols)
+    if idx < heights.len() {
+        heights[idx]
+    } else {
+        0.0
+    }
+}
+
+priv fn cell_world_x_raw(origin_x: f32, cell_size: f32, col: u32) -> f32 {
+    origin_x + col.to_f32() * cell_size
+}
+
+priv fn cell_world_z_raw(origin_z: f32, cell_size: f32, row: u32) -> f32 {
+    origin_z + row.to_f32() * cell_size
+}
+
+priv fn empty_csr() -> graph.CsrDiGraph<(), u64> {
+    let g: graph.DiGraph<(), u64> = graph.DiGraph.with_capacity<(), u64>(0u64, 0u64)
+    g.to_csr()
+}
+
+priv fn build_csr_safe(node_count: u64, edges: [(graph.NodeId, graph.NodeId, u64)]) -> graph.CsrDiGraph<(), u64> {
+    try {
+        graph.CsrDiGraph.from_weighted_edges<u64>(node_count, edges)?
+    } catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded {}
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow {} => empty_csr()
+    }
+}
+
+/// Bilinearly samples heightfield `(wx, wz)` where cell `(col, row)` sits at
+/// `(origin_x + col * cell_size, origin_z + row * cell_size)`. Returns `0.0` for empty
+/// or invalid grids and clamps outside queries to the terrain border.
+pub fn sample_terrain_height(
+    heights: [f32],
+    cols: u32,
+    rows: u32,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+    wx: f32,
+    wz: f32,
+) -> f32 {
+    let need = cols.to_u64() * rows.to_u64()
+    if cols == 0u32 || rows == 0u32 || heights.len() < need {
+        return 0.0
+    }
+    if !std.f32.is_finite(cell_size) || cell_size <= 0.0001 {
+        return 0.0
+    }
+    if !std.f32.is_finite(origin_x) || !std.f32.is_finite(origin_z) {
+        return 0.0
+    }
+    if cols == 1u32 && rows == 1u32 {
+        let h0 = heights[0u64]
+        return if std.f32.is_finite(h0) { h0 } else { 0.0 }
+    }
+    let max_x = (cols - 1u32).to_f32()
+    let max_z = (rows - 1u32).to_f32()
+    let gx = clamp_f32((wx - origin_x) / cell_size, 0.0, max_x)
+    let gz = clamp_f32((wz - origin_z) / cell_size, 0.0, max_z)
+
+    let x0_f = std.f32.floor(gx)
+    let z0_f = std.f32.floor(gz)
+    let x0 = x0_f.to_u32()
+    let z0 = z0_f.to_u32()
+    let x1 = if x0 + 1u32 < cols { x0 + 1u32 } else { x0 }
+    let z1 = if z0 + 1u32 < rows { z0 + 1u32 } else { z0 }
+    let tx = gx - x0_f
+    let tz = gz - z0_f
+
+    let h00 = heights[cell_idx(x0, z0, cols)]
+    let h10 = heights[cell_idx(x1, z0, cols)]
+    let h01 = heights[cell_idx(x0, z1, cols)]
+    let h11 = heights[cell_idx(x1, z1, cols)]
+    if !std.f32.is_finite(h00) || !std.f32.is_finite(h10) || !std.f32.is_finite(h01) || !std.f32.is_finite(h11) {
+        return 0.0
+    }
+    let h0 = h00 + (h10 - h00) * tx
+    let h1 = h01 + (h11 - h01) * tx
+    h0 + (h1 - h0) * tz
+}
+
+/// Samples terrain height directly on a baked `NavMesh`.
+pub fn NavMesh.sample_height(nav: NavMesh, wx: f32, wz: f32) -> f32 {
+    sample_terrain_height(nav.heights.view_of(), nav.cols, nav.rows, nav.cell_size, nav.origin_x, nav.origin_z, wx, wz)
+}
+
+/// Returns the world X coordinate of grid column `col`.
+pub fn NavMesh.cell_x(nav: NavMesh, col: u32) -> f32 {
+    cell_world_x_raw(nav.origin_x, nav.cell_size, col)
+}
+
+/// Returns the world Z coordinate of grid row `row`.
+pub fn NavMesh.cell_z(nav: NavMesh, row: u32) -> f32 {
+    cell_world_z_raw(nav.origin_z, nav.cell_size, row)
+}
+
+/// Returns whether `(col, row)` is inside bounds and marked walkable.
+pub fn NavMesh.is_walkable(nav: NavMesh, col: u32, row: u32) -> bool {
+    if col >= nav.cols || row >= nav.rows {
+        return false
+    }
+    let idx = cell_idx(col, row, nav.cols)
+    idx < nav.walkable.len() && nav.walkable[idx] != 0u8
+}
+
+priv fn bake_empty(cell_size: f32, origin_x: f32, origin_z: f32, max_step: f32) -> NavMesh {
+    NavMesh {
+        cols: 0u32,
+        rows: 0u32,
+        cell_size,
+        origin_x,
+        origin_z,
+        max_step_height: max_step,
+        heights: [],
+        walkable: [],
+        cell_to_node: [],
+        node_to_cell: [],
+        walkable_count: 0u32,
+        graph: empty_csr(),
+    }
+}
+
+priv fn dilate_obstacles(base: [u8], cols: u32, rows: u32, margin: u32) -> Vec<u8> {
+    let total = cols.to_u64() * rows.to_u64()
+    let cur = Vec.with_capacity<u8>(total)
+    for i in 0u64..total {
+        cur.push(base[i])
+    }
+    if margin == 0u32 {
+        return cur
+    }
+    let next = Vec.filled<u8>(total, 1u8)
+    for _step in 0u32..margin {
+        let changed = false
+        for r in 0u32..rows {
+            let r0 = if r > 0u32 { r - 1u32 } else { 0u32 }
+            let r1 = if r + 1u32 < rows { r + 1u32 } else { rows - 1u32 }
+            for c in 0u32..cols {
+                let idx = cell_idx(c, r, cols)
+                if cur[idx] == 0u8 {
+                    next[idx] = 0u8
+                    continue
+                }
+                let c0 = if c > 0u32 { c - 1u32 } else { 0u32 }
+                let c1 = if c + 1u32 < cols { c + 1u32 } else { cols - 1u32 }
+                let blocked = false
+                for rr in r0..=r1 {
+                    for cc in c0..=c1 {
+                        if cur[cell_idx(cc, rr, cols)] == 0u8 {
+                            blocked = true
+                        }
+                    }
+                }
+                if blocked {
+                    next[idx] = 0u8
+                    changed = true
+                } else {
+                    next[idx] = 1u8
+                }
+            }
+        }
+        for i in 0u64..total {
+            cur[i] = next[i]
+        }
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+priv fn edge_weight_mm(dx: f64, dy: f64, dz: f64) -> u64 {
+    let dist_m = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let mm = std.f64.ceil(dist_m * 1000.0)
+    if mm < 1.0 {
+        1u64
+    } else if mm > 1.0e15 {
+        1_000_000_000_000_000u64
+    } else {
+        mm.to_u64()
+    }
+}
+
+priv fn heuristic_mm(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> u64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let dist_m = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let mm = std.f64.floor(dist_m * 1000.0)
+    if mm < 0.0 || !std.f64.is_finite(mm) {
+        0u64
+    } else {
+        mm.to_u64()
+    }
+}
+
+/// Bakes a `NavMesh` from a row-major `cols x rows` heightfield using slope, height-band,
+/// obstacle margin dilation, and 8-neighbor step-height checks. Edge weights are stored in
+/// rounded-up millimeters so `floor` 3D Euclidean heuristics remain admissible and consistent.
+pub fn bake_navmesh(
+    heights: [f32],
+    cols: u32,
+    rows: u32,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+    cfg: NavBakeConfig,
+) -> NavMesh {
+    let safe_cell = if std.f32.is_finite(cell_size) && cell_size > 0.0001 { cell_size } else { 1.0 }
+    let safe_ox = if std.f32.is_finite(origin_x) { origin_x } else { 0.0 }
+    let safe_oz = if std.f32.is_finite(origin_z) { origin_z } else { 0.0 }
+    let safe_step = if std.f32.is_finite(cfg.max_step_height) && cfg.max_step_height >= 0.0 {
+        cfg.max_step_height
+    } else {
+        0.0
+    }
+    let total = cols.to_u64() * rows.to_u64()
+    if cols == 0u32 || rows == 0u32 || heights.len() < total {
+        return bake_empty(safe_cell, safe_ox, safe_oz, safe_step)
+    }
+
+    let h_copy = Vec.with_capacity<f32>(total)
+    for i in 0u64..total {
+        h_copy.push(heights[i])
+    }
+
+    let slope_deg = clamp_f32(cfg.max_slope_deg, 0.0, 89.0)
+    let slope_rad = deg_to_rad_f32(slope_deg)
+    let cos_s = std.f32.cos(slope_rad)
+    let max_tan = if std.f32.abs(cos_s) > 0.0001 {
+        std.f32.sin(slope_rad) / cos_s
+    } else {
+        1.0e6
+    }
+
+    let base_walk = Vec.filled<u8>(total, 0u8)
+    for r in 0u32..rows {
+        let r_prev = if r > 0u32 { r - 1u32 } else { r }
+        let r_next = if r + 1u32 < rows { r + 1u32 } else { r }
+        let span_z = (r_next - r_prev).to_f32() * safe_cell
+        for c in 0u32..cols {
+            let idx = cell_idx(c, r, cols)
+            let hc = h_copy[idx]
+            if !std.f32.is_finite(hc) || hc < cfg.min_height || hc > cfg.max_height {
+                base_walk[idx] = 0u8
+                continue
+            }
+            let c_prev = if c > 0u32 { c - 1u32 } else { c }
+            let c_next = if c + 1u32 < cols { c + 1u32 } else { c }
+            let span_x = (c_next - c_prev).to_f32() * safe_cell
+
+            let hl = h_copy[cell_idx(c_prev, r, cols)]
+            let hr = h_copy[cell_idx(c_next, r, cols)]
+            let hd = h_copy[cell_idx(c, r_prev, cols)]
+            let hu = h_copy[cell_idx(c, r_next, cols)]
+            if !std.f32.is_finite(hl) || !std.f32.is_finite(hr) || !std.f32.is_finite(hd) || !std.f32.is_finite(hu) {
+                base_walk[idx] = 0u8
+                continue
+            }
+            let gx = if span_x > 0.0001 { (hr - hl) / span_x } else { 0.0 }
+            let gz = if span_z > 0.0001 { (hu - hd) / span_z } else { 0.0 }
+            let slope_tan = std.f32.sqrt(gx * gx + gz * gz)
+            let steep_l = c_prev < c && std.f32.abs(hc - hl) / safe_cell > max_tan
+            let steep_r = c_next > c && std.f32.abs(hr - hc) / safe_cell > max_tan
+            let steep_d = r_prev < r && std.f32.abs(hc - hd) / safe_cell > max_tan
+            let steep_u = r_next > r && std.f32.abs(hu - hc) / safe_cell > max_tan
+            let is_ridge = (steep_l && steep_r) || (steep_d && steep_u)
+            base_walk[idx] = if slope_tan <= max_tan && !is_ridge { 1u8 } else { 0u8 }
+        }
+    }
+
+    let walkable = dilate_obstacles(base_walk.view_of(), cols, rows, cfg.obstacle_margin)
+    let cell_to_node = Vec.filled<u32>(total, INVALID_NODE)
+    let node_to_cell = Vec.with_capacity<u32>(total)
+    for i in 0u64..total {
+        if walkable[i] != 0u8 {
+            let nid = node_to_cell.len().to_u32()
+            cell_to_node[i] = nid
+            node_to_cell.push(i.to_u32())
+        }
+    }
+
+    let node_count = node_to_cell.len()
+    let edges: Vec<(graph.NodeId, graph.NodeId, u64)> = Vec.with_capacity(node_count * 8u64)
+    let cell_f64 = safe_cell.to_f64()
+
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            let idx = cell_idx(c, r, cols)
+            let u_raw = cell_to_node[idx]
+            if u_raw == INVALID_NODE {
+                continue
+            }
+            let hc = h_copy[idx]
+            let u_id = graph.NodeId { raw: u_raw }
+
+            for dz_i in -1i32..=1i32 {
+                let nr_i = r.to_i32() + dz_i
+                if nr_i < 0i32 || nr_i >= rows.to_i32() {
+                    continue
+                }
+                let nr = nr_i.to_u32()
+                for dx_i in -1i32..=1i32 {
+                    if dx_i == 0i32 && dz_i == 0i32 {
+                        continue
+                    }
+                    let nc_i = c.to_i32() + dx_i
+                    if nc_i < 0i32 || nc_i >= cols.to_i32() {
+                        continue
+                    }
+                    let nc = nc_i.to_u32()
+                    let n_idx = cell_idx(nc, nr, cols)
+                    let v_raw = cell_to_node[n_idx]
+                    if v_raw == INVALID_NODE {
+                        continue
+                    }
+                    let hn = h_copy[n_idx]
+                    if std.f32.abs(hn - hc) > safe_step {
+                        continue
+                    }
+                    // Prevent diagonal corner-cutting across blocked or steep cardinal neighbors.
+                    if dx_i != 0i32 && dz_i != 0i32 {
+                        let h_side_x = h_copy[cell_idx(nc, r, cols)]
+                        let h_side_z = h_copy[cell_idx(c, nr, cols)]
+                        let vx_ok = cell_to_node[cell_idx(nc, r, cols)] != INVALID_NODE
+                            && std.f32.abs(h_side_x - hc) <= safe_step
+                        let vz_ok = cell_to_node[cell_idx(c, nr, cols)] != INVALID_NODE
+                            && std.f32.abs(h_side_z - hc) <= safe_step
+                        if !vx_ok || !vz_ok {
+                            continue
+                        }
+                    }
+                    let dx = dx_i.to_f64() * cell_f64
+                    let dy = (hn - hc).to_f64()
+                    let dz = dz_i.to_f64() * cell_f64
+                    let w = edge_weight_mm(dx, dy, dz)
+                    edges.push((u_id, graph.NodeId { raw: v_raw }, w))
+                }
+            }
+        }
+    }
+
+    let csr = build_csr_safe(node_count, edges.view_of())
+    NavMesh {
+        cols,
+        rows,
+        cell_size: safe_cell,
+        origin_x: safe_ox,
+        origin_z: safe_oz,
+        max_step_height: safe_step,
+        heights: h_copy,
+        walkable,
+        cell_to_node,
+        node_to_cell,
+        walkable_count: node_count.to_u32(),
+        graph: csr,
+    }
+}
+
+priv fn snap_to_nearest_walkable(nav: NavMesh, wx: f32, wz: f32) -> Option<(u32, u32)> {
+    if nav.cols == 0u32 || nav.rows == 0u32 || nav.walkable_count == 0u32 {
+        return .None
+    }
+    let max_c = (nav.cols - 1u32).to_f32()
+    let max_r = (nav.rows - 1u32).to_f32()
+    let gc = clamp_f32((wx - nav.origin_x) / nav.cell_size, 0.0, max_c)
+    let gr = clamp_f32((wz - nav.origin_z) / nav.cell_size, 0.0, max_r)
+    let cc = std.f32.round(gc).to_u32()
+    let rr = std.f32.round(gr).to_u32()
+    let col0 = if cc < nav.cols { cc } else { nav.cols - 1u32 }
+    let row0 = if rr < nav.rows { rr } else { nav.rows - 1u32 }
+    if nav.is_walkable(col0, row0) {
+        return .Some((col0, row0))
+    }
+
+    let best_col = 0u32
+    let best_row = 0u32
+    let best_dsq = std.f32.INFINITY
+    let found = false
+    for r in 0u32..nav.rows {
+        let pz = cell_world_z_raw(nav.origin_z, nav.cell_size, r)
+        let dz = pz - wz
+        for c in 0u32..nav.cols {
+            if !nav.is_walkable(c, r) {
+                continue
+            }
+            let px = cell_world_x_raw(nav.origin_x, nav.cell_size, c)
+            let dx = px - wx
+            let dsq = dx * dx + dz * dz
+            if !found || dsq < best_dsq {
+                best_dsq = dsq
+                best_col = c
+                best_row = r
+                found = true
+            }
+        }
+    }
+    if found {
+        .Some((best_col, best_row))
+    } else {
+        .None
+    }
+}
+
+priv fn world_to_cell_nearest(nav: NavMesh, wx: f32, wz: f32) -> (u32, u32, bool) {
+    if nav.cols == 0u32 || nav.rows == 0u32 {
+        return (0u32, 0u32, false)
+    }
+    let gx = (wx - nav.origin_x) / nav.cell_size
+    let gz = (wz - nav.origin_z) / nav.cell_size
+    if !std.f32.is_finite(gx) || !std.f32.is_finite(gz) {
+        return (0u32, 0u32, false)
+    }
+    let rc = std.f32.round(gx)
+    let rr = std.f32.round(gz)
+    if rc < 0.0 || rr < 0.0 || rc > (nav.cols - 1u32).to_f32() || rr > (nav.rows - 1u32).to_f32() {
+        return (0u32, 0u32, false)
+    }
+    (rc.to_u32(), rr.to_u32(), true)
+}
+
+/// Checks whether the straight 2D segment `(ax, az) -> (bx, bz)` remains strictly over
+/// walkable cells without diagonal corner-cutting or exceeding the NavMesh step height.
+pub fn has_line_of_sight(nav: NavMesh, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
+    let dx = bx - ax
+    let dz = bz - az
+    let dist = std.f32.sqrt(dx * dx + dz * dz)
+    if !std.f32.is_finite(dist) {
+        return false
+    }
+    let (sc, sr, s_ok) = world_to_cell_nearest(nav, ax, az)
+    if !s_ok || !nav.is_walkable(sc, sr) {
+        return false
+    }
+    if dist <= 0.0001 {
+        return true
+    }
+    let step_len = nav.cell_size * 0.25
+    let steps_f = std.f32.ceil(dist / step_len)
+    let steps = if steps_f < 1.0 { 1u32 } else { steps_f.to_u32() }
+
+    let prev_c = sc
+    let prev_r = sr
+    let prev_h = cell_height(nav.heights.view_of(), nav.cols, sc, sr)
+    let inv_steps = 1.0 / steps.to_f32()
+
+    for i in 1u32..=steps {
+        let t = i.to_f32() * inv_steps
+        let px = ax + dx * t
+        let pz = az + dz * t
+        let (cc, rr, ok) = world_to_cell_nearest(nav, px, pz)
+        if !ok || !nav.is_walkable(cc, rr) {
+            return false
+        }
+        if cc != prev_c || rr != prev_r {
+            let cur_h = cell_height(nav.heights.view_of(), nav.cols, cc, rr)
+            if std.f32.abs(cur_h - prev_h) > nav.max_step_height * 1.05 {
+                return false
+            }
+            if cc != prev_c && rr != prev_r {
+                if !nav.is_walkable(cc, prev_r) || !nav.is_walkable(prev_c, rr) {
+                    return false
+                }
+                let hx = cell_height(nav.heights.view_of(), nav.cols, cc, prev_r)
+                let hz = cell_height(nav.heights.view_of(), nav.cols, prev_c, rr)
+                if std.f32.abs(hx - prev_h) > nav.max_step_height * 1.05
+                    || std.f32.abs(hz - prev_h) > nav.max_step_height * 1.05
+                {
+                    return false
+                }
+            }
+            prev_c = cc
+            prev_r = rr
+            prev_h = cur_h
+        }
+    }
+    true
+}
+
+priv fn smooth_string_pull(nav: NavMesh, raw: [math.Vec3]) -> Vec<math.Vec3> {
+    let n = raw.len()
+    let out: Vec<math.Vec3> = Vec.with_capacity(n)
+    if n == 0u64 {
+        return out
+    }
+    let first = raw[0u64]
+    out.push(math.Vec3.new(first.x, nav.sample_height(first.x, first.z), first.z))
+    if n == 1u64 {
+        return out
+    }
+    let anchor = 0u64
+    while anchor + 1u64 < n {
+        let a = raw[anchor]
+        let chosen = anchor + 1u64
+        let probe = n - 1u64
+        while probe > anchor + 1u64 {
+            let p = raw[probe]
+            if has_line_of_sight(nav, a.x, a.z, p.x, p.z) {
+                chosen = probe
+                break
+            }
+            probe = probe - 1u64
+        }
+        let target = raw[chosen]
+        out.push(math.Vec3.new(target.x, nav.sample_height(target.x, target.z), target.z))
+        anchor = chosen
+    }
+    out
+}
+
+/// Finds an optimal 8-neighbor path using `graph.CsrDiGraph.astar_u64` with an admissible
+/// 3D Euclidean millimeter heuristic, then applies 2D line-of-sight string-pulling and snaps
+/// every output waypoint onto the bilinearly interpolated terrain height.
+pub fn find_path(nav: NavMesh, start: math.Vec3, goal: math.Vec3) -> Option<Vec<math.Vec3>> {
+    if !start.is_finite() || !goal.is_finite() || nav.walkable_count == 0u32 {
+        return .None
+    }
+    let .Some((sc, sr)) = snap_to_nearest_walkable(nav, start.x, start.z) else {
+        return .None
+    }
+    let .Some((gc, gr)) = snap_to_nearest_walkable(nav, goal.x, goal.z) else {
+        return .None
+    }
+    let start_raw = nav.cell_to_node[cell_idx(sc, sr, nav.cols)]
+    let goal_raw = nav.cell_to_node[cell_idx(gc, gr, nav.cols)]
+    if start_raw == INVALID_NODE || goal_raw == INVALID_NODE {
+        return .None
+    }
+    if start_raw == goal_raw {
+        let sx = nav.cell_x(sc)
+        let sz = nav.cell_z(sr)
+        let single: Vec<math.Vec3> = [math.Vec3.new(sx, nav.sample_height(sx, sz), sz)]
+        return .Some(single)
+    }
+
+    let gx = nav.cell_x(gc).to_f64()
+    let gy = cell_height(nav.heights.view_of(), nav.cols, gc, gr).to_f64()
+    let gz = nav.cell_z(gr).to_f64()
+    let cols = nav.cols
+    let cell_size = nav.cell_size
+    let ox = nav.origin_x
+    let oz = nav.origin_z
+    let node_to_cell_v = nav.node_to_cell.view_of()
+    let heights_v = nav.heights.view_of()
+
+    let maybe_path = try {
+        nav.graph.astar_u64(
+            graph.NodeId { raw: start_raw },
+            graph.NodeId { raw: goal_raw },
+        ) { nid: graph.NodeId =>
+            let ci = node_to_cell_v[nid.raw.to_u64()]
+            let row = ci / cols
+            let col = ci - row * cols
+            let ux = cell_world_x_raw(ox, cell_size, col).to_f64()
+            let uy = heights_v[ci.to_u64()].to_f64()
+            let uz = cell_world_z_raw(oz, cell_size, row).to_f64()
+            heuristic_mm(ux, uy, uz, gx, gy, gz)
+        }?
+    } catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded {}
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow {} => return .None
+    }
+
+    let .Some(found) = maybe_path else {
+        return .None
+    }
+    let raw_pts: Vec<math.Vec3> = Vec.with_capacity(found.nodes.len())
+    for i in 0u64..found.nodes.len() {
+        let nid = found.nodes[i]
+        let ci = nav.node_to_cell[nid.raw.to_u64()]
+        let row = ci / nav.cols
+        let col = ci - row * nav.cols
+        let px = nav.cell_x(col)
+        let pz = nav.cell_z(row)
+        raw_pts.push(math.Vec3.new(px, nav.heights[ci.to_u64()], pz))
+    }
+    .Some(smooth_string_pull(nav, raw_pts.view_of()))
+}
+
+priv fn push_debug_line(
+    mut out: Vec<blood_abi.DebugLine3D>,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    width: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    flags: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    out.push(blood_abi.DebugLine3D {
+        x0,
+        y0,
+        z0,
+        width,
+        x1,
+        y1,
+        z1,
+        flags,
+        r,
+        g,
+        b,
+        a,
+    })
+}
+
+/// Appends cyan walkable NavMesh edges (`+0.12` Y offset, `width = 1.0`, `flags = 0`) and
+/// the bright gold smoothed path polyline (`+0.30` Y offset, `width = 2.5`, `flags = 1`) into
+/// caller-owned `out`. NavMesh grid lines are automatically strided/capped under ~1800 edges.
+pub fn extract_debug_lines(
+    nav: NavMesh,
+    path: [math.Vec3],
+    mut out: Vec<blood_abi.DebugLine3D>,
+) {
+    let max_grid_lines: u64 = 1792u64
+    let max_path_lines: u64 = 256u64
+    let nav_y_offset: f32 = 0.12
+    let path_y_offset: f32 = 0.30
+
+    if nav.cols > 1u32 && nav.rows > 1u32 {
+        let est_edges = nav.cols.to_u64() * nav.rows.to_u64() * 2u64
+        let stride = 1u32
+        while (est_edges / (stride.to_u64() * stride.to_u64())) > max_grid_lines {
+            stride = stride + 1u32
+        }
+
+        let grid_emitted = 0u64
+        let r = 0u32
+        while r < nav.rows && grid_emitted < max_grid_lines {
+            let c = 0u32
+            while c < nav.cols && grid_emitted < max_grid_lines {
+                if nav.is_walkable(c, r) {
+                    let x0 = nav.cell_x(c)
+                    let z0 = nav.cell_z(r)
+                    let y0 = nav.sample_height(x0, z0) + nav_y_offset
+
+                    let nc = c + stride
+                    if nc < nav.cols && nav.is_walkable(nc, r) && grid_emitted < max_grid_lines {
+                        let x1 = nav.cell_x(nc)
+                        let y1 = nav.sample_height(x1, z0) + nav_y_offset
+                        if std.f32.abs(y1 - y0) <= nav.max_step_height * stride.to_f32() + 0.05 {
+                            push_debug_line(mut out, x0, y0, z0, 1.0, x1, y1, z0, 0u32, 0.10, 0.90, 0.98, 0.72)
+                            grid_emitted = grid_emitted + 1u64
+                        }
+                    }
+
+                    let nr = r + stride
+                    if nr < nav.rows && nav.is_walkable(c, nr) && grid_emitted < max_grid_lines {
+                        let z1 = nav.cell_z(nr)
+                        let y1 = nav.sample_height(x0, z1) + nav_y_offset
+                        if std.f32.abs(y1 - y0) <= nav.max_step_height * stride.to_f32() + 0.05 {
+                            push_debug_line(mut out, x0, y0, z0, 1.0, x0, y1, z1, 0u32, 0.10, 0.90, 0.98, 0.72)
+                            grid_emitted = grid_emitted + 1u64
+                        }
+                    }
+                }
+                c = c + stride
+            }
+            r = r + stride
+        }
+    }
+
+    if path.len() >= 2u64 {
+        let path_emitted = 0u64
+        let seg_target_len = if nav.cell_size > 0.1 { nav.cell_size } else { 1.0 }
+        for i in 0u64..(path.len() - 1u64) {
+            if path_emitted >= max_path_lines {
+                break
+            }
+            let a = path[i]
+            let b = path[i + 1u64]
+            let dx = b.x - a.x
+            let dz = b.z - a.z
+            let dist = std.f32.sqrt(dx * dx + dz * dz)
+            let remain = max_path_lines - path_emitted
+            let desired = std.f32.ceil(dist / seg_target_len)
+            let raw_sub = if !std.f32.is_finite(desired) || desired < 1.0 { 1u64 } else { desired.to_u64() }
+            let subdiv = if raw_sub > remain { remain } else { raw_sub }
+            let inv = 1.0 / subdiv.to_f32()
+
+            let prev_x = a.x
+            let prev_z = a.z
+            let prev_y = if nav.cols > 0u32 && nav.rows > 0u32 {
+                nav.sample_height(prev_x, prev_z) + path_y_offset
+            } else {
+                a.y + path_y_offset
+            }
+            for s in 1u64..=subdiv {
+                let t = s.to_f32() * inv
+                let cur_x = a.x + dx * t
+                let cur_z = a.z + dz * t
+                let cur_y = if nav.cols > 0u32 && nav.rows > 0u32 {
+                    nav.sample_height(cur_x, cur_z) + path_y_offset
+                } else {
+                    a.y + (b.y - a.y) * t + path_y_offset
+                }
+                push_debug_line(mut out, prev_x, prev_y, prev_z, 2.5, cur_x, cur_y, cur_z, 1u32, 1.0, 0.82, 0.14, 1.0)
+                prev_x = cur_x
+                prev_y = cur_y
+                prev_z = cur_z
+                path_emitted = path_emitted + 1u64
+            }
+        }
+    }
+}

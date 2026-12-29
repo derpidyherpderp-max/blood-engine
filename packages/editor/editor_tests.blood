@@ -41,7 +41,7 @@ test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
     assert bufs.instances.len() == 7u64
     assert bufs.hierarchy.len() == 7u64
-    assert bufs.assets.len() == 19u64
+    assert bufs.assets.len() == 24u64
     assert ASSET_KIND_SCENE == 0u8
     assert ASSET_KIND_MESH == 1u8
     assert ASSET_KIND_TEXTURE == 2u8
@@ -49,6 +49,11 @@ test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6
     assert bufs.assets[7].kind == ASSET_KIND_TEXTURE
     assert bufs.assets[15].kind == ASSET_KIND_SCRIPT
     assert bufs.assets[18].kind == ASSET_KIND_AUDIO
+    assert bufs.assets[19].kind == ASSET_KIND_OTHER
+    assert bufs.assets[20].kind == ASSET_KIND_MESH
+    assert bufs.assets[21].kind == ASSET_KIND_SCRIPT
+    assert bufs.assets[22].kind == ASSET_KIND_OTHER
+    assert bufs.assets[23].kind == ASSET_KIND_OTHER
 
     let seen_marble = false
     let seen_brass = false
@@ -85,6 +90,10 @@ test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6
     assert std.mem.size_of<blood_abi.PostProcessConfig>() == 48u64
     assert std.mem.size_of<blood_abi.AudioMixerState>() == 96u64
     assert std.mem.size_of<blood_abi.ScriptStudioState>() == 64u64
+    assert std.mem.size_of<blood_abi.ParticleInstance>() == 48u64
+    assert std.mem.size_of<blood_abi.DebugLine3D>() == 48u64
+    assert std.mem.size_of<blood_abi.UiQuad2D>() == 64u64
+    assert std.mem.size_of<blood_abi.WorldStudioState>() == 80u64
 }
 
 test "M2 Sequencer advances child torus rotation and floating orb bob deterministically" {
@@ -536,4 +545,106 @@ test "M3 zero-allocation hot frame proof (native 48kHz audio voices): physics + 
     assert bufs.instances.len() == 7u64
     assert bufs.audio.active_voice_count() > 0u32
     assert bufs.bp_vm.last_steps > 0u32
+}
+
+test "M4 sync_world_to_ui and apply_m4_ui round-trip toggles, sliders, rebind, and preserve hud_overlay_mode=2" {
+    let bufs = EditorBuffers.with_audio_config(false)
+    let w_ui = sync_world_to_ui(bufs)
+    assert w_ui.terrain_res == WORLD_TERRAIN_RES_LITE
+    assert w_ui.voxel_tris > 0u32
+    assert w_ui.foliage_count > 0u32
+    assert w_ui.loaded_cells > 0u32 && w_ui.loaded_cells <= w_ui.total_cells
+    assert w_ui.particle_emitters == 5u32
+    assert w_ui.active_particles > 0u32
+    assert w_ui.nav_walkable_cells > 0u32
+    assert w_ui.nav_path_points >= 2u32
+    assert w_ui.crowd_agents == WORLD_CROWD_COUNT.to_u32()
+    assert w_ui.ai_bt_ticks > 0u32
+    assert w_ui.ui_node_count > 0u32
+    assert w_ui.input_action_count > 0u32
+    assert w_ui.spline_points >= 2u32
+
+    w_ui.world_mode = 1u8
+    w_ui.show_navmesh = 1u8
+    w_ui.show_game_ui = 1u8
+    w_ui.wind_strength = 2.25
+    w_ui.brush_radius = 6.5
+    w_ui.brush_mode = 2u8
+    w_ui.act_erode = 1u8
+    w_ui.act_bake_nav = 1u8
+    w_ui.act_rebind_demo = 1u8
+    apply_m4_ui(mut bufs, w_ui)
+    assert bufs.world_mode == 1u8
+    assert bufs.show_navmesh == 1u8
+    assert bufs.show_game_ui == 1u8
+    assert approx_eq(bufs.wind_strength, 2.25, 0.001)
+    assert approx_eq(bufs.brush_radius, 6.5, 0.001)
+    assert bufs.brush_mode == 2u8
+    assert bufs.erosion_iters == WORLD_EROSION_LITE + 200u32
+    assert bufs.terrain_history.can_undo()
+    assert bufs.input_map.conflict_count() == 0u32
+
+    let s_ui = sync_script_to_ui(bufs)
+    s_ui.hud_overlay_mode = 2u8
+    let a_ui = sync_audio_to_ui(bufs)
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 2u8
+
+    let post_w = build_active_post_config(bufs)
+    assert post_w.fog_density > 0.0 && post_w.fog_b > post_w.fog_r
+}
+
+test "parse_cli_args supports M4 --mode world, --navmesh, --game-ui, and --world-qa flags" {
+    let args_world: Vec<str> = [
+        "--headless-screenshot", "/tmp/blood_m4_studio_ui.png",
+        "--mode", "world",
+        "--render-path", "deferred",
+        "--shading", "lit",
+        "--navmesh",
+        "--game-ui",
+        "--hud-overlay",
+        "--frames", "4",
+    ]
+    let cfg = parse_cli_args(args_world)
+    assert cfg.error_msg.is_none()
+    assert cfg.world_mode == 1u8
+    assert cfg.mode_2d == 0u8
+    assert cfg.show_navmesh
+    assert cfg.show_game_ui
+    assert cfg.hud_overlay
+    assert cfg.render_path == RENDER_PATH_DEFERRED
+    assert cfg.frames == 4i32
+
+    let args_qa: Vec<str> = ["--world-qa"]
+    let qa_cfg = parse_cli_args(args_qa)
+    assert qa_cfg.error_msg.is_none()
+    assert qa_cfg.world_qa
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_m4_frame(mut bufs: EditorBuffers, input: blood_abi.InputSnapshot) {
+    for _ in 0..5u64 {
+        step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, input, 1280.0, 720.0)
+        let _cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+        let _wui = sync_world_to_ui(bufs)
+    }
+}
+
+test "M4 zero-allocation hot frame proof: particles SIMD + foliage wind + partition + crowd + BT + UI + Input + extract" {
+    let bufs = EditorBuffers.with_audio_config(false)
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 1u8
+    bufs.show_game_ui = 1u8
+    let inp = default_input()
+
+    // Warm once before asserting strictly zero heap allocations across 5 consecutive open-world frames.
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    let _warm_cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+
+    run_hot_m4_frame(mut bufs, inp)
+    assert bufs.instances.len() > 20u64
+    assert bufs.particle_instances.len() > 0u64
+    assert bufs.debug_lines.len() > 0u64
+    assert bufs.ui_quads.len() > 0u64
+    assert bufs.bt_runner.ticks >= 6u32
 }
