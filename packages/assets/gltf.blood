@@ -1,0 +1,413 @@
+/// Safe binary glTF 2.0 (`.glb`) mesh loader using `std.json.Cursor` with strict bounds checks.
+namespace blood_assets
+
+priv const GLB_MAGIC: u32 = 0x4654_6c67u32
+priv const GLB_VERSION: u32 = 2u32
+priv const GLB_CHUNK_JSON: u32 = 0x4e4f_534au32
+priv const GLB_CHUNK_BIN: u32 = 0x004e_4942u32
+
+priv const COMP_UNSIGNED_SHORT: u64 = 5123u64
+priv const COMP_UNSIGNED_INT: u64 = 5125u64
+priv const COMP_FLOAT: u64 = 5126u64
+
+priv const MAX_GLB_VERTICES: u64 = 16_777_216u64
+priv const MAX_GLB_INDICES: u64 = 50_331_648u64
+
+@derive(Copy)
+priv struct GltfAccessor {
+    priv buffer_view: u64,
+    priv byte_offset: u64,
+    priv component_type: u64,
+    priv count: u64,
+    priv kind_raw: [u8],
+}
+
+@derive(Copy)
+priv struct GltfBufferView {
+    priv buffer: u64,
+    priv byte_offset: u64,
+    priv byte_length: u64,
+    priv byte_stride: u64,
+}
+
+priv fn raw_eq_ascii(raw: [u8], expected: view str) -> bool {
+    if raw.len() != expected.len() {
+        return false
+    }
+    for i in 0..raw.len() {
+        if raw[i] != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_err(msg: str) -> AssetError {
+    AssetError { kind: "glb_json", msg: msg.clone() }
+}
+
+priv fn cursor_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { AssetError } {
+    try {
+        c.field(key)?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => fail json_err("missing or invalid JSON object field"),
+    }
+}
+
+priv fn cursor_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { AssetError } {
+    try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => fail json_err("malformed JSON object field"),
+    }
+}
+
+priv fn cursor_index(c: std.json.Cursor, idx: u64) -> std.json.Cursor fails { AssetError } {
+    try {
+        c.index(idx)?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => fail json_err("missing or invalid JSON array element"),
+    }
+}
+
+priv fn cursor_u64(c: std.json.Cursor) -> u64 fails { AssetError } {
+    try {
+        c.as_u64()?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => fail json_err("expected unsigned integer in GLB JSON"),
+    }
+}
+
+priv fn cursor_str_raw(c: std.json.Cursor) -> [u8] fails { AssetError } {
+    try {
+        c.as_str_raw()?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => fail json_err("expected string in GLB JSON"),
+    }
+}
+
+priv fn opt_u64_field(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { AssetError } {
+    match cursor_opt_field(c, key)? {
+        .Some(v) => cursor_u64(v)?,
+        .None => fallback,
+    }
+}
+
+priv fn parse_accessor(accessors: std.json.Cursor, idx: u64) -> GltfAccessor fails { AssetError } {
+    let acc = cursor_index(accessors, idx)?
+    let bv = cursor_u64(cursor_field(acc, "bufferView")?)?
+    let byte_offset = opt_u64_field(acc, "byteOffset", 0u64)?
+    let component_type = cursor_u64(cursor_field(acc, "componentType")?)?
+    let count = cursor_u64(cursor_field(acc, "count")?)?
+    let kind_raw = cursor_str_raw(cursor_field(acc, "type")?)?
+    GltfAccessor { buffer_view: bv, byte_offset, component_type, count, kind_raw }
+}
+
+priv fn parse_buffer_view(views: std.json.Cursor, idx: u64) -> GltfBufferView fails { AssetError } {
+    let bv = cursor_index(views, idx)?
+    let buffer = opt_u64_field(bv, "buffer", 0u64)?
+    let byte_offset = opt_u64_field(bv, "byteOffset", 0u64)?
+    let byte_length = cursor_u64(cursor_field(bv, "byteLength")?)?
+    let byte_stride = opt_u64_field(bv, "byteStride", 0u64)?
+    GltfBufferView { buffer, byte_offset, byte_length, byte_stride }
+}
+
+priv fn checked_range(
+    acc: GltfAccessor,
+    bv: GltfBufferView,
+    bin_len: u64,
+    elem_size: u64,
+) -> (u64, u64) fails { AssetError } {
+    if bv.buffer != 0u64 {
+        fail AssetError { kind: "glb_buffer", msg: "only embedded BIN buffer 0 is supported" }
+    }
+    if elem_size == 0u64 {
+        fail AssetError { kind: "glb_bounds", msg: "invalid accessor element size" }
+    }
+    if bv.byte_offset > bin_len || bv.byte_length > bin_len - bv.byte_offset {
+        fail AssetError { kind: "glb_bounds", msg: "bufferView extends past BIN chunk" }
+    }
+    if acc.byte_offset > bv.byte_length {
+        fail AssetError { kind: "glb_bounds", msg: "accessor byteOffset extends past bufferView" }
+    }
+    let stride = if bv.byte_stride == 0u64 { elem_size } else { bv.byte_stride }
+    if stride < elem_size {
+        fail AssetError { kind: "glb_stride", msg: "bufferView byteStride is smaller than element size" }
+    }
+    if acc.count > 0u64 {
+        let avail = bv.byte_length - acc.byte_offset
+        if avail < elem_size {
+            fail AssetError { kind: "glb_bounds", msg: "accessor extends past bufferView" }
+        }
+        let max_steps = (avail - elem_size) / stride
+        if acc.count - 1u64 > max_steps {
+            fail AssetError { kind: "glb_bounds", msg: "accessor element range overflows bufferView" }
+        }
+    }
+    (bv.byte_offset + acc.byte_offset, stride)
+}
+
+priv fn load_finite_f32(bin: [u8], off: u64) -> f32 fails { AssetError } {
+    if off > bin.len() || bin.len() - off < 4u64 {
+        fail AssetError { kind: "glb_bounds", msg: "float read extends past BIN chunk" }
+    }
+    let bits = std.bytes.load_u32_le(bin, off)
+    let val = std.f32.from_bits(bits)
+    if !std.f32.is_finite(val) {
+        fail AssetError { kind: "glb_float", msg: "non-finite float in GLB vertex attribute" }
+    }
+    val
+}
+
+priv fn compute_fallback_normals(mut vertices: Vec<Vertex>, indices: [u32]) {
+    let vlen = vertices.len()
+    let acc: Vec<math.Vec3> = Vec.filled(vlen, math.Vec3.ZERO)
+    let t = 0u64
+    while t + 2u64 < indices.len() {
+        let i0 = indices[t].to_u64()
+        let i1 = indices[t + 1u64].to_u64()
+        let i2 = indices[t + 2u64].to_u64()
+        if i0 < vlen && i1 < vlen && i2 < vlen {
+            let v0 = vertices[i0]
+            let v1 = vertices[i1]
+            let v2 = vertices[i2]
+            let p0 = math.Vec3.new(v0.px, v0.py, v0.pz)
+            let p1 = math.Vec3.new(v1.px, v1.py, v1.pz)
+            let p2 = math.Vec3.new(v2.px, v2.py, v2.pz)
+            let fn_raw = p1.sub(p0).cross(p2.sub(p0))
+            acc[i0] = acc[i0].add(fn_raw)
+            acc[i1] = acc[i1].add(fn_raw)
+            acc[i2] = acc[i2].add(fn_raw)
+        }
+        t += 3u64
+    }
+    for i in 0..vlen {
+        let n = match acc[i].try_normalize() {
+            .Some(unit) => unit,
+            .None => math.Vec3.Y,
+        }
+        vertices[i].nx = n.x
+        vertices[i].ny = n.y
+        vertices[i].nz = n.z
+    }
+}
+
+/// Loads `meshes[0].primitives[0]` from binary glTF 2.0 (`.glb`) bytes.
+/// Performs strict header, chunk, JSON, accessor, bufferView, and index bounds checks.
+pub fn load_glb_bytes(name: str, bytes: [u8]) -> MeshData fails { AssetError } {
+    if bytes.len() < 12u64 {
+        fail AssetError { kind: "glb_header", msg: "GLB input shorter than 12-byte header" }
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != GLB_MAGIC {
+        fail AssetError { kind: "glb_magic", msg: "invalid GLB magic bytes" }
+    }
+    let version = std.bytes.load_u32_le(bytes, 4u64)
+    if version != GLB_VERSION {
+        fail AssetError { kind: "glb_version", msg: "only GLB version 2 is supported" }
+    }
+    let total_len = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    if total_len < 12u64 || total_len > bytes.len() {
+        fail AssetError { kind: "glb_length", msg: "GLB declared length out of bounds" }
+    }
+
+    let pos = 12u64
+    let has_json = false
+    let json_start = 0u64
+    let json_end = 0u64
+    let has_bin = false
+    let bin_start = 0u64
+    let bin_end = 0u64
+    let first_chunk = true
+
+    while pos < total_len {
+        if total_len - pos < 8u64 {
+            fail AssetError { kind: "glb_chunk", msg: "truncated GLB chunk header" }
+        }
+        let chunk_len = std.bytes.load_u32_le(bytes, pos).to_u64()
+        let chunk_type = std.bytes.load_u32_le(bytes, pos + 4u64)
+        let data_start = pos + 8u64
+        if total_len - data_start < chunk_len {
+            fail AssetError { kind: "glb_chunk", msg: "GLB chunk extends past declared total length" }
+        }
+        let data_end = data_start + chunk_len
+        if first_chunk {
+            if chunk_type != GLB_CHUNK_JSON {
+                fail AssetError { kind: "glb_chunk", msg: "first GLB chunk must be JSON" }
+            }
+            has_json = true
+            json_start = data_start
+            json_end = data_end
+            first_chunk = false
+        } else if chunk_type == GLB_CHUNK_BIN && !has_bin {
+            has_bin = true
+            bin_start = data_start
+            bin_end = data_end
+        }
+        pos = data_end
+    }
+
+    if !has_json {
+        fail AssetError { kind: "glb_chunk", msg: "missing JSON chunk in GLB" }
+    }
+    if !has_bin {
+        fail AssetError { kind: "glb_chunk", msg: "missing BIN chunk in GLB" }
+    }
+
+    let json_slice = bytes[json_start..json_end]
+    let bin_slice = bytes[bin_start..bin_end]
+    let root = std.json.Cursor.new(json_slice)
+
+    let meshes = cursor_field(root, "meshes")?
+    let mesh0 = cursor_index(meshes, 0u64)?
+    let primitives = cursor_field(mesh0, "primitives")?
+    let prim0 = cursor_index(primitives, 0u64)?
+
+    let mode = opt_u64_field(prim0, "mode", 4u64)?
+    if mode != 4u64 {
+        fail AssetError { kind: "glb_mode", msg: "only TRIANGLES primitive mode (4) is supported" }
+    }
+
+    let attrs = cursor_field(prim0, "attributes")?
+    let pos_acc_idx = cursor_u64(cursor_field(attrs, "POSITION")?)?
+    let norm_acc_idx: Option<u64> = match cursor_opt_field(attrs, "NORMAL")? {
+        .Some(c) => .Some(cursor_u64(c)?),
+        .None => .None,
+    }
+    let uv_acc_idx: Option<u64> = match cursor_opt_field(attrs, "TEXCOORD_0")? {
+        .Some(c) => .Some(cursor_u64(c)?),
+        .None => .None,
+    }
+    let indices_acc_idx: Option<u64> = match cursor_opt_field(prim0, "indices")? {
+        .Some(c) => .Some(cursor_u64(c)?),
+        .None => .None,
+    }
+
+    let accessors = cursor_field(root, "accessors")?
+    let buffer_views = cursor_field(root, "bufferViews")?
+
+    let pos_acc = parse_accessor(accessors, pos_acc_idx)?
+    if pos_acc.component_type != COMP_FLOAT || !raw_eq_ascii(pos_acc.kind_raw, "VEC3") {
+        fail AssetError { kind: "glb_accessor", msg: "POSITION accessor must be FLOAT VEC3" }
+    }
+    if pos_acc.count == 0u64 || pos_acc.count > MAX_GLB_VERTICES {
+        fail AssetError { kind: "glb_accessor", msg: "POSITION vertex count empty or exceeds limit" }
+    }
+    let pos_bv = parse_buffer_view(buffer_views, pos_acc.buffer_view)?
+    let (pos_off, pos_stride) = checked_range(pos_acc, pos_bv, bin_slice.len(), 12u64)?
+
+    let vcount = pos_acc.count
+    let vertices: Vec<Vertex> = Vec.with_capacity(vcount)
+    for i in 0..vcount {
+        let base = pos_off + i * pos_stride
+        let px = load_finite_f32(bin_slice, base)?
+        let py = load_finite_f32(bin_slice, base + 4u64)?
+        let pz = load_finite_f32(bin_slice, base + 8u64)?
+        vertices.push(Vertex {
+            px,
+            py,
+            pz,
+            nx: 0.0f32,
+            ny: 1.0f32,
+            nz: 0.0f32,
+            u: 0.0f32,
+            v: 0.0f32,
+        })
+    }
+
+    let has_normals = false
+    if norm_acc_idx is .Some(n_idx) {
+        let n_acc = parse_accessor(accessors, n_idx)?
+        if n_acc.component_type != COMP_FLOAT || !raw_eq_ascii(n_acc.kind_raw, "VEC3") {
+            fail AssetError { kind: "glb_accessor", msg: "NORMAL accessor must be FLOAT VEC3" }
+        }
+        if n_acc.count != vcount {
+            fail AssetError { kind: "glb_accessor", msg: "NORMAL count does not match POSITION count" }
+        }
+        let n_bv = parse_buffer_view(buffer_views, n_acc.buffer_view)?
+        let (n_off, n_stride) = checked_range(n_acc, n_bv, bin_slice.len(), 12u64)?
+        for i in 0..vcount {
+            let base = n_off + i * n_stride
+            let nx = load_finite_f32(bin_slice, base)?
+            let ny = load_finite_f32(bin_slice, base + 4u64)?
+            let nz = load_finite_f32(bin_slice, base + 8u64)?
+            let unit = match math.Vec3.new(nx, ny, nz).try_normalize() {
+                .Some(nv) => nv,
+                .None => math.Vec3.Y,
+            }
+            vertices[i].nx = unit.x
+            vertices[i].ny = unit.y
+            vertices[i].nz = unit.z
+        }
+        has_normals = true
+    }
+
+    if uv_acc_idx is .Some(u_idx) {
+        let u_acc = parse_accessor(accessors, u_idx)?
+        if u_acc.component_type != COMP_FLOAT || !raw_eq_ascii(u_acc.kind_raw, "VEC2") {
+            fail AssetError { kind: "glb_accessor", msg: "TEXCOORD_0 accessor must be FLOAT VEC2" }
+        }
+        if u_acc.count != vcount {
+            fail AssetError { kind: "glb_accessor", msg: "TEXCOORD_0 count does not match POSITION count" }
+        }
+        let u_bv = parse_buffer_view(buffer_views, u_acc.buffer_view)?
+        let (u_off, u_stride) = checked_range(u_acc, u_bv, bin_slice.len(), 8u64)?
+        for i in 0..vcount {
+            let base = u_off + i * u_stride
+            vertices[i].u = load_finite_f32(bin_slice, base)?
+            vertices[i].v = load_finite_f32(bin_slice, base + 4u64)?
+        }
+    }
+
+    let indices: Vec<u32> = Vec.new()
+    match indices_acc_idx {
+        .Some(i_idx) => {
+            let i_acc = parse_accessor(accessors, i_idx)?
+            if !raw_eq_ascii(i_acc.kind_raw, "SCALAR") {
+                fail AssetError { kind: "glb_accessor", msg: "indices accessor must be SCALAR" }
+            }
+            if i_acc.count == 0u64 || (i_acc.count % 3u64) != 0u64 || i_acc.count > MAX_GLB_INDICES {
+                fail AssetError { kind: "glb_accessor", msg: "indices count must be a positive multiple of 3 within limits" }
+            }
+            let i_bv = parse_buffer_view(buffer_views, i_acc.buffer_view)?
+            if i_acc.component_type == COMP_UNSIGNED_SHORT {
+                let (i_off, i_stride) = checked_range(i_acc, i_bv, bin_slice.len(), 2u64)?
+                for k in 0..i_acc.count {
+                    let at = i_off + k * i_stride
+                    let idx_val = std.bytes.load_u16_le(bin_slice, at).to_u32()
+                    if idx_val.to_u64() >= vcount {
+                        fail AssetError { kind: "glb_index", msg: "u16 index out of vertex bounds" }
+                    }
+                    indices.push(idx_val)
+                }
+            } else if i_acc.component_type == COMP_UNSIGNED_INT {
+                let (i_off, i_stride) = checked_range(i_acc, i_bv, bin_slice.len(), 4u64)?
+                for k in 0..i_acc.count {
+                    let at = i_off + k * i_stride
+                    let idx_val = std.bytes.load_u32_le(bin_slice, at)
+                    if idx_val.to_u64() >= vcount {
+                        fail AssetError { kind: "glb_index", msg: "u32 index out of vertex bounds" }
+                    }
+                    indices.push(idx_val)
+                }
+            } else {
+                fail AssetError { kind: "glb_accessor", msg: "indices componentType must be u16 (5123) or u32 (5125)" }
+            }
+        },
+        .None => {
+            if vcount < 3u64 || (vcount % 3u64) != 0u64 {
+                fail AssetError { kind: "glb_index", msg: "unindexed mesh vertex count must be a multiple of 3" }
+            }
+            for k in 0..vcount {
+                indices.push(k.to_u32())
+            }
+        },
+    }
+
+    if !has_normals {
+        compute_fallback_normals(mut vertices, indices.view_of())
+    }
+
+    let bounds = compute_bounds(vertices.view_of())
+    MeshData { name: name.clone(), vertices: move vertices, indices: move indices, bounds }
+}

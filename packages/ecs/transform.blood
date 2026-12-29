@@ -1,0 +1,229 @@
+namespace blood_ecs
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Integrates contiguous position arrays in place using 4-lane `std.simd.f32x4` FMA
+/// (`p = fma(v, dt, p)`) with a scalar tail for non-multiples of 4.
+///
+/// Processes `min(px.len(), py.len(), pz.len(), vx.len(), vy.len(), vz.len())` elements.
+pub fn integrate_dense_arrays_simd(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    dt: f32,
+) {
+    let n = min_u64(
+        min_u64(px.len(), py.len()),
+        min_u64(pz.len(), min_u64(vx.len(), min_u64(vy.len(), vz.len()))),
+    )
+    let vdt = std.simd.f32x4.splat(dt)
+    let i = 0u64
+    while i + 4u64 <= n {
+        let px4 = std.simd.f32x4.load_slice(px, i)
+        let vx4 = std.simd.f32x4.load_slice(vx, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vx4, vdt, px4), mut px, i)
+
+        let py4 = std.simd.f32x4.load_slice(py, i)
+        let vy4 = std.simd.f32x4.load_slice(vy, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vy4, vdt, py4), mut py, i)
+
+        let pz4 = std.simd.f32x4.load_slice(pz, i)
+        let vz4 = std.simd.f32x4.load_slice(vz, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vz4, vdt, pz4), mut pz, i)
+
+        i = i + 4u64
+    }
+    while i < n {
+        px[i] = px[i] + vx[i] * dt
+        py[i] = py[i] + vy[i] * dt
+        pz[i] = pz[i] + vz[i] * dt
+        i = i + 1u64
+    }
+}
+
+priv fn tables_aligned(locals: TransformLocalTable, vels: VelocityTable) -> bool {
+    let n = vels.len()
+    if locals.len() != n {
+        return false
+    }
+    for i in 0..n {
+        if locals.dense_entity[i] != vels.dense_entity[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Integrates velocities into `TransformLocal` positions for every entity carrying both
+/// `TransformLocal` and `VelocityComp` using `std.simd.f32x4`.
+///
+/// Uses a direct contiguous SoA column fast path when `locals` and `velocities` dense order
+/// match, and a 4-wide SIMD gather/scatter path (zero heap allocation) otherwise.
+pub fn integrate_velocities_simd(mut w: World, dt: f32) {
+    let n = w.velocities.len()
+    if n == 0u64 {
+        return
+    }
+    if tables_aligned(w.locals, w.velocities) {
+        integrate_dense_arrays_simd(
+            mut w.locals.data.px.view_of_mut(),
+            mut w.locals.data.py.view_of_mut(),
+            mut w.locals.data.pz.view_of_mut(),
+            w.velocities.data.vx.view_of(),
+            w.velocities.data.vy.view_of(),
+            w.velocities.data.vz.view_of(),
+            dt,
+        )
+        return
+    }
+    let vdt = std.simd.f32x4.splat(dt)
+    let i = 0u64
+    while i + 4u64 <= n {
+        let e0 = w.velocities.dense_entity[i]
+        let e1 = w.velocities.dense_entity[i + 1u64]
+        let e2 = w.velocities.dense_entity[i + 2u64]
+        let e3 = w.velocities.dense_entity[i + 3u64]
+        let s0 = w.locals.slot_of(e0)
+        let s1 = w.locals.slot_of(e1)
+        let s2 = w.locals.slot_of(e2)
+        let s3 = w.locals.slot_of(e3)
+        if s0 is .Some(l0) && s1 is .Some(l1) && s2 is .Some(l2) && s3 is .Some(l3) {
+            let k0 = l0.to_u64()
+            let k1 = l1.to_u64()
+            let k2 = l2.to_u64()
+            let k3 = l3.to_u64()
+
+            let vx4 = std.simd.f32x4.load_slice(w.velocities.data.vx.view_of(), i)
+            let vy4 = std.simd.f32x4.load_slice(w.velocities.data.vy.view_of(), i)
+            let vz4 = std.simd.f32x4.load_slice(w.velocities.data.vz.view_of(), i)
+
+            let px4 = std.simd.f32x4.from_array([
+                w.locals.data.px[k0], w.locals.data.px[k1], w.locals.data.px[k2], w.locals.data.px[k3],
+            ])
+            let py4 = std.simd.f32x4.from_array([
+                w.locals.data.py[k0], w.locals.data.py[k1], w.locals.data.py[k2], w.locals.data.py[k3],
+            ])
+            let pz4 = std.simd.f32x4.from_array([
+                w.locals.data.pz[k0], w.locals.data.pz[k1], w.locals.data.pz[k2], w.locals.data.pz[k3],
+            ])
+
+            let nx = std.simd.f32x4.to_array(std.simd.f32x4.fma(vx4, vdt, px4))
+            let ny = std.simd.f32x4.to_array(std.simd.f32x4.fma(vy4, vdt, py4))
+            let nz = std.simd.f32x4.to_array(std.simd.f32x4.fma(vz4, vdt, pz4))
+
+            w.locals.data.px[k0] = nx[0]
+            w.locals.data.px[k1] = nx[1]
+            w.locals.data.px[k2] = nx[2]
+            w.locals.data.px[k3] = nx[3]
+
+            w.locals.data.py[k0] = ny[0]
+            w.locals.data.py[k1] = ny[1]
+            w.locals.data.py[k2] = ny[2]
+            w.locals.data.py[k3] = ny[3]
+
+            w.locals.data.pz[k0] = nz[0]
+            w.locals.data.pz[k1] = nz[1]
+            w.locals.data.pz[k2] = nz[2]
+            w.locals.data.pz[k3] = nz[3]
+        } else {
+            for j in i..(i + 4u64) {
+                let ej = w.velocities.dense_entity[j]
+                if w.locals.slot_of(ej) is .Some(lj) {
+                    let kj = lj.to_u64()
+                    w.locals.data.px[kj] = w.locals.data.px[kj] + w.velocities.data.vx[j] * dt
+                    w.locals.data.py[kj] = w.locals.data.py[kj] + w.velocities.data.vy[j] * dt
+                    w.locals.data.pz[kj] = w.locals.data.pz[kj] + w.velocities.data.vz[j] * dt
+                }
+            }
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        let ei = w.velocities.dense_entity[i]
+        if w.locals.slot_of(ei) is .Some(li) {
+            let ki = li.to_u64()
+            w.locals.data.px[ki] = w.locals.data.px[ki] + w.velocities.data.vx[i] * dt
+            w.locals.data.py[ki] = w.locals.data.py[ki] + w.velocities.data.vy[i] * dt
+            w.locals.data.pz[ki] = w.locals.data.pz[ki] + w.velocities.data.vz[i] * dt
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn local_mat_for(w: World, id: EntityId) -> math.Mat4 {
+    match w.locals.slot_of(id) {
+        .Some(slot) => w.locals.get_at(slot.to_u64()).to_mat4()
+        .None => math.Mat4.IDENTITY
+    }
+}
+
+priv fn write_world_mat(mut w: World, id: EntityId, m: math.Mat4) {
+    let packed = TransformWorld.from_mat4(m, 0u8)
+    match w.worlds.slot_of(id) {
+        .Some(slot) => w.worlds.set_at(slot.to_u64(), packed)
+        .None => w.worlds.insert(id, packed)
+    }
+}
+
+/// Propagates `TransformLocal` (`T * R * S`) into `TransformWorld` strictly in ascending
+/// hierarchy `depth` order using O(N + max_depth) counting sort inside `World`'s pre-allocated
+/// scratch buffers (zero heap allocations on warm frames).
+pub fn propagate_transforms(mut w: World) {
+    let n = w.hierarchy.len()
+    if n == 0u64 {
+        return
+    }
+    let max_depth = 0u64
+    for s in 0..n {
+        let d = w.hierarchy.data.depth[s].to_u64()
+        if d > max_depth {
+            max_depth = d
+        }
+    }
+    let buckets = max_depth + 2u64
+    w.depth_offsets.clear()
+    w.depth_cursor.clear()
+    w.depth_order.clear()
+    for _ in 0..buckets {
+        w.depth_offsets.push(0u32)
+    }
+    for s in 0..n {
+        let d = w.hierarchy.data.depth[s].to_u64()
+        w.depth_offsets[d + 1u64] = w.depth_offsets[d + 1u64] + 1u32
+    }
+    for d in 1..buckets {
+        w.depth_offsets[d] = w.depth_offsets[d] + w.depth_offsets[d - 1u64]
+    }
+    for d in 0..buckets {
+        w.depth_cursor.push(w.depth_offsets[d])
+    }
+    for _ in 0..n {
+        w.depth_order.push(0u32)
+    }
+    for s in 0..n {
+        let d = w.hierarchy.data.depth[s].to_u64()
+        let dst = w.depth_cursor[d].to_u64()
+        w.depth_order[dst] = s.to_u32()
+        w.depth_cursor[d] = w.depth_cursor[d] + 1u32
+    }
+    for pos in 0..n {
+        let hslot = w.depth_order[pos].to_u64()
+        let e = w.hierarchy.dense_entity[hslot]
+        let parent_index = w.hierarchy.data.parent_index[hslot]
+        let local_m = local_mat_for(w, e)
+        let world_m = if parent_index == NO_PARENT {
+            local_m
+        } else {
+            match w.worlds.slot_of_index(parent_index) {
+                .Some(pwslot) => w.worlds.get_at(pwslot.to_u64()).to_mat4().mul(local_m)
+                .None => local_m
+            }
+        }
+        write_world_mat(mut w, e, world_m)
+    }
+}

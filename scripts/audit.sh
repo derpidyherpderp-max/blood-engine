@@ -5,8 +5,8 @@ export PATH="$HOME/.local/blood:$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SCREENSHOT_PATH="${1:-/tmp/blood_m0_editor.png}"
-WIN_IR_PATH="/tmp/blood_m0_win_ir"
+SCREENSHOT_PATH="${1:-/tmp/blood_m1_studio.png}"
+WIN_IR_PATH="/tmp/blood_m1_win_ir"
 
 echo "=== [1/7] blood check --all-errors ==="
 blood check --all-errors
@@ -14,23 +14,31 @@ blood check --all-errors
 echo "=== [2/7] blood lint ==="
 blood lint
 
-echo "=== [3/7] blood test (full suite + --seeds 256 on VM & release) ==="
-blood test --engine vm
-blood test --seeds 256 --engine vm
-blood test --release
-blood test --seeds 256 --release
+echo "=== [3/7] blood test (VM & release + --seeds 256) ==="
+blood test --engine vm --skip-tag native
+blood test --seeds 256 --engine vm --skip-tag native
+blood test --release --skip-tag vm
+blood test --seeds 256 --release --skip-tag vm
 
 echo "=== [4/7] Regenerate ABI headers (blood_abi_gen.main) ==="
 blood run blood_abi_gen.main
 
-echo "=== [5/7] Build Linux backend (strict clang++ -std=c++17 -Wall -Wextra -Werror) ==="
+echo "=== [5/7] Build Linux backend & strict C11/C++17 header checks ==="
 ./native/build_linux.sh
+clang -std=c11 -Wall -Wextra -Werror -pedantic -x c -fsyntax-only native/blood_engine_abi.h
+clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -x c++ -fsyntax-only native/blood_engine_abi.h
 mkdir -p packages/editor/vendor/lib
 cp native/liblinux_backend.a packages/editor/vendor/lib/liblinux_backend.a
 
-echo "=== [6/7] Headless screenshot capture & pixel verification ==="
+echo "=== [6/7] Headless PBR screenshot, pick test, smoke test & pixel verification ==="
 rm -f "$SCREENSHOT_PATH"
 blood run blood_editor.main --release -- --headless-screenshot "$SCREENSHOT_PATH"
+PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
+echo "$PICK_OUT"
+echo "$PICK_OUT" | grep -q '^PICK_OK '
+SMOKE_OUT="$(blood run blood_editor.main --release -- --smoke-test)"
+echo "$SMOKE_OUT"
+echo "$SMOKE_OUT" | grep -q '^SMOKE_OK$'
 python3 - "$SCREENSHOT_PATH" <<'PY'
 import math
 import struct
@@ -126,14 +134,15 @@ print(
     f"PNG OK: {path} ({len(data)} bytes) {width}x{height} color_type={color_type} "
     f"mean_lum={mean_lum:.2f} stddev_lum={stddev_lum:.2f} unique_rgb_capped={len(unique_colors)}"
 )
-if mean_lum <= 1.0 or stddev_lum <= 1.0 or len(unique_colors) < 4:
-    raise SystemExit("FAIL: screenshot appears blank or flat")
+if mean_lum <= 5.0 or stddev_lum <= 10.0 or len(unique_colors) < 64:
+    raise SystemExit("FAIL: screenshot failed M1 PBR dynamic-range / shading checks")
 PY
 
 echo "=== [7/7] Windows 11 target IR emission check ==="
 rm -rf "$WIN_IR_PATH" "${WIN_IR_PATH}.ll"
 blood build blood_editor.main --emit ir --target x86_64-pc-windows-msvc -o "$WIN_IR_PATH"
-test -s "$WIN_IR_PATH" -o -s "${WIN_IR_PATH}.ll"
-ls -lh "$WIN_IR_PATH"*
+test -s "$WIN_IR_PATH/MANIFEST.txt"
+ls -lh "$WIN_IR_PATH/MANIFEST.txt"
+ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows IR files:", $1}'
 
-echo "=== ALL 7 MILESTONE 0 AUDIT GATES PASSED ==="
+echo "=== ALL 7 MILESTONE 1 AUDIT GATES PASSED ==="

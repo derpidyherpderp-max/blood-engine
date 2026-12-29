@@ -1,0 +1,141 @@
+namespace blood_ecs
+
+/// Sentinel index reserved for [[EntityId.NULL]].
+pub const INVALID_ENTITY_INDEX: u32 = 0xFFFF_FFFFu32
+
+/// Generational entity handle.
+///
+/// Reusing a freed slot always increments `gen` so stale handles fail liveness checks.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Invalid / empty entity handle.
+pub const EntityId.NULL: EntityId = EntityId {
+    index: INVALID_ENTITY_INDEX
+    gen: 0u32
+}
+
+/// Constructs an [[EntityId]] from slot `index` and generation `gen`.
+@inline
+pub fn EntityId.new(index: u32, gen: u32) -> EntityId {
+    EntityId { index, gen }
+}
+
+/// Returns `true` when `id` is [[EntityId.NULL]].
+@inline
+pub fn EntityId.is_null(id: EntityId) -> bool {
+    id.index == INVALID_ENTITY_INDEX
+}
+
+/// Generational slot allocator for [[EntityId]] handles with O(1) spawn, despawn, and liveness checks.
+pub struct EntityAllocator {
+    priv gens: Vec<u32>
+    priv alive: Vec<u8>
+    priv free_list: Vec<u32>
+    priv alive_total: u64
+}
+
+/// Creates an empty [[EntityAllocator]].
+pub fn EntityAllocator.new() -> EntityAllocator {
+    EntityAllocator {
+        gens: Vec.new()
+        alive: Vec.new()
+        free_list: Vec.new()
+        alive_total: 0u64
+    }
+}
+
+/// Creates an [[EntityAllocator]] pre-reserved for `cap` entity slots.
+pub fn EntityAllocator.with_capacity(cap: u64) -> EntityAllocator {
+    EntityAllocator {
+        gens: Vec.with_capacity(cap)
+        alive: Vec.with_capacity(cap)
+        free_list: Vec.with_capacity(cap)
+        alive_total: 0u64
+    }
+}
+
+/// Reserves capacity for at least `cap` entity slots so spawning stays allocation-free.
+pub fn EntityAllocator.reserve(mut a: EntityAllocator, cap: u64) {
+    if a.gens.len() < cap {
+        a.gens.reserve(cap - a.gens.len())
+    }
+    if a.alive.len() < cap {
+        a.alive.reserve(cap - a.alive.len())
+    }
+    if a.free_list.len() < cap {
+        a.free_list.reserve(cap - a.free_list.len())
+    }
+}
+
+/// Allocates a live [[EntityId]], reusing a freed slot with its bumped generation when available.
+pub fn EntityAllocator.spawn(mut a: EntityAllocator) -> EntityId {
+    let flen = a.free_list.len()
+    if flen > 0u64 {
+        let last = flen - 1u64
+        let idx = a.free_list[last]
+        a.free_list.truncate(last)
+        let slot = idx.to_u64()
+        a.alive[slot] = 1u8
+        a.alive_total = a.alive_total + 1u64
+        EntityId { index: idx, gen: a.gens[slot] }
+    } else {
+        let slot = a.gens.len()
+        assert slot < INVALID_ENTITY_INDEX.to_u64()
+        let idx = slot.to_u32()
+        a.gens.push(0u32)
+        a.alive.push(1u8)
+        a.alive_total = a.alive_total + 1u64
+        EntityId { index: idx, gen: 0u32 }
+    }
+}
+
+/// Despawns `id` if currently live, bumping its slot generation before returning it to the free list.
+///
+/// Returns `false` if `id` is null or stale.
+pub fn EntityAllocator.despawn(mut a: EntityAllocator, id: EntityId) -> bool {
+    if !a.is_alive(id) {
+        return false
+    }
+    let slot = id.index.to_u64()
+    a.alive[slot] = 0u8
+    a.gens[slot] = a.gens[slot].wrapping_add(1u32)
+    a.free_list.push(id.index)
+    a.alive_total = a.alive_total - 1u64
+    true
+}
+
+/// Returns `true` if `id` refers to a currently live entity slot with a matching generation.
+@inline
+pub fn EntityAllocator.is_alive(a: EntityAllocator, id: EntityId) -> bool {
+    if id.is_null() {
+        return false
+    }
+    let slot = id.index.to_u64()
+    slot < a.gens.len() && a.alive[slot] != 0u8 && a.gens[slot] == id.gen
+}
+
+/// Returns the current number of live entities.
+@inline
+pub fn EntityAllocator.alive_count(a: EntityAllocator) -> u64 {
+    a.alive_total
+}
+
+/// Returns the total number of allocated slots (live plus free).
+@inline
+pub fn EntityAllocator.slot_count(a: EntityAllocator) -> u64 {
+    a.gens.len()
+}
+
+/// Returns the current generation stored at `index`, or `None` if out of bounds.
+pub fn EntityAllocator.generation_at(a: EntityAllocator, index: u32) -> Option<u32> {
+    let slot = index.to_u64()
+    if slot < a.gens.len() {
+        .Some(a.gens[slot])
+    } else {
+        .None
+    }
+}

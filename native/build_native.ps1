@@ -3,11 +3,15 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ImGuiDir = Join-Path $ScriptDir 'imgui'
 $AbiHeader = Join-Path $ScriptDir 'blood_engine_abi.h'
+$HlslHeader = Join-Path $ScriptDir 'shaders_abi.hlsli'
 $BuildDir = Join-Path $ScriptDir 'build_win'
 $LibPath = Join-Path $ScriptDir 'd3d12_backend.lib'
 
 if (-not (Test-Path $AbiHeader)) {
     throw "Missing '$AbiHeader'. Run 'blood run blood_abi_gen.main' from the repository root first."
+}
+if (-not (Test-Path $HlslHeader)) {
+    throw "Missing '$HlslHeader'. Run 'blood run blood_abi_gen.main' from the repository root first."
 }
 
 $RequiredImGuiFiles = @(

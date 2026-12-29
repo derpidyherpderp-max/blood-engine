@@ -1,0 +1,261 @@
+/// Virtual-filesystem-compatible asset scanner, `.meta.json` GUID persistence, and hot reloader.
+namespace blood_assets
+
+/// High-level asset category inferred from file extension.
+@derive(Copy, Eq, Show)
+pub enum AssetKind {
+    Scene,
+    Mesh,
+    Texture,
+    Shader,
+    Script,
+    Audio,
+    Other,
+}
+
+/// Stable string label for `AssetKind`, persisted in `.meta.json`.
+pub fn AssetKind.as_str(k: AssetKind) -> str {
+    match k {
+        .Scene => "scene",
+        .Mesh => "mesh",
+        .Texture => "texture",
+        .Shader => "shader",
+        .Script => "script",
+        .Audio => "audio",
+        .Other => "other",
+    }
+}
+
+/// Classifies an asset path by lowercase extension.
+pub fn classify_asset(path: str) -> AssetKind {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".bscene.json") {
+        return .Scene
+    }
+    if lower.ends_with(".obj")
+        || lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+        || lower.ends_with(".fbx")
+    {
+        return .Mesh
+    }
+    if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".qoi")
+    {
+        return .Texture
+    }
+    if lower.ends_with(".hlsl")
+        || lower.ends_with(".wgsl")
+        || lower.ends_with(".hlsli")
+    {
+        return .Shader
+    }
+    if lower.ends_with(".lua") || lower.ends_with(".bp.json") {
+        return .Script
+    }
+    if lower.ends_with(".wav") || lower.ends_with(".flac") {
+        return .Audio
+    }
+    .Other
+}
+
+/// Indexed metadata record for a discovered asset file.
+pub struct AssetRecord {
+    pub guid: AssetGuid,
+    pub kind: AssetKind,
+    pub rel_path: str,
+    pub size_bytes: u64,
+    pub content_hash: AssetGuid,
+}
+
+/// Change notification returned by `AssetServer.poll_hot_reload`.
+pub struct AssetChange {
+    pub guid: AssetGuid,
+    pub rel_path: str,
+    pub kind: AssetKind,
+}
+
+/// Scans an asset root directory, persists `.meta.json` GUID sidecars, and detects content changes.
+pub struct AssetServer {
+    priv root: str,
+    priv records: Vec<AssetRecord>,
+}
+
+priv fn io_err(msg: str) -> AssetError {
+    AssetError { kind: "asset_io", msg: msg.clone() }
+}
+
+priv fn meta_path_for(full_path: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(full_path.len() + 10u64)
+    buf.push_str(full_path)
+    buf.push_str(".meta.json")
+    buf.into_str_lossy()
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    buf.push_str(s)
+    buf.into_vec()
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AssetError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_err("failed to read asset file"),
+    }
+}
+
+priv fn read_or_create_guid(
+    full_path: str,
+    rel_path: str,
+    kind: AssetKind,
+) -> AssetGuid needs { std.sys.Fs } fails { AssetError } {
+    let meta_path = meta_path_for(full_path)
+    let has_meta = try {
+        std.sys.Fs.exists(meta_path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_err("failed to stat asset metadata sidecar"),
+    }
+    if has_meta {
+        let text = try {
+            std.sys.Fs.read_text(meta_path)?
+        } catch {
+            std.sys.IoError { .. } => fail io_err("failed to read asset metadata sidecar"),
+            std.Malformed => fail AssetError { kind: "meta_utf8", msg: "metadata sidecar is not valid UTF-8" },
+        }
+        let meta = try {
+            std.json.decode<AssetMeta>(text)?
+        } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => fail AssetError { kind: "meta_json", msg: "invalid metadata sidecar JSON" },
+        }
+        match AssetGuid.from_hex(meta.guid) {
+            .Some(g) => return g,
+            .None => fail AssetError { kind: "meta_guid", msg: "metadata sidecar has invalid 32-hex GUID" },
+        }
+    }
+
+    let guid = AssetGuid.from_path(rel_path)
+    let meta = AssetMeta {
+        guid: guid.to_hex(),
+        kind: kind.as_str(),
+        source_path: rel_path.clone(),
+        version: 1u32,
+    }
+    let encoded = std.json.encode(meta)
+    let bytes = str_to_vec_u8(encoded)
+    try {
+        std.sys.Fs.write(meta_path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail io_err("failed to write asset metadata sidecar"),
+    }
+    guid
+}
+
+/// Creates an empty `AssetServer` ready to scan a root directory.
+pub fn AssetServer.new() -> AssetServer {
+    AssetServer { root: "", records: Vec.new() }
+}
+
+/// Returns a read-only view of all scanned asset records.
+pub fn AssetServer.records(s: AssetServer) -> [AssetRecord] {
+    s.records.view_of()
+}
+
+/// Looks up an asset's stable GUID by its root-relative path.
+pub fn AssetServer.find_by_path(s: AssetServer, rel_path: str) -> Option<AssetGuid> {
+    for rec in s.records.view_of() {
+        if rec.rel_path == rel_path {
+            return .Some(rec.guid)
+        }
+    }
+    .None
+}
+
+priv fn list_dir_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { AssetError } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_err("failed to list asset directory"),
+    }
+}
+
+/// Recursively scans `root`, creating or reading `.meta.json` sidecars, and returns asset count.
+pub fn AssetServer.scan(mut s: AssetServer, root: str) -> u64 needs { std.sys.Fs } fails { AssetError } {
+    s.root = root.clone()
+    s.records.clear()
+
+    let pending_dirs: Vec<str> = Vec.new()
+    pending_dirs.push("")
+
+    while pending_dirs.len() > 0u64 {
+        let rel_dir = try {
+            pending_dirs.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let entries = if rel_dir.is_empty() {
+            list_dir_entries(root)?
+        } else {
+            let full_dir = std.path.join(root, rel_dir)
+            list_dir_entries(full_dir)?
+        }
+
+        for entry in entries {
+            if entry.name.ends_with(".meta.json") {
+                continue
+            }
+            let rel_path = if rel_dir.is_empty() {
+                entry.name
+            } else {
+                std.path.join(rel_dir, entry.name)
+            }
+            match entry.kind {
+                .Dir => {
+                    pending_dirs.push(rel_path)
+                },
+                .File => {
+                    let full_path = std.path.join(root, rel_path)
+                    let kind = classify_asset(rel_path)
+                    let guid = read_or_create_guid(full_path, rel_path, kind)?
+                    let bytes = read_file_bytes(full_path)?
+                    let size_bytes = bytes.len()
+                    let content_hash = AssetGuid.from_bytes(bytes.view_of())
+                    s.records.push(AssetRecord {
+                        guid,
+                        kind,
+                        rel_path,
+                        size_bytes,
+                        content_hash,
+                    })
+                },
+                .Symlink | .Other => continue,
+            }
+        }
+    }
+    s.records.len()
+}
+
+/// Re-checks scanned assets by size and FNV-1a-128 content hash, returning any modified entries.
+pub fn AssetServer.poll_hot_reload(mut s: AssetServer) -> Vec<AssetChange> needs { std.sys.Fs } fails { AssetError } {
+    let changes: Vec<AssetChange> = Vec.new()
+    for i in 0..s.records.len() {
+        let full_path = std.path.join(s.root, s.records[i].rel_path)
+        let bytes = read_file_bytes(full_path)?
+        let new_size = bytes.len()
+        let new_hash = AssetGuid.from_bytes(bytes.view_of())
+        if new_size != s.records[i].size_bytes || new_hash != s.records[i].content_hash {
+            s.records[i].size_bytes = new_size
+            s.records[i].content_hash = new_hash
+            changes.push(AssetChange {
+                guid: s.records[i].guid,
+                rel_path: s.records[i].rel_path.clone(),
+                kind: s.records[i].kind,
+            })
+        }
+    }
+    changes
+}

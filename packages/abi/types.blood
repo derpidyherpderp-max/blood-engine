@@ -1,54 +1,54 @@
-/// Shared `@repr(C)` FFI contract structs and header generators for Blood Engine.
+/// Shared `@repr(C)` FFI contract structs and header generators for Blood Engine (M1).
 /// All native backends (DirectX 12 on Windows 11, software rasterizer on Linux) consume
 /// `native/blood_engine_abi.h`; HLSL shaders consume `native/shaders_abi.hlsli`.
 namespace blood_abi
 
-/// Per-instance cube transform and RGB color sent to the renderer (36 bytes, align 4).
+/// Interleaved mesh vertex sent across `gfx_upload_mesh` (32 bytes, align 4).
+@repr(C) @derive(Copy, abi.C, abi.Hlsl)
+pub struct MeshVertex {
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub u: f32,
+    pub v: f32,
+}
+
+/// Per-instance column-major 4x4 transform, PBR material, mesh, and entity ID (96 bytes, align 4).
 @repr(C) @derive(Copy, abi.C, abi.Hlsl)
 pub struct RenderInstance {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub sx: f32,
-    pub sy: f32,
-    pub sz: f32,
+    pub model_c0: [f32; 4],
+    pub model_c1: [f32; 4],
+    pub model_c2: [f32; 4],
+    pub model_c3: [f32; 4],
     pub r: f32,
     pub g: f32,
     pub b: f32,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: f32,
+    pub mesh_id: u32,
+    pub entity_id: u32,
 }
 
-/// Camera world position and Euler look angles in radians (20 bytes, align 4).
+/// Per-frame camera matrices, eye position, and directional sun parameters (160 bytes, align 4).
 @repr(C) @derive(Copy, abi.C, abi.Hlsl)
-pub struct CameraState {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub yaw: f32,
-    pub pitch: f32,
+pub struct CameraFrame {
+    pub view_proj: [f32; 16],
+    pub inv_view_proj: [f32; 16],
+    pub eye_x: f32,
+    pub eye_y: f32,
+    pub eye_z: f32,
+    pub near_z: f32,
+    pub sun_dx: f32,
+    pub sun_dy: f32,
+    pub sun_dz: f32,
+    pub sun_intensity: f32,
 }
 
-/// Serialized scene graph node exchanged across `gfx_save_scene` / `gfx_load_scene_*` (48 bytes, align 4).
-/// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
-@repr(C) @derive(Copy, abi.C)
-pub struct NodeData {
-    pub id: u32,
-    pub parent: i32,
-    pub active: u8,
-    pub selectable: u8,
-    pub pad0: u8,
-    pub pad1: u8,
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub sx: f32,
-    pub sy: f32,
-    pub sz: f32,
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
-}
-
-/// Per-frame keyboard, mouse, and viewport state returned by `gfx_poll_input` (48 bytes, align 4).
+/// Per-frame keyboard, mouse, viewport, and hovered pick state returned by `gfx_poll_input` (60 bytes, align 4).
 /// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
 @repr(C) @derive(Copy, abi.C)
 pub struct InputSnapshot {
@@ -60,53 +60,117 @@ pub struct InputSnapshot {
     pub key_d: u8,
     pub key_q: u8,
     pub key_e: u8,
-    pub mouse_rmb: u8,
-    pub mouse_lmb: u8,
+    pub key_r: u8,
+    pub key_f: u8,
+    pub key_n: u8,
+    pub key_c: u8,
+    pub key_del: u8,
+    pub key_z: u8,
+    pub key_y: u8,
+    pub key_ctrl: u8,
+    pub key_shift: u8,
+    pub key_space: u8,
     pub key_up: u8,
     pub key_down: u8,
     pub key_left: u8,
     pub key_right: u8,
-    pub key_r: u8,
-    pub key_f: u8,
-    pub key_minus: u8,
-    pub key_plus: u8,
-    pub key_n: u8,
-    pub key_c: u8,
-    pub key_del: u8,
+    pub mouse_lmb: u8,
+    pub mouse_rmb: u8,
+    pub mouse_mmb: u8,
     pub ui_wants_mouse: u8,
     pub ui_wants_keyboard: u8,
     pub pad0: u8,
+    pub scroll_delta: f32,
     pub mouse_dx: i32,
     pub mouse_dy: i32,
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub viewport_w: i32,
     pub viewport_h: i32,
+    pub hovered_entity_id: u32,
 }
 
-/// Editor inspector and toolbar action bridge synced across `gfx_submit_frame` (52 bytes, align 4).
+/// Editor stats, selected entity inspector, and action flags synced across `gfx_submit_frame` (112 bytes, align 8).
 /// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
 @repr(C) @derive(Copy, abi.C)
 pub struct EditorUiState {
-    pub selected_id: i32,
-    pub node_count: i32,
-    pub sel_x: f32,
-    pub sel_y: f32,
-    pub sel_z: f32,
+    pub selected_entity_id: u32,
+    pub entity_count: u32,
+    pub draw_calls: u32,
+    pub tri_count: u32,
+    pub frame_heap_allocs: u64,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub sel_px: f32,
+    pub sel_py: f32,
+    pub sel_pz: f32,
+    pub sel_rx: f32,
+    pub sel_ry: f32,
+    pub sel_rz: f32,
     pub sel_sx: f32,
     pub sel_sy: f32,
     pub sel_sz: f32,
     pub sel_r: f32,
     pub sel_g: f32,
     pub sel_b: f32,
+    pub sel_metallic: f32,
+    pub sel_roughness: f32,
+    pub sel_emissive: f32,
+    pub gizmo_mode: u8,
+    pub is_playing: u8,
+    pub is_paused: u8,
+    pub can_undo: u8,
+    pub can_redo: u8,
     pub sel_changed: u8,
-    pub act_spawn: u8,
+    pub act_spawn_mesh: u8,
     pub act_duplicate: u8,
     pub act_delete: u8,
-    pub is_playing: u8,
+    pub act_undo: u8,
+    pub act_redo: u8,
     pub act_toggle_play: u8,
+    pub act_toggle_pause: u8,
+    pub act_step_frame: u8,
     pub act_save: u8,
     pub act_load: u8,
+    pub act_reparent_root: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+}
+
+/// Scene hierarchy panel entry sent across `gfx_submit_frame` (48 bytes, align 4).
+/// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
+@repr(C) @derive(Copy, abi.C)
+pub struct HierarchyItem {
+    pub entity_id: u32,
+    pub parent_id: u32,
+    pub depth: u16,
+    pub mesh_id: u16,
+    pub flags: u32,
+    pub name: [u8; 32],
+}
+
+/// Asset browser panel entry sent across `gfx_submit_frame` (80 bytes, align 4).
+/// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
+@repr(C) @derive(Copy, abi.C)
+pub struct AssetEntry {
+    pub kind: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub id: u32,
+    pub label: [u8; 72],
+}
+
+/// Editor console log entry sent across `gfx_submit_frame` (132 bytes, align 1: all fields are `u8`).
+/// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
+@repr(C) @derive(Copy, abi.C)
+pub struct ConsoleEntry {
+    pub level: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub text: [u8; 128],
 }
 
 priv fn c_compat_preamble() -> str {
@@ -132,12 +196,11 @@ priv fn c_gfx_prototypes() -> str {
     out.push("extern \"C\" {\n")
     out.push("#endif\n\n")
     out.push("int32_t gfx_init(const char* title, int32_t width, int32_t height);\n")
+    out.push("int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);\n")
     out.push("void gfx_poll_input(InputSnapshot* out);\n")
-    out.push("void gfx_submit_frame(const CameraState* cam, const RenderInstance* instances, size_t count, EditorUiState* ui);\n")
+    out.push("void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, size_t inst_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);\n")
+    out.push("uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y);\n")
     out.push("int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int32_t height);\n")
-    out.push("int32_t gfx_save_scene(const NodeData* nodes, size_t count);\n")
-    out.push("int32_t gfx_load_scene_begin(void);\n")
-    out.push("void gfx_load_scene_get(int32_t index, NodeData* out);\n")
     out.push("void gfx_shutdown(void);\n\n")
     out.push("#ifdef __cplusplus\n")
     out.push("}\n")
@@ -145,36 +208,44 @@ priv fn c_gfx_prototypes() -> str {
     out
 }
 
-/// Generate `native/blood_engine_abi.h` containing all 5 FFI structs, layout assertions,
-/// C++17 compatibility macros, and all 8 `extern "C"` `gfx_*` prototypes.
+/// Generate `native/blood_engine_abi.h` containing all 8 FFI structs, layout assertions,
+/// C++17 compatibility macros, and all 7 `extern "C"` `gfx_*` prototypes.
 pub fn gen_c_header() -> str {
+    let mv: Option<MeshVertex> = Option.None
     let ri: Option<RenderInstance> = Option.None
-    let cam: Option<CameraState> = Option.None
-    let node: Option<NodeData> = Option.None
+    let cam: Option<CameraFrame> = Option.None
     let inp: Option<InputSnapshot> = Option.None
     let ui: Option<EditorUiState> = Option.None
+    let hier: Option<HierarchyItem> = Option.None
+    let asset: Option<AssetEntry> = Option.None
+    let log: Option<ConsoleEntry> = Option.None
     let decls: Vec<str> = [
         c_compat_preamble(),
+        abi.C.c_decl(mv),
         abi.C.c_decl(ri),
         abi.C.c_decl(cam),
-        abi.C.c_decl(node),
         abi.C.c_decl(inp),
         abi.C.c_decl(ui),
+        abi.C.c_decl(hier),
+        abi.C.c_decl(asset),
+        abi.C.c_decl(log),
         c_gfx_prototypes(),
     ]
     abi.c_header("BLOOD_ENGINE_ABI_H", decls)
 }
 
 /// Generate `native/shaders_abi.hlsli` containing HLSL SM 6.x scalar-packed definitions
-/// for the GPU-facing structs (`RenderInstance` and `CameraState`).
+/// for the GPU-facing structs (`MeshVertex`, `RenderInstance`, and `CameraFrame`).
 pub fn gen_hlsl_header() -> str {
+    let mv: Option<MeshVertex> = Option.None
     let ri: Option<RenderInstance> = Option.None
-    let cam: Option<CameraState> = Option.None
+    let cam: Option<CameraFrame> = Option.None
     let note: str = "// Generated by blood_abi_gen.main — do not edit by hand.\n"
-    note.push("// CPU-only structs (NodeData, InputSnapshot, EditorUiState) contain u8 fields,\n")
-    note.push("// which HLSL SM 6.x does not support, and are emitted only in blood_engine_abi.h.\n")
+    note.push("// CPU-only structs (InputSnapshot, EditorUiState, HierarchyItem, AssetEntry, ConsoleEntry)\n")
+    note.push("// contain u8 fields, which HLSL SM 6.x does not support, and are emitted only in blood_engine_abi.h.\n")
     let decls: Vec<str> = [
         note,
+        abi.Hlsl.hlsl_decl(mv),
         abi.Hlsl.hlsl_decl(ri),
         abi.Hlsl.hlsl_decl(cam),
     ]

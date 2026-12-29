@@ -1,0 +1,16 @@
+/// Scene document, SignalBus, bounded Undo/Redo history, PIE lifecycle,
+/// versioned `.bscene.json` serialization, and prefabs for Blood Engine.
+Package {
+    name: "blood_scene"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "blood_ecs" }
+        Dep { name: "blood_assets", caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

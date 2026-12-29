@@ -1,0 +1,49 @@
+/// RGBA8 CPU texture container, `pkg/image` decoder bridge, and procedural checkerboard texture.
+namespace blood_assets
+
+/// Tightly packed RGBA8 image pixels (`pixels.len() == width * height * 4`).
+pub struct TextureData {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Decodes PNG, JPEG, WebP, QOI, BMP, GIF, PPM, TGA, or TIFF bytes into RGBA8 pixels via `pkg/image`.
+pub fn decode_texture(bytes: [u8]) -> TextureData fails { AssetError } {
+    let img = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        image.Error.Malformed => fail AssetError { kind: "texture_malformed", msg: "malformed image data" },
+        image.Error.Unsupported => fail AssetError { kind: "texture_unsupported", msg: "unsupported image format" },
+        image.Error.PixelLimit { w: _, h: _ } => fail AssetError { kind: "texture_limit", msg: "image exceeds pixel limit" },
+    }
+    TextureData { width: img.w, height: img.h, pixels: move img.pixels }
+}
+
+/// Generates a square RGBA8 checkerboard texture of dimensions `size x size`.
+pub fn gen_checkerboard_texture(size: u32, cell: u32) -> TextureData {
+    let s = if size == 0u32 { 1u32 } else { size }
+    let c = if cell == 0u32 { 1u32 } else { cell }
+    let pixel_count = s.to_u64() * s.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity_u8(pixel_count * 4u64)
+
+    for y in 0..s {
+        let cy = y / c
+        for x in 0..s {
+            let cx = x / c
+            let light = ((cx + cy) & 1u32) == 0u32
+            if light {
+                pixels.push(210u8)
+                pixels.push(214u8)
+                pixels.push(220u8)
+                pixels.push(255u8)
+            } else {
+                pixels.push(56u8)
+                pixels.push(62u8)
+                pixels.push(74u8)
+                pixels.push(255u8)
+            }
+        }
+    }
+    TextureData { width: s, height: s, pixels: move pixels }
+}

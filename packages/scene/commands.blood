@@ -1,0 +1,156 @@
+/// Live-only scene snapshots and bounded Undo/Redo command history.
+namespace blood_scene
+
+/// Maximum number of Undo snapshots retained by [[CommandHistory]].
+pub const MAX_HISTORY: u64 = 64u64
+
+/// Complete snapshot of one live entity using remapped dense parent slot indices.
+pub struct EntitySnap {
+    pub name: str
+    pub parent_index: u32
+    pub local: blood_ecs.TransformLocal
+    pub mesh: Option<blood_ecs.MeshComp>
+    pub light: Option<blood_ecs.LightComp>
+    pub camera: Option<blood_ecs.CameraComp>
+    pub velocity: Option<blood_ecs.VelocityComp>
+}
+
+/// Returns an owned copy of `src`.
+pub fn EntitySnap.duplicate(src: view EntitySnap) -> EntitySnap {
+    EntitySnap {
+        name: src.name.clone()
+        parent_index: src.parent_index
+        local: src.local
+        mesh: src.mesh
+        light: src.light
+        camera: src.camera
+        velocity: src.velocity
+    }
+}
+
+/// Dense snapshot of all live entities (no tombstones), camera pose, and remapped selection.
+pub struct SceneSnapshot {
+    pub entities: Vec<EntitySnap>
+    pub camera_pos: math.Vec3
+    pub camera_yaw: f32
+    pub camera_pitch: f32
+    pub selected: Option<blood_ecs.EntityId>
+}
+
+/// Returns an owned copy of `snap`.
+pub fn SceneSnapshot.duplicate(snap: view SceneSnapshot) -> SceneSnapshot {
+    let n = snap.entities.len()
+    let copied: Vec<EntitySnap> = Vec.with_capacity(n)
+    for i in 0..n {
+        copied.push(EntitySnap.duplicate(snap.entities[i]))
+    }
+    SceneSnapshot {
+        entities: copied
+        camera_pos: snap.camera_pos
+        camera_yaw: snap.camera_yaw
+        camera_pitch: snap.camera_pitch
+        selected: snap.selected
+    }
+}
+
+/// Bounded Undo/Redo stack storing live-only [[SceneSnapshot]] states.
+pub struct CommandHistory {
+    priv undo_stack: Vec<SceneSnapshot>
+    priv redo_stack: Vec<SceneSnapshot>
+}
+
+/// Creates an empty [[CommandHistory]].
+pub fn CommandHistory.new() -> CommandHistory {
+    CommandHistory {
+        undo_stack: Vec.new()
+        redo_stack: Vec.new()
+    }
+}
+
+/// Drops the oldest entry from `stack` in place so history length remains bounded by [[MAX_HISTORY]].
+priv fn drop_oldest_snapshot(mut stack: Vec<SceneSnapshot>) {
+    let n = stack.len()
+    if n == 0u64 {
+        return
+    }
+    let last = n - 1u64
+    let i = 0u64
+    while i < last {
+        let next = SceneSnapshot.duplicate(stack[i + 1u64])
+        let _old = std.mem.replace(mut stack[i], next)
+        i = i + 1u64
+    }
+    stack.truncate(last)
+}
+
+/// Pops the most recent snapshot from `stack`, returning `None` when empty.
+priv fn pop_snapshot(mut stack: Vec<SceneSnapshot>) -> Option<SceneSnapshot> {
+    let n = stack.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top = SceneSnapshot.duplicate(stack[n - 1u64])
+    stack.truncate(n - 1u64)
+    .Some(top)
+}
+
+/// Pushes a pre-edit snapshot onto the Undo stack, clears the Redo stack, and enforces [[MAX_HISTORY]].
+pub fn CommandHistory.push_snapshot(mut h: CommandHistory, move snap: SceneSnapshot) {
+    h.redo_stack.clear()
+    h.undo_stack.push(snap)
+    while h.undo_stack.len() > MAX_HISTORY {
+        drop_oldest_snapshot(mut h.undo_stack)
+    }
+}
+
+/// Returns `true` when at least one Undo snapshot is available.
+@inline
+pub fn CommandHistory.can_undo(h: CommandHistory) -> bool {
+    h.undo_stack.len() > 0u64
+}
+
+/// Returns `true` when at least one Redo snapshot is available.
+@inline
+pub fn CommandHistory.can_redo(h: CommandHistory) -> bool {
+    h.redo_stack.len() > 0u64
+}
+
+/// Returns the number of Undo snapshots currently stored.
+@inline
+pub fn CommandHistory.undo_len(h: CommandHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+/// Returns the number of Redo snapshots currently stored.
+@inline
+pub fn CommandHistory.redo_len(h: CommandHistory) -> u64 {
+    h.redo_stack.len()
+}
+
+/// Moves `current` onto the Redo stack and returns the previous Undo snapshot, if any.
+pub fn CommandHistory.undo(mut h: CommandHistory, move current: SceneSnapshot) -> Option<SceneSnapshot> {
+    match pop_snapshot(mut h.undo_stack) {
+        .None => .None
+        .Some(prev) => {
+            h.redo_stack.push(current)
+            .Some(prev)
+        }
+    }
+}
+
+/// Moves `current` onto the Undo stack and returns the next Redo snapshot, if any.
+pub fn CommandHistory.redo(mut h: CommandHistory, move current: SceneSnapshot) -> Option<SceneSnapshot> {
+    match pop_snapshot(mut h.redo_stack) {
+        .None => .None
+        .Some(next) => {
+            h.undo_stack.push(current)
+            .Some(next)
+        }
+    }
+}
+
+/// Clears both Undo and Redo stacks while keeping backing vector capacities.
+pub fn CommandHistory.clear(mut h: CommandHistory) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+}

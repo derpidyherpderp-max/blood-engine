@@ -1,0 +1,14 @@
+/// Asset GUIDs, procedural mesh generation, OBJ/GLB loaders, texture decoding, and asset server.
+Package {
+    name: "blood_assets"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

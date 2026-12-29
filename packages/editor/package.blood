@@ -1,10 +1,15 @@
+/// Core Blood Engine Studio editor application (Milestone 1).
 Package {
     name: "blood_editor"
     version: "0.1.0"
     entry: "blood_editor.main"
-    caps: [.Fs, .Env, .Stdio]
+    caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
         Dep { name: "blood_abi" }
+        Dep { name: "blood_ecs" }
+        Dep { name: "blood_assets", caps: [.Fs] }
+        Dep { name: "blood_scene", caps: [.Fs] }
+        Dep { name: "math", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]
     test_deps: [

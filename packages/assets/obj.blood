@@ -1,0 +1,362 @@
+/// Safe Wavefront OBJ text parser supporting `v`, `vt`, `vn`, and fan-triangulated `f`.
+namespace blood_assets
+
+priv const MAX_OBJ_VERTICES: u64 = 16_777_216u64
+
+@derive(Copy)
+priv struct ObjCorner {
+    priv pos: u64,
+    priv uv: Option<u64>,
+    priv norm: Option<u64>,
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn slice_eq_ascii(bytes: [u8], expected: view str) -> bool {
+    if bytes.len() != expected.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_line(bytes: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && is_ws(bytes[s]) {
+        s += 1u64
+    }
+    while e > s && is_ws(bytes[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn next_token(bytes: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let p = pos
+    while p < end && is_ws(bytes[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        return .None
+    }
+    let start = p
+    while p < end && !is_ws(bytes[p]) {
+        p += 1u64
+    }
+    .Some((start, p, p))
+}
+
+priv fn parse_finite_f32(tok: [u8]) -> f32 fails { AssetError } {
+    let val = try {
+        std.num.parse_f32_bytes(tok)?
+    } catch {
+        std.Malformed => fail AssetError { kind: "obj_float", msg: "invalid floating-point number" },
+    }
+    if !std.f32.is_finite(val) {
+        fail AssetError { kind: "obj_float", msg: "non-finite floating-point number" }
+    }
+    val
+}
+
+priv fn parse_obj_index(tok: [u8], count: u64) -> u64 fails { AssetError } {
+    if tok.len() == 0u64 || count == 0u64 {
+        fail AssetError { kind: "obj_index", msg: "empty or out-of-range OBJ index" }
+    }
+    let raw = try {
+        std.num.parse_i64_bytes(tok)?
+    } catch {
+        std.Malformed => fail AssetError { kind: "obj_index", msg: "malformed OBJ index" },
+        std.Overflow => fail AssetError { kind: "obj_index", msg: "overflowing OBJ index" },
+    }
+    if raw > 0i64 {
+        let idx = (raw - 1i64).to_u64()
+        if idx >= count {
+            fail AssetError { kind: "obj_index", msg: "OBJ index exceeds attribute array length" }
+        }
+        return idx
+    }
+    if raw < 0i64 {
+        if count > 9_223_372_036_854_775_807u64 {
+            fail AssetError { kind: "obj_index", msg: "attribute array too large for relative index" }
+        }
+        let mag = if raw == -9_223_372_036_854_775_807i64 - 1i64 {
+            fail AssetError { kind: "obj_index", msg: "negative OBJ index out of range" }
+        } else {
+            (-raw).to_u64()
+        }
+        if mag > count {
+            fail AssetError { kind: "obj_index", msg: "relative OBJ index out of range" }
+        }
+        return count - mag
+    }
+    fail AssetError { kind: "obj_index", msg: "OBJ indices are 1-based; zero is invalid" }
+}
+
+priv fn find_slash(tok: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < tok.len() {
+        if tok[i] == 47u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_face_corner(
+    tok: [u8],
+    pos_count: u64,
+    uv_count: u64,
+    norm_count: u64,
+) -> ObjCorner fails { AssetError } {
+    if tok.len() == 0u64 {
+        fail AssetError { kind: "obj_face", msg: "empty face vertex token" }
+    }
+    match find_slash(tok, 0u64) {
+        .None => {
+            let p = parse_obj_index(tok, pos_count)?
+            ObjCorner { pos: p, uv: .None, norm: .None }
+        },
+        .Some(s1) => {
+            let p = parse_obj_index(tok[0..s1], pos_count)?
+            match find_slash(tok, s1 + 1u64) {
+                .None => {
+                    let t = parse_obj_index(tok[s1 + 1u64..tok.len()], uv_count)?
+                    ObjCorner { pos: p, uv: .Some(t), norm: .None }
+                },
+                .Some(s2) => {
+                    if find_slash(tok, s2 + 1u64) is .Some(_) {
+                        fail AssetError { kind: "obj_face", msg: "too many slashes in face vertex" }
+                    }
+                    let uv_part = tok[s1 + 1u64..s2]
+                    let norm_part = tok[s2 + 1u64..tok.len()]
+                    let uv: Option<u64> = if uv_part.len() == 0u64 {
+                        .None
+                    } else {
+                        .Some(parse_obj_index(uv_part, uv_count)?)
+                    }
+                    let norm: Option<u64> = if norm_part.len() == 0u64 {
+                        .None
+                    } else {
+                        .Some(parse_obj_index(norm_part, norm_count)?)
+                    }
+                    ObjCorner { pos: p, uv, norm }
+                },
+            }
+        },
+    }
+}
+
+priv fn is_ignored_directive(dir: [u8]) -> bool {
+    slice_eq_ascii(dir, "o")
+        || slice_eq_ascii(dir, "g")
+        || slice_eq_ascii(dir, "s")
+        || slice_eq_ascii(dir, "mtllib")
+        || slice_eq_ascii(dir, "usemtl")
+        || slice_eq_ascii(dir, "l")
+        || slice_eq_ascii(dir, "p")
+        || slice_eq_ascii(dir, "vp")
+}
+
+priv fn emit_obj_triangle(
+    c0: ObjCorner,
+    c1: ObjCorner,
+    c2: ObjCorner,
+    positions: [math.Vec3],
+    uvs: [math.Vec2],
+    normals: [math.Vec3],
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) fails { AssetError } {
+    let p0 = positions[c0.pos]
+    let p1 = positions[c1.pos]
+    let p2 = positions[c2.pos]
+
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let face_opt = e1.cross(e2).try_normalize()
+    let has_all_norms = c0.norm.is_some() && c1.norm.is_some() && c2.norm.is_some()
+
+    // Skip degenerate zero-area triangles when we need a fallback flat normal.
+    let face_norm = match face_opt {
+        .Some(fnv) => fnv,
+        .None => {
+            if !has_all_norms {
+                return
+            }
+            math.Vec3.Y
+        },
+    }
+
+    if vertices.len() + 3u64 > MAX_OBJ_VERTICES {
+        fail AssetError { kind: "obj_limit", msg: "OBJ vertex count exceeds safety limit" }
+    }
+
+    let n0 = match c0.norm {
+        .Some(ni) => normals[ni].try_normalize() ?? face_norm,
+        .None => face_norm,
+    }
+    let n1 = match c1.norm {
+        .Some(ni) => normals[ni].try_normalize() ?? face_norm,
+        .None => face_norm,
+    }
+    let n2 = match c2.norm {
+        .Some(ni) => normals[ni].try_normalize() ?? face_norm,
+        .None => face_norm,
+    }
+
+    let t0 = match c0.uv {
+        .Some(ti) => uvs[ti],
+        .None => math.Vec2.ZERO,
+    }
+    let t1 = match c1.uv {
+        .Some(ti) => uvs[ti],
+        .None => math.Vec2.ZERO,
+    }
+    let t2 = match c2.uv {
+        .Some(ti) => uvs[ti],
+        .None => math.Vec2.ZERO,
+    }
+
+    let base = vertices.len().to_u32()
+    vertices.push(Vertex { px: p0.x, py: p0.y, pz: p0.z, nx: n0.x, ny: n0.y, nz: n0.z, u: t0.x, v: t0.y })
+    vertices.push(Vertex { px: p1.x, py: p1.y, pz: p1.z, nx: n1.x, ny: n1.y, nz: n1.z, u: t1.x, v: t1.y })
+    vertices.push(Vertex { px: p2.x, py: p2.y, pz: p2.z, nx: n2.x, ny: n2.y, nz: n2.z, u: t2.x, v: t2.y })
+    indices.push(base)
+    indices.push(base + 1u32)
+    indices.push(base + 2u32)
+}
+
+/// Parses a Wavefront OBJ string into an indexed triangle `MeshData` with unit normals.
+/// Never traps on malformed, truncated, or empty inputs; returns `AssetError` instead.
+pub fn load_obj_str(name: str, src: str) -> MeshData fails { AssetError } {
+    let raw_buf = std.bytes.Bytes.with_capacity(src.len())
+    raw_buf.push_str(src)
+    let raw = raw_buf.view_of()
+
+    let positions: Vec<math.Vec3> = Vec.new()
+    let uvs: Vec<math.Vec2> = Vec.new()
+    let normals: Vec<math.Vec3> = Vec.new()
+    let vertices: Vec<Vertex> = Vec.new()
+    let indices: Vec<u32> = Vec.new()
+    let face_corners: Vec<ObjCorner> = Vec.new()
+
+    let line_start = 0u64
+    let n = raw.len()
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && raw[line_end] != 10u8 {
+            line_end += 1u64
+        }
+        let (ts, te) = trim_line(raw, line_start, line_end)
+        line_start = if line_end < n { line_end + 1u64 } else { n }
+
+        if ts >= te || raw[ts] == 35u8 {
+            continue
+        }
+
+        let (ds, de, cur) = match next_token(raw, ts, te) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let dir = raw[ds..de]
+
+        if slice_eq_ascii(dir, "v") {
+            let (x0, x1, c1) = match next_token(raw, cur, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_vertex", msg: "missing vertex x coordinate" },
+            }
+            let (y0, y1, c2) = match next_token(raw, c1, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_vertex", msg: "missing vertex y coordinate" },
+            }
+            let (z0, z1, _) = match next_token(raw, c2, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_vertex", msg: "missing vertex z coordinate" },
+            }
+            let px = parse_finite_f32(raw[x0..x1])?
+            let py = parse_finite_f32(raw[y0..y1])?
+            let pz = parse_finite_f32(raw[z0..z1])?
+            positions.push(math.Vec3.new(px, py, pz))
+        } else if slice_eq_ascii(dir, "vt") {
+            let (u0, u1, c1) = match next_token(raw, cur, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_uv", msg: "missing texture u coordinate" },
+            }
+            let (v0, v1, _) = match next_token(raw, c1, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_uv", msg: "missing texture v coordinate" },
+            }
+            let u = parse_finite_f32(raw[u0..u1])?
+            let v = parse_finite_f32(raw[v0..v1])?
+            uvs.push(math.Vec2.new(u, v))
+        } else if slice_eq_ascii(dir, "vn") {
+            let (x0, x1, c1) = match next_token(raw, cur, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_normal", msg: "missing normal x component" },
+            }
+            let (y0, y1, c2) = match next_token(raw, c1, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_normal", msg: "missing normal y component" },
+            }
+            let (z0, z1, _) = match next_token(raw, c2, te) {
+                .Some(v) => v,
+                .None => fail AssetError { kind: "obj_normal", msg: "missing normal z component" },
+            }
+            let nx = parse_finite_f32(raw[x0..x1])?
+            let ny = parse_finite_f32(raw[y0..y1])?
+            let nz = parse_finite_f32(raw[z0..z1])?
+            normals.push(math.Vec3.new(nx, ny, nz))
+        } else if slice_eq_ascii(dir, "f") {
+            face_corners.clear()
+            while true {
+                match next_token(raw, cur, te) {
+                    .Some((fs, fe, next_cur)) => {
+                        cur = next_cur
+                        let corner = parse_face_corner(
+                            raw[fs..fe],
+                            positions.len(),
+                            uvs.len(),
+                            normals.len(),
+                        )?
+                        face_corners.push(corner)
+                    },
+                    .None => break,
+                }
+            }
+            if face_corners.len() < 3u64 {
+                fail AssetError { kind: "obj_face", msg: "OBJ face requires at least 3 vertices" }
+            }
+            let c0 = face_corners[0]
+            for k in 1..(face_corners.len() - 1u64) {
+                emit_obj_triangle(
+                    c0,
+                    face_corners[k],
+                    face_corners[k + 1u64],
+                    positions.view_of(),
+                    uvs.view_of(),
+                    normals.view_of(),
+                    mut vertices,
+                    mut indices,
+                )?
+            }
+        } else if is_ignored_directive(dir) {
+            continue
+        } else {
+            fail AssetError { kind: "obj_syntax", msg: "unknown or malformed OBJ directive" }
+        }
+    }
+
+    if vertices.len() == 0u64 || indices.len() == 0u64 {
+        fail AssetError { kind: "obj_empty", msg: "OBJ contains no valid triangles" }
+    }
+    let bounds = compute_bounds(vertices.view_of())
+    MeshData { name: name.clone(), vertices: move vertices, indices: move indices, bounds }
+}

@@ -1,0 +1,693 @@
+namespace blood_ecs
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn integrate_dense_arrays_scalar(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    dt: f32,
+) {
+    let n = px.len()
+    for i in 0..n {
+        px[i] = px[i] + vx[i] * dt
+        py[i] = py[i] + vy[i] * dt
+        pz[i] = pz[i] + vz[i] * dt
+    }
+}
+
+priv fn wave_of(waves: [Vec<u64>], sys_id: u64) -> u64 {
+    for wi in 0..waves.len() {
+        for item in waves[wi] {
+            if item == sys_id {
+                return wi
+            }
+        }
+    }
+    0xFFFF_FFFFu64
+}
+
+priv fn check_all_bijections(w: World) -> bool {
+    w.locals.check_bijection()
+        && w.worlds.check_bijection()
+        && w.meshes.check_bijection()
+        && w.lights.check_bijection()
+        && w.cameras.check_bijection()
+        && w.velocities.check_bijection()
+        && w.hierarchy.check_bijection()
+}
+
+priv fn noop_system_step(sys_id: u64) {
+    assert sys_id < 16u64
+}
+
+priv fn must_local(t: TransformLocalTable, id: EntityId) -> TransformLocal {
+    match t.get(id) {
+        .Some(v) => v
+        .None => {
+            assert false
+            TransformLocal.identity()
+        }
+    }
+}
+
+priv fn must_world(t: TransformWorldTable, id: EntityId) -> TransformWorld {
+    match t.get(id) {
+        .Some(v) => v
+        .None => {
+            assert false
+            TransformWorld.identity()
+        }
+    }
+}
+
+priv fn must_hier(t: HierarchyTable, id: EntityId) -> HierarchyNode {
+    match t.get(id) {
+        .Some(v) => v
+        .None => {
+            assert false
+            HierarchyNode.root()
+        }
+    }
+}
+
+test "entity allocator: null, generational reuse, and stale rejection" {
+    assert EntityId.NULL.is_null()
+    let alloc = EntityAllocator.new()
+    assert !alloc.is_alive(EntityId.NULL)
+    assert !alloc.despawn(EntityId.NULL)
+    assert alloc.alive_count() == 0u64
+    assert alloc.slot_count() == 0u64
+
+    let e0 = alloc.spawn()
+    let e1 = alloc.spawn()
+    assert !e0.is_null()
+    assert e0.index == 0u32 && e0.gen == 0u32
+    assert e1.index == 1u32 && e1.gen == 0u32
+    assert alloc.alive_count() == 2u64
+    assert alloc.slot_count() == 2u64
+    assert alloc.is_alive(e0)
+    assert alloc.is_alive(e1)
+
+    // Despawn bumps generation; double-despawn is rejected.
+    assert alloc.despawn(e0)
+    assert !alloc.despawn(e0)
+    assert !alloc.is_alive(e0)
+    assert alloc.alive_count() == 1u64
+    assert alloc.slot_count() == 2u64
+
+    // Respawn reuses index 0 with incremented generation; stale e0 stays dead.
+    let e0_next = alloc.spawn()
+    assert e0_next.index == e0.index
+    assert e0_next.gen == 1u32
+    assert e0_next != e0
+    assert alloc.is_alive(e0_next)
+    assert !alloc.is_alive(e0)
+    assert alloc.alive_count() == 2u64
+    assert alloc.slot_count() == 2u64
+}
+
+test "sparse-set SoA tables: add, get, set, swap_remove bijection across all 7 tables" {
+    let e0 = EntityId.new(0u32, 0u32)
+    let e1 = EntityId.new(1u32, 0u32)
+    let e2 = EntityId.new(2u32, 0u32)
+    let e0_stale = EntityId.new(0u32, 1u32)
+
+    let lt = TransformLocalTable.new()
+    lt.insert(e0, TransformLocal.from_position(1.0, 2.0, 3.0))
+    lt.insert(e1, TransformLocal.from_position(4.0, 5.0, 6.0))
+    lt.insert(e2, TransformLocal.from_position(7.0, 8.0, 9.0))
+    assert lt.len() == 3u64
+    assert !lt.has(e0_stale)
+    assert lt.get(e0_stale).is_none()
+    assert !lt.set(e0_stale, TransformLocal.identity())
+    assert !lt.remove(e0_stale)
+    assert lt.check_bijection()
+
+    assert lt.set(e1, TransformLocal.from_position(40.0, 50.0, 60.0))
+    assert approx_eq(must_local(lt, e1).px, 40.0, 0.0001)
+    assert lt.remove(e0)
+    assert !lt.has(e0)
+    assert lt.len() == 2u64
+    assert approx_eq(must_local(lt, e2).px, 7.0, 0.0001)
+    assert approx_eq(must_local(lt, e1).py, 50.0, 0.0001)
+    assert lt.check_bijection()
+    assert lt.entity_at(0u64) == e2
+
+    let wt = TransformWorldTable.new()
+    wt.insert(e0, TransformWorld.identity())
+    wt.insert(e1, TransformWorld.from_mat4(math.Mat4.from_translation(math.Vec3.new(3.0, 4.0, 5.0)), 1u8))
+    assert wt.remove(e0)
+    assert approx_eq(must_world(wt, e1).c3x, 3.0, 0.0001)
+    assert wt.check_bijection()
+
+    let mt = MeshTable.new()
+    mt.insert(e0, MeshComp.default_pbr(2u32, 0.2, 0.4, 0.6))
+    mt.insert(e1, MeshComp.default_pbr(3u32, 0.8, 0.1, 0.9))
+    assert mt.remove(e0)
+    assert (match mt.get(e1) { .Some(v) => v.mesh_id == 3u32, .None => false })
+    assert mt.check_bijection()
+
+    let lit = LightTable.new()
+    lit.insert(e0, LightComp { kind: LIGHT_DIRECTIONAL, r: 1.0, g: 1.0, b: 1.0, intensity: 3.0, range: 0.0 })
+    lit.insert(e1, LightComp { kind: LIGHT_POINT, r: 0.5, g: 0.6, b: 0.7, intensity: 5.0, range: 12.0 })
+    assert lit.remove(e0)
+    assert (match lit.get(e1) { .Some(v) => v.kind == LIGHT_POINT, .None => false })
+    assert lit.check_bijection()
+
+    let ct = CameraTable.new()
+    ct.insert(e0, CameraComp { fov_deg: 60.0, near_z: 0.1, is_primary: 0u8 })
+    ct.insert(e1, CameraComp { fov_deg: 75.0, near_z: 0.2, is_primary: 1u8 })
+    assert ct.remove(e0)
+    assert (match ct.get(e1) { .Some(v) => v.is_primary == 1u8, .None => false })
+    assert ct.check_bijection()
+
+    let vt = VelocityTable.new()
+    vt.insert(e0, VelocityComp { vx: 1.0, vy: 0.0, vz: 0.0 })
+    vt.insert(e1, VelocityComp { vx: 0.0, vy: 2.0, vz: 0.0 })
+    assert vt.remove(e0)
+    assert (match vt.get(e1) { .Some(v) => approx_eq(v.vy, 2.0, 0.0001), .None => false })
+    assert vt.check_bijection()
+
+    let ht = HierarchyTable.new()
+    ht.insert(e0, HierarchyNode.root())
+    ht.insert(e1, HierarchyNode { parent_index: e0.index, depth: 1u16 })
+    assert ht.remove(e0)
+    assert must_hier(ht, e1).parent_index == e0.index
+    assert ht.check_bijection()
+}
+
+test "world lifecycle: names, primary camera, hierarchy, cycle rejection, and despawn detachment" {
+    let w = World.new()
+    let root = w.spawn("root")
+    let mid = w.spawn("mid")
+    let leaf = w.spawn("leaf")
+    let cam = w.spawn("main_cam")
+
+    assert w.alive_count() == 4u64
+    assert w.get_name(root) == "root"
+    assert w.set_name(mid, "pivot")
+    assert w.get_name(mid) == "pivot"
+
+    assert w.primary_camera().is_none()
+    w.cameras.insert(cam, CameraComp { fov_deg: 60.0, near_z: 0.1, is_primary: 1u8 })
+    assert w.primary_camera() is .Some(found) && found == cam
+
+    // Multi-level parenting and cycle rejection.
+    assert w.set_parent(mid, root)
+    assert w.set_parent(leaf, mid)
+    assert must_hier(w.hierarchy, root).depth == 0u16
+    assert must_hier(w.hierarchy, mid).depth == 1u16
+    assert must_hier(w.hierarchy, leaf).depth == 2u16
+    assert w.parent_of(leaf) == mid
+    assert w.hierarchy_is_valid()
+
+    // Reject self-parenting and 2-level / 3-level ancestor cycles.
+    assert !w.set_parent(root, root)
+    assert !w.set_parent(root, mid)
+    assert !w.set_parent(root, leaf)
+    assert !w.set_parent(mid, leaf)
+    assert w.hierarchy_is_valid()
+
+    // Compose TRS: root translates +10 X and rotates +90 deg around Y;
+    // mid translates +2 X (becomes -2 Z) and scales by 2;
+    // leaf translates (1, 3, 0) in mid's scaled frame (becomes (10, 6, -4)).
+    let q90y = math.Quat.from_rotation_y(std.f32.PI * 0.5)
+    assert w.set_local(root, TransformLocal {
+        px: 10.0, py: 0.0, pz: 0.0,
+        rx: q90y.x, ry: q90y.y, rz: q90y.z, rw: q90y.w,
+        sx: 1.0, sy: 1.0, sz: 1.0,
+    })
+    assert w.set_local(mid, TransformLocal {
+        px: 2.0, py: 0.0, pz: 0.0,
+        rx: 0.0, ry: 0.0, rz: 0.0, rw: 1.0,
+        sx: 2.0, sy: 2.0, sz: 2.0,
+    })
+    assert w.set_local(leaf, TransformLocal.from_position(1.0, 3.0, 0.0))
+
+    propagate_transforms(mut w)
+    let wm_mid = must_world(w.worlds, mid).to_mat4()
+    let wm_leaf = must_world(w.worlds, leaf).to_mat4()
+    assert approx_eq(wm_mid.w_axis.x, 10.0, 0.001)
+    assert approx_eq(wm_mid.w_axis.y, 0.0, 0.001)
+    assert approx_eq(wm_mid.w_axis.z, -2.0, 0.001)
+    assert approx_eq(wm_leaf.w_axis.x, 10.0, 0.001)
+    assert approx_eq(wm_leaf.w_axis.y, 6.0, 0.001)
+    assert approx_eq(wm_leaf.w_axis.z, -4.0, 0.001)
+    assert must_world(w.worlds, leaf).dirty == 0u8
+
+    // Despawning middle node detaches leaf to root with depth 0 and removes all stale state.
+    assert w.despawn(mid)
+    assert !w.is_alive(mid)
+    assert w.get_name(mid) == ""
+    assert w.parent_of(leaf).is_null()
+    assert must_hier(w.hierarchy, leaf).parent_index == NO_PARENT
+    assert must_hier(w.hierarchy, leaf).depth == 0u16
+    assert w.hierarchy_is_valid()
+    assert check_all_bijections(w)
+
+    // Stale handle is rejected across all world APIs.
+    assert !w.despawn(mid)
+    assert !w.set_name(mid, "ghost")
+    assert !w.set_local(mid, TransformLocal.identity())
+    assert !w.set_parent(leaf, mid)
+    assert !w.set_parent(mid, root)
+    assert !w.locals.has(mid)
+    assert !w.worlds.has(mid)
+    assert !w.hierarchy.has(mid)
+}
+
+test "SIMD f32x4 kinematics parity across lengths 0, 1, 3, 4, 17, 65" {
+    let lens: [u64; 6] = [0u64, 1u64, 3u64, 4u64, 17u64, 65u64]
+    let dt = 0.0166667
+    for n in lens {
+        let px_simd: Vec<f32> = Vec.with_capacity(n)
+        let py_simd: Vec<f32> = Vec.with_capacity(n)
+        let pz_simd: Vec<f32> = Vec.with_capacity(n)
+        let px_ref: Vec<f32> = Vec.with_capacity(n)
+        let py_ref: Vec<f32> = Vec.with_capacity(n)
+        let pz_ref: Vec<f32> = Vec.with_capacity(n)
+        let vx: Vec<f32> = Vec.with_capacity(n)
+        let vy: Vec<f32> = Vec.with_capacity(n)
+        let vz: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let fi = i.to_f32()
+            px_simd.push(fi * 0.5 - 3.0)
+            py_simd.push(fi * 0.25 + 1.0)
+            pz_simd.push(-fi * 0.75)
+            px_ref.push(fi * 0.5 - 3.0)
+            py_ref.push(fi * 0.25 + 1.0)
+            pz_ref.push(-fi * 0.75)
+            vx.push(fi * 1.1 + 0.3)
+            vy.push(-fi * 0.7 + 2.0)
+            vz.push(fi * 0.4 - 1.5)
+        }
+        integrate_dense_arrays_simd(
+            mut px_simd.view_of_mut(),
+            mut py_simd.view_of_mut(),
+            mut pz_simd.view_of_mut(),
+            vx.view_of(),
+            vy.view_of(),
+            vz.view_of(),
+            dt,
+        )
+        integrate_dense_arrays_scalar(
+            mut px_ref.view_of_mut(),
+            mut py_ref.view_of_mut(),
+            mut pz_ref.view_of_mut(),
+            vx.view_of(),
+            vy.view_of(),
+            vz.view_of(),
+            dt,
+        )
+        for i in 0..n {
+            assert approx_eq(px_simd[i], px_ref[i], 0.0001)
+            assert approx_eq(py_simd[i], py_ref[i], 0.0001)
+            assert approx_eq(pz_simd[i], pz_ref[i], 0.0001)
+        }
+    }
+}
+
+test "integrate_velocities_simd handles aligned and unaligned sparse-set layouts" {
+    let w_aligned = World.new()
+    let ids_a: Vec<EntityId> = Vec.with_capacity(10u64)
+    for i in 0..10u64 {
+        let e = w_aligned.spawn("a")
+        let fi = i.to_f32()
+        assert w_aligned.set_local(e, TransformLocal.from_position(fi, 2.0 * fi, -fi))
+        w_aligned.velocities.insert(e, VelocityComp { vx: 1.0, vy: -2.0, vz: 3.0 })
+        ids_a.push(e)
+    }
+    integrate_velocities_simd(mut w_aligned, 0.5)
+    for i in 0..10u64 {
+        let fi = i.to_f32()
+        let t = must_local(w_aligned.locals, ids_a[i])
+        assert approx_eq(t.px, fi + 0.5, 0.0001)
+        assert approx_eq(t.py, 2.0 * fi - 1.0, 0.0001)
+        assert approx_eq(t.pz, -fi + 1.5, 0.0001)
+    }
+
+    // Unaligned: extra static entity without velocity + reverse velocity insertion order.
+    let w_mixed = World.new()
+    let static_e = w_mixed.spawn("static")
+    assert w_mixed.set_local(static_e, TransformLocal.from_position(99.0, 88.0, 77.0))
+    let ids_m: Vec<EntityId> = Vec.with_capacity(9u64)
+    for i in 0..9u64 {
+        let e = w_mixed.spawn("m")
+        assert w_mixed.set_local(e, TransformLocal.from_position(i.to_f32(), 0.0, 0.0))
+        ids_m.push(e)
+    }
+    for i in 0..9u64 {
+        let idx = 8u64 - i
+        w_mixed.velocities.insert(ids_m[idx], VelocityComp { vx: 2.0, vy: 4.0, vz: -6.0 })
+    }
+    integrate_velocities_simd(mut w_mixed, 0.25)
+    let st = must_local(w_mixed.locals, static_e)
+    assert approx_eq(st.px, 99.0, 0.0001)
+    for i in 0..9u64 {
+        let t = must_local(w_mixed.locals, ids_m[i])
+        assert approx_eq(t.px, i.to_f32() + 0.5, 0.0001)
+        assert approx_eq(t.py, 1.0, 0.0001)
+        assert approx_eq(t.pz, -1.5, 0.0001)
+    }
+}
+
+test "schedule DAG: wave grouping, conflict separation, cycle detection, deterministic run" {
+    let s = Schedule.new()
+    let r_a = s.add_system("read_a", 0b0001u64, 0u64)
+    let r_b = s.add_system("read_b", 0b0001u64, 0u64)
+    let w_a = s.add_system("write_a", 0b0001u64, 0b0001u64)
+    let w_c = s.add_system("write_c", 0b0010u64, 0b0010u64)
+    let after_all = s.add_system("after_all", 0b0011u64, 0b0100u64)
+
+    s.add_dependency(w_a, after_all)?
+    s.add_dependency(w_c, after_all)?
+    // Duplicate dependency must be deduplicated cleanly.
+    s.add_dependency(w_a, after_all)?
+
+    assert s.system_count() == 5u64
+    assert (match s.system_view(r_a) {
+        .Some(a) => match s.system_view(w_a) {
+            .Some(b) => systems_conflict(a, b)
+            .None => false
+        }
+        .None => false
+    })
+    assert (match s.system_view(r_a) {
+        .Some(a) => match s.system_view(r_b) {
+            .Some(b) => !systems_conflict(a, b)
+            .None => false
+        }
+        .None => false
+    })
+    assert (match s.system_view(r_a) {
+        .Some(a) => match s.system_view(w_c) {
+            .Some(b) => !systems_conflict(a, b)
+            .None => false
+        }
+        .None => false
+    })
+
+    let waves = s.compute_waves()?
+    // r_a, r_b, and w_c share wave 0; w_a conflicts with r_a/r_b so wave 1; after_all depends on w_a/w_c so wave 2.
+    assert waves.len() == 3u64
+    assert wave_of(waves.view_of(), r_a) == 0u64
+    assert wave_of(waves.view_of(), r_b) == 0u64
+    assert wave_of(waves.view_of(), w_c) == 0u64
+    assert wave_of(waves.view_of(), w_a) == 1u64
+    assert wave_of(waves.view_of(), after_all) == 2u64
+
+    // Verify no wave contains conflicting systems.
+    for wave in waves {
+        for i in 0..wave.len() {
+            for j in (i + 1u64)..wave.len() {
+                assert (match s.system_view(wave[i]) {
+                    .Some(a) => match s.system_view(wave[j]) {
+                        .Some(b) => !systems_conflict(a, b)
+                        .None => false
+                    }
+                    .None => false
+                })
+            }
+        }
+    }
+
+    // Unknown ID and self-dependency errors.
+    let bad_id = false
+    try {
+        s.add_dependency(0u64, 99u64)?
+    } catch {
+        ScheduleError { .. } => bad_id = true
+    }
+    assert bad_id
+
+    let self_cycle = false
+    try {
+        s.add_dependency(0u64, 0u64)?
+    } catch {
+        ScheduleError { .. } => self_cycle = true
+    }
+    assert self_cycle
+
+    // 3-node cycle rejected by pkg/graph toposort.
+    let cyc = Schedule.new()
+    let c0 = cyc.add_system("c0", 0u64, 1u64)
+    let c1 = cyc.add_system("c1", 0u64, 2u64)
+    let c2 = cyc.add_system("c2", 0u64, 4u64)
+    cyc.add_dependency(c0, c1)?
+    cyc.add_dependency(c1, c2)?
+    cyc.add_dependency(c2, c0)?
+    let got_cycle = false
+    try {
+        let _waves = cyc.compute_waves()?
+    } catch {
+        ScheduleError { .. } => got_cycle = true
+    }
+    assert got_cycle
+}
+
+@tag("vm")
+test "schedule: deterministic wave execution under Tasks.Deterministic" {
+    let s = Schedule.new()
+    let r_a = s.add_system("read_a", 0b0001u64, 0u64)
+    let r_b = s.add_system("read_b", 0b0001u64, 0u64)
+    let w_a = s.add_system("write_a", 0b0001u64, 0b0001u64)
+    s.add_dependency(r_a, w_a)?
+    s.add_dependency(r_b, w_a)?
+    let waves = s.compute_waves()?
+    assert waves.len() == 2u64
+    provide { std.tasks.Tasks.Deterministic } {
+        run_waves_deterministic(waves.view_of(), noop_system_step)
+    }
+}
+
+test "property: randomized world ops preserve bijection, no stale hits, no cycles" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "ecs_world_invariants") { mut t =>
+        let w = World.new()
+        let live: Vec<EntityId> = Vec.with_capacity(64u64)
+        let dead: Vec<EntityId> = Vec.with_capacity(64u64)
+        let ops = t.uint_span(20u64, 80u64)
+        let ok = true
+        for _ in 0..ops {
+            let act = t.uint_span(0u64, 5u64)
+            if act == 0u64 || (act == 1u64 && live.len() < 3u64) {
+                let e = w.spawn("e")
+                live.push(e)
+            } else if act == 1u64 && live.len() > 0u64 {
+                let pick = t.uint_span(0u64, live.len() - 1u64)
+                let victim = live[pick]
+                let last = live.len() - 1u64
+                live[pick] = live[last]
+                live.truncate(last)
+                if !w.despawn(victim) { ok = false }
+                dead.push(victim)
+            } else if act == 2u64 && live.len() > 0u64 {
+                let pick = t.uint_span(0u64, live.len() - 1u64)
+                let e = live[pick]
+                let comp_kind = t.uint_span(0u64, 3u64)
+                if comp_kind == 0u64 {
+                    w.meshes.insert(e, MeshComp.default_pbr(1u32, 0.5, 0.5, 0.5))
+                } else if comp_kind == 1u64 {
+                    w.lights.insert(e, LightComp { kind: LIGHT_POINT, r: 1.0, g: 1.0, b: 1.0, intensity: 1.0, range: 5.0 })
+                } else if comp_kind == 2u64 {
+                    w.cameras.insert(e, CameraComp { fov_deg: 60.0, near_z: 0.1, is_primary: 1u8 })
+                } else {
+                    w.velocities.insert(e, VelocityComp { vx: 1.0, vy: 2.0, vz: 3.0 })
+                }
+            } else if act == 3u64 && live.len() > 0u64 {
+                let pick = t.uint_span(0u64, live.len() - 1u64)
+                let e = live[pick]
+                let comp_kind = t.uint_span(0u64, 3u64)
+                if comp_kind == 0u64 {
+                    let _r = w.meshes.remove(e)
+                } else if comp_kind == 1u64 {
+                    let _r = w.lights.remove(e)
+                } else if comp_kind == 2u64 {
+                    let _r = w.cameras.remove(e)
+                } else {
+                    let _r = w.velocities.remove(e)
+                }
+            } else if live.len() > 0u64 {
+                let c_pick = t.uint_span(0u64, live.len() - 1u64)
+                let c = live[c_pick]
+                if t.uint_span(0u64, 3u64) == 0u64 {
+                    let _ok_det = w.clear_parent(c)
+                } else {
+                    let p_pick = t.uint_span(0u64, live.len() - 1u64)
+                    let p = live[p_pick]
+                    let _ok_par = w.set_parent(c, p)
+                }
+            }
+            if w.alive_count() != live.len() { ok = false }
+            if !check_all_bijections(w) { ok = false }
+            if !w.hierarchy_is_valid() { ok = false }
+        }
+        // Zero stale EntityId matches across every table.
+        for d in dead {
+            if w.is_alive(d)
+                || w.locals.has(d)
+                || w.worlds.has(d)
+                || w.meshes.has(d)
+                || w.lights.has(d)
+                || w.cameras.has(d)
+                || w.velocities.has(d)
+                || w.hierarchy.has(d)
+            {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: SIMD f32x4 matches scalar across arbitrary lengths and dt" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "simd_kinematics_parity") { mut t =>
+        let n = t.uint_span(0u64, 80u64)
+        let dt = t.uint_span(1u64, 100u64).to_f32() * 0.001
+        let px_s: Vec<f32> = Vec.with_capacity(n)
+        let py_s: Vec<f32> = Vec.with_capacity(n)
+        let pz_s: Vec<f32> = Vec.with_capacity(n)
+        let px_r: Vec<f32> = Vec.with_capacity(n)
+        let py_r: Vec<f32> = Vec.with_capacity(n)
+        let pz_r: Vec<f32> = Vec.with_capacity(n)
+        let vx: Vec<f32> = Vec.with_capacity(n)
+        let vy: Vec<f32> = Vec.with_capacity(n)
+        let vz: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let p0 = t.int_span(-100i64, 100i64).to_f32() * 0.25
+            let p1 = t.int_span(-100i64, 100i64).to_f32() * 0.25
+            let p2 = t.int_span(-100i64, 100i64).to_f32() * 0.25
+            let v0 = t.int_span(-50i64, 50i64).to_f32() * 0.5
+            let v1 = t.int_span(-50i64, 50i64).to_f32() * 0.5
+            let v2 = t.int_span(-50i64, 50i64).to_f32() * 0.5
+            px_s.push(p0)
+            py_s.push(p1)
+            pz_s.push(p2)
+            px_r.push(p0)
+            py_r.push(p1)
+            pz_r.push(p2)
+            vx.push(v0)
+            vy.push(v1)
+            vz.push(v2)
+        }
+        integrate_dense_arrays_simd(
+            mut px_s.view_of_mut(),
+            mut py_s.view_of_mut(),
+            mut pz_s.view_of_mut(),
+            vx.view_of(),
+            vy.view_of(),
+            vz.view_of(),
+            dt,
+        )
+        integrate_dense_arrays_scalar(
+            mut px_r.view_of_mut(),
+            mut py_r.view_of_mut(),
+            mut pz_r.view_of_mut(),
+            vx.view_of(),
+            vy.view_of(),
+            vz.view_of(),
+            dt,
+        )
+        let ok = true
+        for i in 0..n {
+            if !approx_eq(px_s[i], px_r[i], 0.0001)
+                || !approx_eq(py_s[i], py_r[i], 0.0001)
+                || !approx_eq(pz_s[i], pz_r[i], 0.0001)
+            {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_dense_simd_budget(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+) {
+    for _ in 0..16u64 {
+        integrate_dense_arrays_simd(mut px, mut py, mut pz, vx, vy, vz, 0.016)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_world_sim_budget(mut w: World) {
+    for _ in 0..16u64 {
+        integrate_velocities_simd(mut w, 0.016)
+        propagate_transforms(mut w)
+    }
+}
+
+test "zero-allocation hot path: dense SIMD, world velocity integration, and transform propagation" {
+    let n = 65u64
+    let px: Vec<f32> = Vec.with_capacity(n)
+    let py: Vec<f32> = Vec.with_capacity(n)
+    let pz: Vec<f32> = Vec.with_capacity(n)
+    let vx: Vec<f32> = Vec.with_capacity(n)
+    let vy: Vec<f32> = Vec.with_capacity(n)
+    let vz: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        px.push(i.to_f32())
+        py.push(0.0)
+        pz.push(0.0)
+        vx.push(1.0)
+        vy.push(2.0)
+        vz.push(-1.0)
+    }
+    run_dense_simd_budget(
+        mut px.view_of_mut(),
+        mut py.view_of_mut(),
+        mut pz.view_of_mut(),
+        vx.view_of(),
+        vy.view_of(),
+        vz.view_of(),
+    )
+    assert approx_eq(px[0], 0.256, 0.001)
+
+    // Aligned world warm path.
+    let w = World.new()
+    w.reserve_entities(64u64)
+    let prev = EntityId.NULL
+    for i in 0..32u64 {
+        let e = w.spawn("n")
+        assert w.set_local(e, TransformLocal.from_position(1.0, 0.0, 0.0))
+        w.velocities.insert(e, VelocityComp { vx: 0.5, vy: 0.0, vz: 0.0 })
+        if i % 4u64 != 0u64 {
+            assert w.set_parent(e, prev)
+        }
+        prev = e
+    }
+    // Warm once so scratch buffers reach steady capacity.
+    propagate_transforms(mut w)
+    run_world_sim_budget(mut w)
+    assert w.alive_count() == 32u64
+
+    // Unaligned world warm path (reordered velocity table + static entity without velocity).
+    let wm = World.new()
+    wm.reserve_entities(64u64)
+    let extra = wm.spawn("s")
+    let mids: Vec<EntityId> = Vec.with_capacity(17u64)
+    for _ in 0..17u64 {
+        let e = wm.spawn("m")
+        assert wm.set_local(e, TransformLocal.from_position(0.0, 1.0, 0.0))
+        mids.push(e)
+    }
+    for i in 0..17u64 {
+        wm.velocities.insert(mids[16u64 - i], VelocityComp { vx: 1.0, vy: 0.0, vz: 0.0 })
+    }
+    assert wm.set_parent(mids[0], extra)
+    propagate_transforms(mut wm)
+    run_world_sim_budget(mut wm)
+    assert approx_eq(must_local(wm.locals, mids[0]).px, 0.256, 0.001)
+}

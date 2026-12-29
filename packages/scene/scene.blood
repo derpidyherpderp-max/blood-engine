@@ -1,0 +1,434 @@
+/// Scene document lifecycle, fixed-timestep simulation accumulator, Undo/Redo, and PIE restoration.
+namespace blood_scene
+
+/// Default fixed simulation step (60 Hz).
+pub const DEFAULT_FIXED_DT: f32 = 1.0 / 60.0
+
+/// Default frame delta clamp (100 ms) preventing spiral-of-death stalls.
+pub const DEFAULT_MAX_FRAME_DT: f32 = 0.1
+
+/// Fixed-timestep accumulator clamping large frame spikes to prevent spiral-of-death.
+@derive(Copy)
+pub struct FixedTimestep {
+    pub fixed_dt: f32
+    pub max_frame_dt: f32
+    pub accumulator: f32
+    pub step_count: u64
+}
+
+/// Creates a [[FixedTimestep]] running at 60 Hz with a 0.1 s frame spike clamp.
+pub fn FixedTimestep.new() -> FixedTimestep {
+    FixedTimestep {
+        fixed_dt: DEFAULT_FIXED_DT
+        max_frame_dt: DEFAULT_MAX_FRAME_DT
+        accumulator: 0.0
+        step_count: 0u64
+    }
+}
+
+/// Creates a [[FixedTimestep]] with custom `fixed_dt` and `max_frame_dt` values.
+pub fn FixedTimestep.with_rate(fixed_dt: f32, max_frame_dt: f32) -> FixedTimestep {
+    let safe_dt = if std.f32.is_finite(fixed_dt) && fixed_dt > 0.0 {
+        fixed_dt
+    } else {
+        DEFAULT_FIXED_DT
+    }
+    let safe_max = if std.f32.is_finite(max_frame_dt) && max_frame_dt >= safe_dt {
+        max_frame_dt
+    } else {
+        safe_dt
+    }
+    FixedTimestep {
+        fixed_dt: safe_dt
+        max_frame_dt: safe_max
+        accumulator: 0.0
+        step_count: 0u64
+    }
+}
+
+/// Advances the accumulator by clamped `raw_dt` and returns how many fixed steps to execute.
+pub fn FixedTimestep.advance(mut t: FixedTimestep, raw_dt: f32) -> u32 {
+    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0 || t.fixed_dt <= 0.0 {
+        return 0u32
+    }
+    let clamped = if raw_dt > t.max_frame_dt { t.max_frame_dt } else { raw_dt }
+    t.accumulator = t.accumulator + clamped
+    let steps = 0u32
+    while t.accumulator >= t.fixed_dt {
+        t.accumulator = t.accumulator - t.fixed_dt
+        steps = steps + 1u32
+        t.step_count = t.step_count + 1u64
+    }
+    steps
+}
+
+/// Editable scene document owning the ECS world, camera pose, selection, signals, Undo/Redo, and PIE backup.
+pub struct SceneDoc {
+    pub title: str
+    pub world: blood_ecs.World
+    pub selected: blood_ecs.EntityId
+    pub is_playing: bool
+    pub is_paused: bool
+    pub signals: SignalBus
+    pub history: CommandHistory
+    pub pie_backup: Option<SceneSnapshot>
+    pub camera_pos: math.Vec3
+    pub camera_yaw: f32
+    pub camera_pitch: f32
+}
+
+/// Creates a new empty [[SceneDoc]] with the given `title`.
+pub fn SceneDoc.new(title: str) -> SceneDoc {
+    SceneDoc {
+        title: title.clone()
+        world: blood_ecs.World.new()
+        selected: blood_ecs.EntityId.NULL
+        is_playing: false
+        is_paused: false
+        signals: SignalBus.with_capacity(64u64)
+        history: CommandHistory.new()
+        pie_backup: .None
+        camera_pos: math.Vec3.new(0.0, 2.5, 8.0)
+        camera_yaw: 0.0
+        camera_pitch: -0.2
+    }
+}
+
+/// Copies an optional `view str` into an owned `str`.
+priv fn own_view_str(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_str_lossy()
+}
+
+/// Appends `" Copy"` to an entity name for duplication.
+priv fn make_copy_name(base: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(base.len() + 5u64)
+    b.push_str(base)
+    b.push_str(" Copy")
+    b.into_str_lossy()
+}
+
+/// Spawns an entity with identity local transform under `parent` (or root if null/dead).
+pub fn SceneDoc.spawn_entity(
+    mut s: SceneDoc,
+    name: str,
+    parent: blood_ecs.EntityId,
+) -> blood_ecs.EntityId {
+    let id = s.world.spawn(name)
+    if !parent.is_null() && s.world.is_alive(parent) {
+        let _ok = s.world.set_parent(id, parent)
+    }
+    blood_ecs.propagate_transforms(mut s.world)
+    s.signals.emit(.EntitySpawned { id: id.index })
+    id
+}
+
+/// Spawns a PBR mesh entity with explicit transform, color, metallic, roughness, and emissive parameters.
+pub fn SceneDoc.spawn_mesh_entity(
+    mut s: SceneDoc,
+    name: str,
+    parent: blood_ecs.EntityId,
+    mesh_id: u32,
+    pos: math.Vec3,
+    rot: math.Quat,
+    scale: math.Vec3,
+    color: math.Vec3,
+    metallic: f32,
+    roughness: f32,
+    emissive: f32,
+) -> blood_ecs.EntityId {
+    let id = s.world.spawn(name)
+    let q = rot.normalize_or_identity()
+    let local = blood_ecs.TransformLocal {
+        px: pos.x, py: pos.y, pz: pos.z
+        rx: q.x, ry: q.y, rz: q.z, rw: q.w
+        sx: scale.x, sy: scale.y, sz: scale.z
+    }
+    let _sl = s.world.set_local(id, local)
+    s.world.meshes.insert(id, blood_ecs.MeshComp {
+        mesh_id
+        r: color.x, g: color.y, b: color.z
+        metallic
+        roughness
+        emissive
+        flags: blood_ecs.MESH_FLAG_VISIBLE | blood_ecs.MESH_FLAG_SELECTABLE | blood_ecs.MESH_FLAG_CAST_SHADOW
+    })
+    if !parent.is_null() && s.world.is_alive(parent) {
+        let _sp = s.world.set_parent(id, parent)
+    }
+    blood_ecs.propagate_transforms(mut s.world)
+    s.signals.emit(.EntitySpawned { id: id.index })
+    id
+}
+
+/// Selects `id` (or clears selection when null/dead) and emits [[EngineSignal.SelectionChanged]].
+pub fn SceneDoc.select_entity(mut s: SceneDoc, id: blood_ecs.EntityId) {
+    let next = if s.world.is_alive(id) { id } else { blood_ecs.EntityId.NULL }
+    s.selected = next
+    s.signals.emit(.SelectionChanged { id: next.index })
+}
+
+/// Despawns `id`, re-rooting any direct children and clearing selection if it matched `id`.
+pub fn SceneDoc.delete_entity(mut s: SceneDoc, id: blood_ecs.EntityId) -> bool {
+    if !s.world.despawn(id) {
+        return false
+    }
+    if s.selected == id {
+        s.selected = blood_ecs.EntityId.NULL
+        s.signals.emit(.SelectionChanged { id: blood_ecs.INVALID_ENTITY_INDEX })
+    }
+    blood_ecs.propagate_transforms(mut s.world)
+    s.signals.emit(.EntityDespawned { id: id.index })
+    true
+}
+
+/// Duplicates a live entity (name, parent, local transform, and optional components) and selects the clone.
+pub fn SceneDoc.duplicate_entity(
+    mut s: SceneDoc,
+    id: blood_ecs.EntityId,
+) -> Option<blood_ecs.EntityId> {
+    if !s.world.is_alive(id) {
+        return .None
+    }
+    let copy_name = make_copy_name(s.world.get_name(id))
+    let parent = s.world.parent_of(id)
+    let local = s.world.locals.get(id)
+    let mesh = s.world.meshes.get(id)
+    let light = s.world.lights.get(id)
+    let camera = s.world.cameras.get(id)
+    let velocity = s.world.velocities.get(id)
+
+    let dup = s.world.spawn(copy_name)
+    if local is .Some(loc) {
+        let _sl = s.world.set_local(dup, loc)
+    }
+    if mesh is .Some(m) {
+        s.world.meshes.insert(dup, m)
+    }
+    if light is .Some(li) {
+        s.world.lights.insert(dup, li)
+    }
+    if camera is .Some(c) {
+        s.world.cameras.insert(dup, c)
+    }
+    if velocity is .Some(v) {
+        s.world.velocities.insert(dup, v)
+    }
+    if !parent.is_null() && s.world.is_alive(parent) {
+        let _sp = s.world.set_parent(dup, parent)
+    }
+    blood_ecs.propagate_transforms(mut s.world)
+    s.selected = dup
+    s.signals.emit(.EntitySpawned { id: dup.index })
+    s.signals.emit(.SelectionChanged { id: dup.index })
+    .Some(dup)
+}
+
+/// Reparents `child` under `new_parent` (or root if null), rejecting cycles and dead entities.
+pub fn SceneDoc.reparent_entity(
+    mut s: SceneDoc,
+    child: blood_ecs.EntityId,
+    new_parent: blood_ecs.EntityId,
+) -> bool {
+    if !s.world.set_parent(child, new_parent) {
+        return false
+    }
+    blood_ecs.propagate_transforms(mut s.world)
+    true
+}
+
+/// Captures a dense snapshot of all live entities with remapped parent slots (zero tombstones).
+pub fn SceneDoc.capture_snapshot(s: SceneDoc) -> SceneSnapshot {
+    let hlen = s.world.hierarchy.len()
+    let live_ids: Vec<blood_ecs.EntityId> = Vec.with_capacity(hlen)
+    let slot_cap = s.world.entities.slot_count()
+    let index_to_snap: Vec<u32> = Vec.with_capacity(slot_cap)
+    for _ in 0..slot_cap {
+        index_to_snap.push(blood_ecs.NO_PARENT)
+    }
+
+    for i in 0..hlen {
+        let e = s.world.hierarchy.entity_at(i)
+        if s.world.is_alive(e) {
+            let eidx = e.index.to_u64()
+            if eidx < index_to_snap.len() {
+                index_to_snap[eidx] = live_ids.len().to_u32()
+                live_ids.push(e)
+            }
+        }
+    }
+
+    let count = live_ids.len()
+    let entities: Vec<EntitySnap> = Vec.with_capacity(count)
+    for i in 0..count {
+        let e = live_ids[i]
+        let p_id = s.world.parent_of(e)
+        let parent_index = if !p_id.is_null() {
+            let pidx = p_id.index.to_u64()
+            if pidx < index_to_snap.len() {
+                index_to_snap[pidx]
+            } else {
+                blood_ecs.NO_PARENT
+            }
+        } else {
+            blood_ecs.NO_PARENT
+        }
+        let local = match s.world.locals.get(e) {
+            .Some(loc) => loc
+            .None => blood_ecs.TransformLocal.identity()
+        }
+        entities.push(EntitySnap {
+            name: own_view_str(s.world.get_name(e))
+            parent_index
+            local
+            mesh: s.world.meshes.get(e)
+            light: s.world.lights.get(e)
+            camera: s.world.cameras.get(e)
+            velocity: s.world.velocities.get(e)
+        })
+    }
+
+    let selected: Option<blood_ecs.EntityId> = if s.world.is_alive(s.selected) {
+        let sidx = s.selected.index.to_u64()
+        if sidx < index_to_snap.len() && index_to_snap[sidx] != blood_ecs.NO_PARENT {
+            .Some(blood_ecs.EntityId.new(index_to_snap[sidx], 0u32))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    SceneSnapshot {
+        entities
+        camera_pos: s.camera_pos
+        camera_yaw: s.camera_yaw
+        camera_pitch: s.camera_pitch
+        selected
+    }
+}
+
+/// Rebuilds `s.world` from `snap` into a fresh tombstone-free world and propagates transforms.
+pub fn SceneDoc.restore_snapshot(mut s: SceneDoc, snap: view SceneSnapshot) {
+    let n = snap.entities.len()
+    let fresh = blood_ecs.World.new()
+    if n > 0u64 {
+        fresh.reserve_entities(n)
+    }
+    let spawned: Vec<blood_ecs.EntityId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rec = snap.entities[i]
+        let e = fresh.spawn(rec.name)
+        let _sl = fresh.set_local(e, rec.local)
+        if rec.mesh is .Some(m) {
+            fresh.meshes.insert(e, m)
+        }
+        if rec.light is .Some(li) {
+            fresh.lights.insert(e, li)
+        }
+        if rec.camera is .Some(c) {
+            fresh.cameras.insert(e, c)
+        }
+        if rec.velocity is .Some(v) {
+            fresh.velocities.insert(e, v)
+        }
+        spawned.push(e)
+    }
+    for i in 0..n {
+        let pidx = snap.entities[i].parent_index
+        if pidx != blood_ecs.NO_PARENT && pidx.to_u64() < n && pidx.to_u64() != i {
+            let _sp = fresh.set_parent(spawned[i], spawned[pidx.to_u64()])
+        }
+    }
+    blood_ecs.propagate_transforms(mut fresh)
+    let _old_world = std.mem.replace(mut s.world, fresh)
+
+    s.camera_pos = snap.camera_pos
+    s.camera_yaw = snap.camera_yaw
+    s.camera_pitch = snap.camera_pitch
+    s.selected = match snap.selected {
+        .Some(sel) => {
+            let idx = sel.index.to_u64()
+            if idx < n { spawned[idx] } else { blood_ecs.EntityId.NULL }
+        }
+        .None => blood_ecs.EntityId.NULL
+    }
+}
+
+/// Captures the current scene state onto the Undo stack (clearing Redo).
+pub fn SceneDoc.record_undo(mut s: SceneDoc) {
+    let snap = s.capture_snapshot()
+    s.history.push_snapshot(snap)
+}
+
+/// Restores the most recent Undo snapshot if available.
+pub fn SceneDoc.undo(mut s: SceneDoc) -> bool {
+    let current = s.capture_snapshot()
+    match s.history.undo(current) {
+        .None => false
+        .Some(prev) => {
+            s.restore_snapshot(prev)
+            s.signals.emit(.SelectionChanged { id: s.selected.index })
+            true
+        }
+    }
+}
+
+/// Restores the next Redo snapshot if available.
+pub fn SceneDoc.redo(mut s: SceneDoc) -> bool {
+    let current = s.capture_snapshot()
+    match s.history.redo(current) {
+        .None => false
+        .Some(next) => {
+            s.restore_snapshot(next)
+            s.signals.emit(.SelectionChanged { id: s.selected.index })
+            true
+        }
+    }
+}
+
+/// Enters Play-In-Editor mode after backing up the live-only edit snapshot.
+pub fn SceneDoc.enter_play(mut s: SceneDoc) {
+    if s.is_playing {
+        return
+    }
+    s.pie_backup = .Some(s.capture_snapshot())
+    s.is_playing = true
+    s.is_paused = false
+    s.signals.emit(.PlayModeChanged { playing: true })
+}
+
+/// Toggles pause state while in Play-In-Editor mode.
+pub fn SceneDoc.toggle_pause(mut s: SceneDoc) {
+    if s.is_playing {
+        s.is_paused = !s.is_paused
+    }
+}
+
+/// Advances simulation by `dt` seconds while in Play-In-Editor mode.
+pub fn SceneDoc.step_play(mut s: SceneDoc, dt: f32) {
+    if !s.is_playing {
+        return
+    }
+    if !std.f32.is_finite(dt) || dt <= 0.0 {
+        return
+    }
+    blood_ecs.integrate_velocities_simd(mut s.world, dt)
+    blood_ecs.propagate_transforms(mut s.world)
+}
+
+/// Exits Play-In-Editor mode, restoring the exact pre-play scene with zero leaked tombstones.
+pub fn SceneDoc.exit_play(mut s: SceneDoc) {
+    if !s.is_playing {
+        return
+    }
+    let backup = std.mem.replace(mut s.pie_backup, .None)
+    if backup is .Some(snap) {
+        s.restore_snapshot(snap)
+    }
+    s.is_playing = false
+    s.is_paused = false
+    s.signals.emit(.PlayModeChanged { playing: false })
+    s.signals.emit(.SelectionChanged { id: s.selected.index })
+}

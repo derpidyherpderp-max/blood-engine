@@ -1,0 +1,14 @@
+/// Pure Entity-Component-System library for Blood Engine (generational entities, SoA sparse sets, SIMD kinematics, hierarchy propagation, DAG scheduler).
+Package {
+    name: "blood_ecs"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "graph", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

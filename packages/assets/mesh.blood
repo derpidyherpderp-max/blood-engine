@@ -1,0 +1,561 @@
+/// Built-in mesh IDs, vertex layout, bounds computation, and procedural CCW mesh generators.
+namespace blood_assets
+
+pub const MESH_CUBE: u32 = 0u32
+pub const MESH_SPHERE: u32 = 1u32
+pub const MESH_PLANE: u32 = 2u32
+pub const MESH_CYLINDER: u32 = 3u32
+pub const MESH_CAPSULE: u32 = 4u32
+pub const MESH_TORUS: u32 = 5u32
+pub const MESH_GIZMO_AXIS: u32 = 6u32
+
+/// Interleaved mesh vertex matching `blood_abi.MeshVertex` (32 bytes, align 4).
+@repr(C)
+@derive(Copy)
+pub struct Vertex {
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub u: f32,
+    pub v: f32,
+}
+
+/// CPU mesh geometry with indexed triangles and precomputed world/local axis-aligned bounds.
+pub struct MeshData {
+    pub name: str,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub bounds: math.Aabb,
+}
+
+priv fn make_vertex(
+    px: f32,
+    py: f32,
+    pz: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    u: f32,
+    v: f32,
+) -> Vertex {
+    Vertex { px, py, pz, nx, ny, nz, u, v }
+}
+
+priv fn unit_normal_or_up(nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    match math.Vec3.new(nx, ny, nz).try_normalize() {
+        .Some(n) => (n.x, n.y, n.z),
+        .None => (0.0f32, 1.0f32, 0.0f32),
+    }
+}
+
+priv fn finalize_mesh(name: str, move vertices: Vec<Vertex>, move indices: Vec<u32>) -> MeshData {
+    let bounds = compute_bounds(vertices.view_of())
+    MeshData { name: name.clone(), vertices, indices, bounds }
+}
+
+priv fn push_quad(
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    v0: Vertex,
+    v1: Vertex,
+    v2: Vertex,
+    v3: Vertex,
+) {
+    let base = vertices.len().to_u32()
+    vertices.push(v0)
+    vertices.push(v1)
+    vertices.push(v2)
+    vertices.push(v3)
+    indices.push(base)
+    indices.push(base + 1u32)
+    indices.push(base + 2u32)
+    indices.push(base)
+    indices.push(base + 2u32)
+    indices.push(base + 3u32)
+}
+
+/// Computes the tight axis-aligned bounding box enclosing all finite vertex positions.
+pub fn compute_bounds(verts: [Vertex]) -> math.Aabb {
+    let bounds = math.Aabb.EMPTY
+    for v in verts {
+        bounds = bounds.expand(math.Vec3.new(v.px, v.py, v.pz))
+    }
+    bounds
+}
+
+/// Generates a unit cube centered at the origin (`[-0.5, 0.5]^3`) with crisp face normals.
+pub fn gen_cube() -> MeshData {
+    let h = 0.5f32
+    let vertices: Vec<Vertex> = Vec.with_capacity(24u64)
+    let indices: Vec<u32> = Vec.with_capacity(36u64)
+
+    // +Z front
+    push_quad(
+        mut vertices,
+        mut indices,
+        make_vertex(-h, -h, h, 0.0, 0.0, 1.0, 0.0, 0.0),
+        make_vertex(h, -h, h, 0.0, 0.0, 1.0, 1.0, 0.0),
+        make_vertex(h, h, h, 0.0, 0.0, 1.0, 1.0, 1.0),
+        make_vertex(-h, h, h, 0.0, 0.0, 1.0, 0.0, 1.0),
+    )
+    // -Z back
+    push_quad(
+        mut vertices,
+        mut indices,
+        make_vertex(h, -h, -h, 0.0, 0.0, -1.0, 0.0, 0.0),
+        make_vertex(-h, -h, -h, 0.0, 0.0, -1.0, 1.0, 0.0),
+        make_vertex(-h, h, -h, 0.0, 0.0, -1.0, 1.0, 1.0),
+        make_vertex(h, h, -h, 0.0, 0.0, -1.0, 0.0, 1.0),
+    )
+    // +X right
+    push_quad(
+        mut vertices,
+        mut indices,
+        make_vertex(h, -h, h, 1.0, 0.0, 0.0, 0.0, 0.0),
+        make_vertex(h, -h, -h, 1.0, 0.0, 0.0, 1.0, 0.0),
+        make_vertex(h, h, -h, 1.0, 0.0, 0.0, 1.0, 1.0),
+        make_vertex(h, h, h, 1.0, 0.0, 0.0, 0.0, 1.0),
+    )
+    // -X left
+    push_quad(
+        mut vertices,
+        mut indices,
+        make_vertex(-h, -h, -h, -1.0, 0.0, 0.0, 0.0, 0.0),
+        make_vertex(-h, -h, h, -1.0, 0.0, 0.0, 1.0, 0.0),
+        make_vertex(-h, h, h, -1.0, 0.0, 0.0, 1.0, 1.0),
+        make_vertex(-h, h, -h, -1.0, 0.0, 0.0, 0.0, 1.0),
+    )
+    // +Y top
+    push_quad(
+        mut vertices,
+        mut indices,
+        make_vertex(-h, h, h, 0.0, 1.0, 0.0, 0.0, 0.0),
+        make_vertex(h, h, h, 0.0, 1.0, 0.0, 1.0, 0.0),
+        make_vertex(h, h, -h, 0.0, 1.0, 0.0, 1.0, 1.0),
+        make_vertex(-h, h, -h, 0.0, 1.0, 0.0, 0.0, 1.0),
+    )
+    // -Y bottom
+    push_quad(
+        mut vertices,
+        mut indices,
+        make_vertex(-h, -h, -h, 0.0, -1.0, 0.0, 0.0, 0.0),
+        make_vertex(h, -h, -h, 0.0, -1.0, 0.0, 1.0, 0.0),
+        make_vertex(h, -h, h, 0.0, -1.0, 0.0, 1.0, 1.0),
+        make_vertex(-h, -h, h, 0.0, -1.0, 0.0, 0.0, 1.0),
+    )
+    finalize_mesh("cube", move vertices, move indices)
+}
+
+/// Generates a UV sphere of radius `0.5` centered at the origin with CCW outward winding.
+pub fn gen_sphere(rings: u32, sectors: u32) -> MeshData {
+    let r_cnt = if rings < 3u32 { 3u32 } else { rings }
+    let s_cnt = if sectors < 3u32 { 3u32 } else { sectors }
+    let stride = s_cnt + 1u32
+    let radius = 0.5f32
+    let vertices: Vec<Vertex> = Vec.with_capacity((r_cnt + 1u32).to_u64() * stride.to_u64())
+    let indices: Vec<u32> = Vec.with_capacity(r_cnt.to_u64() * s_cnt.to_u64() * 6u64)
+
+    for ir in 0..(r_cnt + 1u32) {
+        let v = ir.to_f32() / r_cnt.to_f32()
+        let phi = v * std.f32.PI
+        let (sp, cp) = std.f32.sin_cos(phi)
+        for is in 0..stride {
+            let u = is.to_f32() / s_cnt.to_f32()
+            let theta = u * std.f32.TAU
+            let (st, ct) = std.f32.sin_cos(theta)
+            let (nx, ny, nz) = unit_normal_or_up(sp * ct, cp, sp * st)
+            vertices.push(make_vertex(
+                nx * radius,
+                ny * radius,
+                nz * radius,
+                nx,
+                ny,
+                nz,
+                u,
+                1.0f32 - v,
+            ))
+        }
+    }
+
+    for ir in 0..r_cnt {
+        for is in 0..s_cnt {
+            let a = ir * stride + is
+            let b = a + 1u32
+            let c = a + stride
+            let d = c + 1u32
+            if ir > 0u32 {
+                indices.push(a)
+                indices.push(b)
+                indices.push(c)
+            }
+            if ir + 1u32 < r_cnt {
+                indices.push(b)
+                indices.push(d)
+                indices.push(c)
+            }
+        }
+    }
+    finalize_mesh("sphere", move vertices, move indices)
+}
+
+/// Generates a subdivided XZ plane at `y = 0` with upward `+Y` normals.
+pub fn gen_plane(size: f32, segs: u32) -> MeshData {
+    let s = if std.f32.is_finite(size) && size > 0.0f32 { size } else { 1.0f32 }
+    let n = if segs < 1u32 { 1u32 } else { segs }
+    let half = s * 0.5f32
+    let stride = n + 1u32
+    let vertices: Vec<Vertex> = Vec.with_capacity(stride.to_u64() * stride.to_u64())
+    let indices: Vec<u32> = Vec.with_capacity(n.to_u64() * n.to_u64() * 6u64)
+
+    for iz in 0..stride {
+        let v = iz.to_f32() / n.to_f32()
+        let pz = -half + v * s
+        for ix in 0..stride {
+            let u = ix.to_f32() / n.to_f32()
+            let px = -half + u * s
+            vertices.push(make_vertex(px, 0.0, pz, 0.0, 1.0, 0.0, u, v))
+        }
+    }
+
+    for iz in 0..n {
+        for ix in 0..n {
+            let a = iz * stride + ix
+            let b = a + 1u32
+            let c = a + stride
+            let d = c + 1u32
+            indices.push(a)
+            indices.push(c)
+            indices.push(b)
+            indices.push(b)
+            indices.push(c)
+            indices.push(d)
+        }
+    }
+    finalize_mesh("plane", move vertices, move indices)
+}
+
+/// Generates a closed unit cylinder (radius `0.5`, height `1.0`, `y in [-0.5, 0.5]`).
+pub fn gen_cylinder(segs: u32) -> MeshData {
+    let s_cnt = if segs < 3u32 { 3u32 } else { segs }
+    let radius = 0.5f32
+    let half_h = 0.5f32
+    let stride = s_cnt + 1u32
+    let vertices: Vec<Vertex> = Vec.with_capacity(stride.to_u64() * 4u64 + 2u64)
+    let indices: Vec<u32> = Vec.with_capacity(s_cnt.to_u64() * 12u64)
+
+    // Side wall: top row then bottom row
+    for i in 0..stride {
+        let u = i.to_f32() / s_cnt.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        let (nx, ny, nz) = unit_normal_or_up(ct, 0.0, st)
+        vertices.push(make_vertex(nx * radius, half_h, nz * radius, nx, ny, nz, u, 1.0))
+    }
+    for i in 0..stride {
+        let u = i.to_f32() / s_cnt.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        let (nx, ny, nz) = unit_normal_or_up(ct, 0.0, st)
+        vertices.push(make_vertex(nx * radius, -half_h, nz * radius, nx, ny, nz, u, 0.0))
+    }
+    for i in 0..s_cnt {
+        let a = i
+        let b = a + 1u32
+        let c = a + stride
+        let d = c + 1u32
+        indices.push(a)
+        indices.push(b)
+        indices.push(c)
+        indices.push(b)
+        indices.push(d)
+        indices.push(c)
+    }
+
+    // Top cap (+Y)
+    let top_center = vertices.len().to_u32()
+    vertices.push(make_vertex(0.0, half_h, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5))
+    let top_ring = vertices.len().to_u32()
+    for i in 0..stride {
+        let u = i.to_f32() / s_cnt.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        vertices.push(make_vertex(
+            ct * radius,
+            half_h,
+            st * radius,
+            0.0,
+            1.0,
+            0.0,
+            0.5 + ct * 0.5,
+            0.5 + st * 0.5,
+        ))
+    }
+    for i in 0..s_cnt {
+        indices.push(top_center)
+        indices.push(top_ring + i + 1u32)
+        indices.push(top_ring + i)
+    }
+
+    // Bottom cap (-Y)
+    let bot_center = vertices.len().to_u32()
+    vertices.push(make_vertex(0.0, -half_h, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5))
+    let bot_ring = vertices.len().to_u32()
+    for i in 0..stride {
+        let u = i.to_f32() / s_cnt.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        vertices.push(make_vertex(
+            ct * radius,
+            -half_h,
+            st * radius,
+            0.0,
+            -1.0,
+            0.0,
+            0.5 + ct * 0.5,
+            0.5 - st * 0.5,
+        ))
+    }
+    for i in 0..s_cnt {
+        indices.push(bot_center)
+        indices.push(bot_ring + i)
+        indices.push(bot_ring + i + 1u32)
+    }
+
+    finalize_mesh("cylinder", move vertices, move indices)
+}
+
+/// Generates a Y-aligned capsule (radius `0.5`, half-shaft `0.5`, total height `2.0`).
+pub fn gen_capsule(rings: u32, segs: u32) -> MeshData {
+    let hemi_rings = if rings < 2u32 { 2u32 } else { rings }
+    let s_cnt = if segs < 3u32 { 3u32 } else { segs }
+    let radius = 0.5f32
+    let half_shaft = 0.5f32
+    let stride = s_cnt + 1u32
+    let row_cnt = (hemi_rings + 1u32) * 2u32
+    let vertices: Vec<Vertex> = Vec.with_capacity(row_cnt.to_u64() * stride.to_u64())
+    let indices: Vec<u32> = Vec.with_capacity((row_cnt - 1u32).to_u64() * s_cnt.to_u64() * 6u64)
+
+    // Top hemisphere (+Y pole to +half_shaft equator)
+    for ir in 0..(hemi_rings + 1u32) {
+        let frac = ir.to_f32() / hemi_rings.to_f32()
+        let phi = frac * std.f32.HALF_PI
+        let (sp, cp) = std.f32.sin_cos(phi)
+        let v = 1.0f32 - frac * 0.25f32
+        for is in 0..stride {
+            let u = is.to_f32() / s_cnt.to_f32()
+            let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+            let (nx, ny, nz) = unit_normal_or_up(sp * ct, cp, sp * st)
+            vertices.push(make_vertex(
+                nx * radius,
+                half_shaft + ny * radius,
+                nz * radius,
+                nx,
+                ny,
+                nz,
+                u,
+                v,
+            ))
+        }
+    }
+
+    // Bottom hemisphere (-half_shaft equator to -Y pole)
+    for ir in 0..(hemi_rings + 1u32) {
+        let frac = ir.to_f32() / hemi_rings.to_f32()
+        let phi = std.f32.HALF_PI + frac * std.f32.HALF_PI
+        let (sp, cp) = std.f32.sin_cos(phi)
+        let v = 0.25f32 - frac * 0.25f32
+        for is in 0..stride {
+            let u = is.to_f32() / s_cnt.to_f32()
+            let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+            let (nx, ny, nz) = unit_normal_or_up(sp * ct, cp, sp * st)
+            vertices.push(make_vertex(
+                nx * radius,
+                -half_shaft + ny * radius,
+                nz * radius,
+                nx,
+                ny,
+                nz,
+                u,
+                v,
+            ))
+        }
+    }
+
+    let last_row = row_cnt - 2u32
+    for ir in 0..(row_cnt - 1u32) {
+        for is in 0..s_cnt {
+            let a = ir * stride + is
+            let b = a + 1u32
+            let c = a + stride
+            let d = c + 1u32
+            if ir > 0u32 {
+                indices.push(a)
+                indices.push(b)
+                indices.push(c)
+            }
+            if ir <= last_row {
+                indices.push(b)
+                indices.push(d)
+                indices.push(c)
+            }
+        }
+    }
+    finalize_mesh("capsule", move vertices, move indices)
+}
+
+/// Generates a torus lying in the XZ plane around the Y axis.
+pub fn gen_torus(maj_segs: u32, min_segs: u32, maj_r: f32, min_r: f32) -> MeshData {
+    let maj_cnt = if maj_segs < 3u32 { 3u32 } else { maj_segs }
+    let min_cnt = if min_segs < 3u32 { 3u32 } else { min_segs }
+    let r_maj = if std.f32.is_finite(maj_r) && maj_r > 0.0f32 { maj_r } else { 0.5f32 }
+    let r_min = if std.f32.is_finite(min_r) && min_r > 0.0f32 { min_r } else { 0.18f32 }
+    let min_stride = min_cnt + 1u32
+    let vertices: Vec<Vertex> = Vec.with_capacity((maj_cnt + 1u32).to_u64() * min_stride.to_u64())
+    let indices: Vec<u32> = Vec.with_capacity(maj_cnt.to_u64() * min_cnt.to_u64() * 6u64)
+
+    for i in 0..(maj_cnt + 1u32) {
+        let u = i.to_f32() / maj_cnt.to_f32()
+        let (su, cu) = std.f32.sin_cos(u * std.f32.TAU)
+        for j in 0..min_stride {
+            let v = j.to_f32() / min_cnt.to_f32()
+            let (sv, cv) = std.f32.sin_cos(v * std.f32.TAU)
+            let (nx, ny, nz) = unit_normal_or_up(cv * cu, sv, cv * su)
+            let ring_r = r_maj + r_min * cv
+            vertices.push(make_vertex(
+                ring_r * cu,
+                r_min * sv,
+                ring_r * su,
+                nx,
+                ny,
+                nz,
+                u,
+                v,
+            ))
+        }
+    }
+
+    for i in 0..maj_cnt {
+        for j in 0..min_cnt {
+            let a = i * min_stride + j
+            let b = a + 1u32
+            let c = a + min_stride
+            let d = c + 1u32
+            indices.push(a)
+            indices.push(b)
+            indices.push(c)
+            indices.push(b)
+            indices.push(d)
+            indices.push(c)
+        }
+    }
+    finalize_mesh("torus", move vertices, move indices)
+}
+
+/// Generates a `+Y`-aligned gizmo axis arrow (shaft + conical tip, total height `1.0`).
+pub fn gen_gizmo_axis() -> MeshData {
+    let segs: u32 = 12u32
+    let stride = segs + 1u32
+    let shaft_r = 0.03f32
+    let shaft_h = 0.78f32
+    let cone_r = 0.09f32
+    let cone_y0 = 0.75f32
+    let cone_y1 = 1.0f32
+    let cone_h = cone_y1 - cone_y0
+
+    let vertices: Vec<Vertex> = Vec.with_capacity(stride.to_u64() * 6u64 + 2u64)
+    let indices: Vec<u32> = Vec.with_capacity(segs.to_u64() * 15u64)
+
+    // Shaft side wall
+    for i in 0..stride {
+        let u = i.to_f32() / segs.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        let (nx, ny, nz) = unit_normal_or_up(ct, 0.0, st)
+        vertices.push(make_vertex(nx * shaft_r, shaft_h, nz * shaft_r, nx, ny, nz, u, 0.78))
+    }
+    for i in 0..stride {
+        let u = i.to_f32() / segs.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        let (nx, ny, nz) = unit_normal_or_up(ct, 0.0, st)
+        vertices.push(make_vertex(nx * shaft_r, 0.0, nz * shaft_r, nx, ny, nz, u, 0.0))
+    }
+    for i in 0..segs {
+        let a = i
+        let b = a + 1u32
+        let c = a + stride
+        let d = c + 1u32
+        indices.push(a)
+        indices.push(b)
+        indices.push(c)
+        indices.push(b)
+        indices.push(d)
+        indices.push(c)
+    }
+
+    // Shaft bottom cap (-Y)
+    let shaft_bot_center = vertices.len().to_u32()
+    vertices.push(make_vertex(0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5))
+    let shaft_bot_ring = vertices.len().to_u32()
+    for i in 0..stride {
+        let u = i.to_f32() / segs.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        vertices.push(make_vertex(ct * shaft_r, 0.0, st * shaft_r, 0.0, -1.0, 0.0, 0.5 + ct * 0.5, 0.5 - st * 0.5))
+    }
+    for i in 0..segs {
+        indices.push(shaft_bot_center)
+        indices.push(shaft_bot_ring + i)
+        indices.push(shaft_bot_ring + i + 1u32)
+    }
+
+    // Cone side (separate tip vertices per sector for smooth azimuth normals)
+    let cone_base = vertices.len().to_u32()
+    let slope_y = cone_r / cone_h
+    for i in 0..segs {
+        let u0 = i.to_f32() / segs.to_f32()
+        let u1 = (i + 1u32).to_f32() / segs.to_f32()
+        let um = (u0 + u1) * 0.5f32
+        let (s0, c0) = std.f32.sin_cos(u0 * std.f32.TAU)
+        let (s1, c1) = std.f32.sin_cos(u1 * std.f32.TAU)
+        let (sm, cm) = std.f32.sin_cos(um * std.f32.TAU)
+        let (n0x, n0y, n0z) = unit_normal_or_up(c0, slope_y, s0)
+        let (n1x, n1y, n1z) = unit_normal_or_up(c1, slope_y, s1)
+        let (nmx, nmy, nmz) = unit_normal_or_up(cm, slope_y, sm)
+        let base = vertices.len().to_u32()
+        vertices.push(make_vertex(c0 * cone_r, cone_y0, s0 * cone_r, n0x, n0y, n0z, u0, 0.75))
+        vertices.push(make_vertex(0.0, cone_y1, 0.0, nmx, nmy, nmz, um, 1.0))
+        vertices.push(make_vertex(c1 * cone_r, cone_y0, s1 * cone_r, n1x, n1y, n1z, u1, 0.75))
+        indices.push(base)
+        indices.push(base + 1u32)
+        indices.push(base + 2u32)
+    }
+    let _ = cone_base
+
+    // Cone underside cap (-Y)
+    let cone_cap_center = vertices.len().to_u32()
+    vertices.push(make_vertex(0.0, cone_y0, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5))
+    let cone_cap_ring = vertices.len().to_u32()
+    for i in 0..stride {
+        let u = i.to_f32() / segs.to_f32()
+        let (st, ct) = std.f32.sin_cos(u * std.f32.TAU)
+        vertices.push(make_vertex(ct * cone_r, cone_y0, st * cone_r, 0.0, -1.0, 0.0, 0.5 + ct * 0.5, 0.5 - st * 0.5))
+    }
+    for i in 0..segs {
+        indices.push(cone_cap_center)
+        indices.push(cone_cap_ring + i)
+        indices.push(cone_cap_ring + i + 1u32)
+    }
+
+    finalize_mesh("gizmo_axis", move vertices, move indices)
+}
+
+/// Returns the procedural mesh matching one of the `MESH_*` built-in IDs.
+pub fn gen_builtin_mesh(id: u32) -> Option<MeshData> {
+    match id {
+        0u32 => .Some(gen_cube()),
+        1u32 => .Some(gen_sphere(16u32, 24u32)),
+        2u32 => .Some(gen_plane(10.0f32, 10u32)),
+        3u32 => .Some(gen_cylinder(24u32)),
+        4u32 => .Some(gen_capsule(8u32, 24u32)),
+        5u32 => .Some(gen_torus(28u32, 16u32, 0.5f32, 0.18f32)),
+        6u32 => .Some(gen_gizmo_axis()),
+        _ => .None,
+    }
+}

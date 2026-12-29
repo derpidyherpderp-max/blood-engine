@@ -1,0 +1,611 @@
+/// Versioned `.bscene.json` serialization, `std.sys.Fs` save/load, and prefab extraction/instantiation.
+namespace blood_scene
+
+/// Current `.bscene.json` and prefab schema version.
+pub const SCENE_FORMAT_VERSION: u32 = 1u32
+
+/// Explicit error returned by scene decoding, validation, or file I/O.
+@derive(Eq, Show)
+pub struct SceneError {
+    pub kind: str
+    pub msg: str
+}
+
+/// Serializable mesh component record.
+@derive(Copy, std.Json, Eq, Show)
+pub struct MeshFileRecord {
+    pub mesh_id: u32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: f32
+    pub flags: u32
+}
+
+/// Serializable light component record.
+@derive(Copy, std.Json, Eq, Show)
+pub struct LightFileRecord {
+    pub kind: u8
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub intensity: f32
+    pub range: f32
+}
+
+/// Serializable camera component record.
+@derive(Copy, std.Json, Eq, Show)
+pub struct CameraFileRecord {
+    pub fov_deg: f32
+    pub near_z: f32
+    pub is_primary: u8
+}
+
+/// Serializable velocity component record.
+@derive(Copy, std.Json, Eq, Show)
+pub struct VelocityFileRecord {
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+}
+
+/// Flat JSON-friendly entity record stored inside `.bscene.json` and [[PrefabDoc]].
+@derive(std.Json, Eq, Show)
+pub struct EntityFileRecord {
+    pub name: str
+    pub parent_slot: i32
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub rx: f32
+    pub ry: f32
+    pub rz: f32
+    pub rw: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub mesh: Option<MeshFileRecord>
+    pub light: Option<LightFileRecord>
+    pub camera: Option<CameraFileRecord>
+    pub velocity: Option<VelocityFileRecord>
+}
+
+/// Versioned `.bscene.json` root document.
+@derive(std.Json, Eq, Show)
+pub struct SceneFile {
+    pub version: u32
+    pub title: str
+    pub camera_px: f32
+    pub camera_py: f32
+    pub camera_pz: f32
+    pub camera_yaw: f32
+    pub camera_pitch: f32
+    pub selected_slot: i32
+    pub entities: Vec<EntityFileRecord>
+}
+
+/// Reusable entity subtree prefab with versioned JSON serialization.
+@derive(std.Json, Eq, Show)
+pub struct PrefabDoc {
+    pub version: u32
+    pub name: str
+    pub entities: Vec<EntityFileRecord>
+}
+
+/// Optional property overrides applied when instantiating a [[PrefabDoc]].
+pub struct PrefabOverride {
+    pub root_name: Option<str>
+    pub tint_rgb: Option<math.Vec3>
+    pub scale_mul: f32
+}
+
+/// Returns a no-op [[PrefabOverride]] leaving prefab values unchanged.
+pub fn PrefabOverride.none() -> PrefabOverride {
+    PrefabOverride {
+        root_name: .None
+        tint_rgb: .None
+        scale_mul: 1.0
+    }
+}
+
+priv fn make_err(kind: str, msg: str) -> SceneError {
+    SceneError { kind: kind.clone(), msg: msg.clone() }
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn snap_to_record(e: view EntitySnap) -> EntityFileRecord {
+    let parent_slot = if e.parent_index == blood_ecs.NO_PARENT {
+        -1i32
+    } else {
+        e.parent_index.to_i32()
+    }
+    let mesh: Option<MeshFileRecord> = match e.mesh {
+        .Some(m) => .Some(MeshFileRecord {
+            mesh_id: m.mesh_id
+            r: m.r, g: m.g, b: m.b
+            metallic: m.metallic
+            roughness: m.roughness
+            emissive: m.emissive
+            flags: m.flags
+        })
+        .None => .None
+    }
+    let light: Option<LightFileRecord> = match e.light {
+        .Some(li) => .Some(LightFileRecord {
+            kind: li.kind
+            r: li.r, g: li.g, b: li.b
+            intensity: li.intensity
+            range: li.range
+        })
+        .None => .None
+    }
+    let camera: Option<CameraFileRecord> = match e.camera {
+        .Some(c) => .Some(CameraFileRecord {
+            fov_deg: c.fov_deg
+            near_z: c.near_z
+            is_primary: c.is_primary
+        })
+        .None => .None
+    }
+    let velocity: Option<VelocityFileRecord> = match e.velocity {
+        .Some(v) => .Some(VelocityFileRecord {
+            vx: v.vx, vy: v.vy, vz: v.vz
+        })
+        .None => .None
+    }
+    EntityFileRecord {
+        name: e.name.clone()
+        parent_slot
+        px: e.local.px, py: e.local.py, pz: e.local.pz
+        rx: e.local.rx, ry: e.local.ry, rz: e.local.rz, rw: e.local.rw
+        sx: e.local.sx, sy: e.local.sy, sz: e.local.sz
+        mesh
+        light
+        camera
+        velocity
+    }
+}
+
+priv fn validate_record_finite(rec: view EntityFileRecord) -> bool {
+    if !std.f32.is_finite(rec.px) || !std.f32.is_finite(rec.py) || !std.f32.is_finite(rec.pz) {
+        return false
+    }
+    if !std.f32.is_finite(rec.rx) || !std.f32.is_finite(rec.ry) || !std.f32.is_finite(rec.rz) || !std.f32.is_finite(rec.rw) {
+        return false
+    }
+    if !std.f32.is_finite(rec.sx) || !std.f32.is_finite(rec.sy) || !std.f32.is_finite(rec.sz) {
+        return false
+    }
+    if rec.mesh is .Some(m) {
+        if !std.f32.is_finite(m.r) || !std.f32.is_finite(m.g) || !std.f32.is_finite(m.b)
+            || !std.f32.is_finite(m.metallic) || !std.f32.is_finite(m.roughness) || !std.f32.is_finite(m.emissive)
+        {
+            return false
+        }
+    }
+    if rec.light is .Some(li) {
+        if !std.f32.is_finite(li.r) || !std.f32.is_finite(li.g) || !std.f32.is_finite(li.b)
+            || !std.f32.is_finite(li.intensity) || !std.f32.is_finite(li.range)
+        {
+            return false
+        }
+    }
+    if rec.camera is .Some(c) {
+        if !std.f32.is_finite(c.fov_deg) || !std.f32.is_finite(c.near_z) {
+            return false
+        }
+    }
+    if rec.velocity is .Some(v) {
+        if !std.f32.is_finite(v.vx) || !std.f32.is_finite(v.vy) || !std.f32.is_finite(v.vz) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_records(recs: [EntityFileRecord]) fails { SceneError } {
+    let n = recs.len()
+    for i in 0..n {
+        let rec = recs[i]
+        if !validate_record_finite(rec) {
+            fail make_err("non_finite", "entity record contains non-finite float")
+        }
+        if rec.parent_slot < -1i32 {
+            fail make_err("invalid_parent", "parent_slot must be >= -1")
+        }
+        if rec.parent_slot >= 0i32 {
+            let p = rec.parent_slot.to_u64()
+            if p >= n || p == i {
+                fail make_err("invalid_parent", "parent_slot out of range or self-referential")
+            }
+        }
+    }
+}
+
+/// Converts `scene` to a versioned [[SceneFile]] containing only live entities.
+pub fn scene_to_file(scene: SceneDoc) -> SceneFile {
+    let snap = scene.capture_snapshot()
+    let n = snap.entities.len()
+    let entities: Vec<EntityFileRecord> = Vec.with_capacity(n)
+    for i in 0..n {
+        entities.push(snap_to_record(snap.entities[i]))
+    }
+    let selected_slot = match snap.selected {
+        .Some(sel) => sel.index.to_i32()
+        .None => -1i32
+    }
+    SceneFile {
+        version: SCENE_FORMAT_VERSION
+        title: scene.title.clone()
+        camera_px: snap.camera_pos.x
+        camera_py: snap.camera_pos.y
+        camera_pz: snap.camera_pos.z
+        camera_yaw: snap.camera_yaw
+        camera_pitch: snap.camera_pitch
+        selected_slot
+        entities
+    }
+}
+
+/// Encodes `scene` as versioned `.bscene.json` text.
+pub fn encode_scene_json(scene: SceneDoc) -> str {
+    std.json.encode(scene_to_file(scene))
+}
+
+/// Decodes and validates a `.bscene.json` document into a tombstone-free [[SceneDoc]].
+pub fn decode_scene_json(json: str) -> SceneDoc fails { SceneError } {
+    let file: SceneFile = try {
+        std.json.decode<SceneFile>(json)?
+    } catch {
+        std.json.Bad { .. } => fail make_err("json_decode", "failed to decode scene JSON")
+    }
+    if file.version == 0u32 || file.version > SCENE_FORMAT_VERSION {
+        fail make_err("version_mismatch", "unsupported scene format version")
+    }
+    if !std.f32.is_finite(file.camera_px)
+        || !std.f32.is_finite(file.camera_py)
+        || !std.f32.is_finite(file.camera_pz)
+        || !std.f32.is_finite(file.camera_yaw)
+        || !std.f32.is_finite(file.camera_pitch)
+    {
+        fail make_err("non_finite", "camera state contains non-finite float")
+    }
+    let n = file.entities.len()
+    validate_records(file.entities.view_of())?
+    if file.selected_slot < -1i32 || (file.selected_slot >= 0i32 && file.selected_slot.to_u64() >= n) {
+        fail make_err("invalid_selection", "selected_slot out of range")
+    }
+
+    let doc = SceneDoc.new(file.title)
+    doc.camera_pos = math.Vec3.new(file.camera_px, file.camera_py, file.camera_pz)
+    doc.camera_yaw = file.camera_yaw
+    doc.camera_pitch = file.camera_pitch
+    if n > 0u64 {
+        doc.world.reserve_entities(n)
+    }
+    let spawned: Vec<blood_ecs.EntityId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rec = file.entities[i]
+        let e = doc.world.spawn(rec.name)
+        let q = math.Quat.from_xyzw(rec.rx, rec.ry, rec.rz, rec.rw).normalize_or_identity()
+        let _sl = doc.world.set_local(e, blood_ecs.TransformLocal {
+            px: rec.px, py: rec.py, pz: rec.pz
+            rx: q.x, ry: q.y, rz: q.z, rw: q.w
+            sx: rec.sx, sy: rec.sy, sz: rec.sz
+        })
+        if rec.mesh is .Some(m) {
+            doc.world.meshes.insert(e, blood_ecs.MeshComp {
+                mesh_id: m.mesh_id
+                r: m.r, g: m.g, b: m.b
+                metallic: m.metallic
+                roughness: m.roughness
+                emissive: m.emissive
+                flags: m.flags
+            })
+        }
+        if rec.light is .Some(li) {
+            doc.world.lights.insert(e, blood_ecs.LightComp {
+                kind: li.kind
+                r: li.r, g: li.g, b: li.b
+                intensity: li.intensity
+                range: li.range
+            })
+        }
+        if rec.camera is .Some(c) {
+            doc.world.cameras.insert(e, blood_ecs.CameraComp {
+                fov_deg: c.fov_deg
+                near_z: c.near_z
+                is_primary: c.is_primary
+            })
+        }
+        if rec.velocity is .Some(v) {
+            doc.world.velocities.insert(e, blood_ecs.VelocityComp {
+                vx: v.vx, vy: v.vy, vz: v.vz
+            })
+        }
+        spawned.push(e)
+    }
+    for i in 0..n {
+        let ps = file.entities[i].parent_slot
+        if ps >= 0i32 {
+            if !doc.world.set_parent(spawned[i], spawned[ps.to_u64()]) {
+                fail make_err("invalid_hierarchy", "scene hierarchy contains a cycle or invalid parent")
+            }
+        }
+    }
+    if file.selected_slot >= 0i32 {
+        doc.selected = spawned[file.selected_slot.to_u64()]
+    }
+    blood_ecs.propagate_transforms(mut doc.world)
+    doc.signals.emit(.SceneLoaded)
+    doc
+}
+
+/// Saves `scene` as `.bscene.json` at `path` using the active `std.sys.Fs` capability.
+pub fn save_scene_file(scene: SceneDoc, path: str) needs { std.sys.Fs } fails { SceneError } {
+    let text = encode_scene_json(scene)
+    let bytes = str_to_bytes(text)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail make_err("scene_io", "failed to write scene file")
+    }
+}
+
+/// Loads and validates a `.bscene.json` scene from `path` using the active `std.sys.Fs` capability.
+pub fn load_scene_file(path: str) -> SceneDoc needs { std.sys.Fs } fails { SceneError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail make_err("scene_io", "failed to read scene file")
+    }
+    let text = try {
+        Vec.into_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail make_err("invalid_utf8", "scene file is not valid UTF-8")
+    }
+    decode_scene_json(text)?
+}
+
+/// Encodes a [[PrefabDoc]] as JSON text.
+pub fn encode_prefab_json(prefab: PrefabDoc) -> str {
+    std.json.encode(prefab)
+}
+
+/// Decodes and validates a [[PrefabDoc]] from JSON text.
+pub fn decode_prefab_json(json: str) -> PrefabDoc fails { SceneError } {
+    let prefab: PrefabDoc = try {
+        std.json.decode<PrefabDoc>(json)?
+    } catch {
+        std.json.Bad { .. } => fail make_err("json_decode", "failed to decode prefab JSON")
+    }
+    if prefab.version == 0u32 || prefab.version > SCENE_FORMAT_VERSION {
+        fail make_err("version_mismatch", "unsupported prefab format version")
+    }
+    validate_records(prefab.entities.view_of())?
+    prefab
+}
+
+/// Returns `true` when `cand` is a descendant of `root` in `w`.
+priv fn is_descendant_of(
+    w: blood_ecs.World,
+    cand: blood_ecs.EntityId,
+    root: blood_ecs.EntityId,
+) -> bool {
+    let cur = w.parent_of(cand)
+    let steps = 0u64
+    let limit = w.hierarchy.len() + 1u64
+    while !cur.is_null() && steps < limit {
+        if cur == root {
+            return true
+        }
+        cur = w.parent_of(cur)
+        steps = steps + 1u64
+    }
+    false
+}
+
+/// Copies a live entity into an [[EntitySnap]] with `parent_index`.
+priv fn capture_one_entity(
+    w: blood_ecs.World,
+    e: blood_ecs.EntityId,
+    parent_index: u32,
+) -> EntitySnap {
+    let name_view = w.get_name(e)
+    let nb = std.bytes.Bytes.with_capacity(name_view.len())
+    nb.push_str(name_view)
+    let local = match w.locals.get(e) {
+        .Some(loc) => loc
+        .None => blood_ecs.TransformLocal.identity()
+    }
+    EntitySnap {
+        name: nb.into_str_lossy()
+        parent_index
+        local
+        mesh: w.meshes.get(e)
+        light: w.lights.get(e)
+        camera: w.cameras.get(e)
+        velocity: w.velocities.get(e)
+    }
+}
+
+/// Extracts `root_id` and its entire live descendant subtree into a reusable [[PrefabDoc]].
+pub fn extract_prefab(scene: SceneDoc, root_id: blood_ecs.EntityId) -> Option<PrefabDoc> {
+    if !scene.world.is_alive(root_id) {
+        return .None
+    }
+    let slot_cap = scene.world.entities.slot_count()
+    let index_to_slot: Vec<u32> = Vec.with_capacity(slot_cap)
+    for _ in 0..slot_cap {
+        index_to_slot.push(blood_ecs.NO_PARENT)
+    }
+    let order: Vec<blood_ecs.EntityId> = Vec.new()
+    index_to_slot[root_id.index.to_u64()] = 0u32
+    order.push(root_id)
+
+    let hlen = scene.world.hierarchy.len()
+    for i in 0..hlen {
+        let e = scene.world.hierarchy.entity_at(i)
+        if e != root_id && scene.world.is_alive(e) && is_descendant_of(scene.world, e, root_id) {
+            let eidx = e.index.to_u64()
+            if eidx < index_to_slot.len() {
+                index_to_slot[eidx] = order.len().to_u32()
+                order.push(e)
+            }
+        }
+    }
+
+    let n = order.len()
+    let records: Vec<EntityFileRecord> = Vec.with_capacity(n)
+    for i in 0..n {
+        let e = order[i]
+        let p_slot = if i == 0u64 {
+            blood_ecs.NO_PARENT
+        } else {
+            let p_id = scene.world.parent_of(e)
+            if !p_id.is_null() && p_id.index.to_u64() < index_to_slot.len() {
+                index_to_slot[p_id.index.to_u64()]
+            } else {
+                0u32
+            }
+        }
+        let snap = capture_one_entity(scene.world, e, p_slot)
+        records.push(snap_to_record(snap))
+    }
+
+    let root_name_view = scene.world.get_name(root_id)
+    let rnb = std.bytes.Bytes.with_capacity(root_name_view.len())
+    rnb.push_str(root_name_view)
+    .Some(PrefabDoc {
+        version: SCENE_FORMAT_VERSION
+        name: rnb.into_str_lossy()
+        entities: records
+    })
+}
+
+/// Instantiates `prefab` into `scene` under `parent` shifted by `offset`, applying property overrides.
+pub fn instantiate_prefab_with_override(
+    mut scene: SceneDoc,
+    prefab: PrefabDoc,
+    parent: blood_ecs.EntityId,
+    offset: math.Vec3,
+    ovr: PrefabOverride,
+) -> Option<blood_ecs.EntityId> {
+    let n = prefab.entities.len()
+    if n == 0u64 || prefab.version == 0u32 || prefab.version > SCENE_FORMAT_VERSION {
+        return .None
+    }
+    if !std.f32.is_finite(offset.x) || !std.f32.is_finite(offset.y) || !std.f32.is_finite(offset.z) {
+        return .None
+    }
+    let scale_mul = if std.f32.is_finite(ovr.scale_mul) && ovr.scale_mul > 0.0 {
+        ovr.scale_mul
+    } else {
+        1.0
+    }
+    for i in 0..n {
+        let rec = prefab.entities[i]
+        if !validate_record_finite(rec) {
+            return .None
+        }
+        if rec.parent_slot < -1i32 {
+            return .None
+        }
+        if rec.parent_slot >= 0i32 && (rec.parent_slot.to_u64() >= n || rec.parent_slot.to_u64() == i) {
+            return .None
+        }
+    }
+
+    let spawned: Vec<blood_ecs.EntityId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rec = prefab.entities[i]
+        let ent_name = if i == 0u64 {
+            match ovr.root_name {
+                .Some(rn) => rn.clone()
+                .None => rec.name.clone()
+            }
+        } else {
+            rec.name.clone()
+        }
+        let e = scene.world.spawn(ent_name)
+        let px = if i == 0u64 { rec.px + offset.x } else { rec.px }
+        let py = if i == 0u64 { rec.py + offset.y } else { rec.py }
+        let pz = if i == 0u64 { rec.pz + offset.z } else { rec.pz }
+        let sx = if i == 0u64 { rec.sx * scale_mul } else { rec.sx }
+        let sy = if i == 0u64 { rec.sy * scale_mul } else { rec.sy }
+        let sz = if i == 0u64 { rec.sz * scale_mul } else { rec.sz }
+        let q = math.Quat.from_xyzw(rec.rx, rec.ry, rec.rz, rec.rw).normalize_or_identity()
+        let _sl = scene.world.set_local(e, blood_ecs.TransformLocal {
+            px, py, pz
+            rx: q.x, ry: q.y, rz: q.z, rw: q.w
+            sx, sy, sz
+        })
+        if rec.mesh is .Some(m) {
+            let (cr, cg, cb) = match ovr.tint_rgb {
+                .Some(tint) => (m.r * tint.x, m.g * tint.y, m.b * tint.z)
+                .None => (m.r, m.g, m.b)
+            }
+            scene.world.meshes.insert(e, blood_ecs.MeshComp {
+                mesh_id: m.mesh_id
+                r: cr, g: cg, b: cb
+                metallic: m.metallic
+                roughness: m.roughness
+                emissive: m.emissive
+                flags: m.flags
+            })
+        }
+        if rec.light is .Some(li) {
+            scene.world.lights.insert(e, blood_ecs.LightComp {
+                kind: li.kind
+                r: li.r, g: li.g, b: li.b
+                intensity: li.intensity
+                range: li.range
+            })
+        }
+        if rec.camera is .Some(c) {
+            scene.world.cameras.insert(e, blood_ecs.CameraComp {
+                fov_deg: c.fov_deg
+                near_z: c.near_z
+                is_primary: c.is_primary
+            })
+        }
+        if rec.velocity is .Some(v) {
+            scene.world.velocities.insert(e, blood_ecs.VelocityComp {
+                vx: v.vx, vy: v.vy, vz: v.vz
+            })
+        }
+        spawned.push(e)
+    }
+
+    if !parent.is_null() && scene.world.is_alive(parent) {
+        let _rp = scene.world.set_parent(spawned[0], parent)
+    }
+    for i in 1..n {
+        let ps = prefab.entities[i].parent_slot
+        if ps >= 0i32 {
+            let _sp = scene.world.set_parent(spawned[i], spawned[ps.to_u64()])
+        }
+    }
+    blood_ecs.propagate_transforms(mut scene.world)
+    for e in spawned {
+        scene.signals.emit(.EntitySpawned { id: e.index })
+    }
+    .Some(spawned[0])
+}
+
+/// Instantiates `prefab` into `scene` under `parent` shifted by `offset` with no property overrides.
+pub fn instantiate_prefab(
+    mut scene: SceneDoc,
+    prefab: PrefabDoc,
+    parent: blood_ecs.EntityId,
+    offset: math.Vec3,
+) -> Option<blood_ecs.EntityId> {
+    instantiate_prefab_with_override(mut scene, prefab, parent, offset, PrefabOverride.none())
+}

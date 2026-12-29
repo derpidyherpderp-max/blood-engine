@@ -5,7 +5,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 | Milestone | Status | Summary |
 |---|---|---|
 | **M0** | **Complete** | Toolchain bootstrap (`v0.0.26`), multi-package workspace migration, `packages/abi` + `packages/abi_gen`, DX12 + Linux verification backends, Windows build scripts, 7-gate `scripts/audit.sh` |
-| **M1** | Planned | `@derive(std.SoA)` Archetype ECS, hierarchical Scene Tree, Assets, reverse-Z non-stalling DX12 upgrade, Core Studio |
+| **M1** | **Complete** | `@derive(std.SoA)` Archetype ECS, hierarchical Scene Tree, Assets, reverse-Z non-stalling DX12 upgrade, Core Studio |
 | **M2** | Planned | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
 | **M3** | Planned | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
 | **M4** | Planned | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
@@ -24,12 +24,12 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] `build_windows.ps1` & `native/build_native.ps1` reproducible Windows 11 builds
 - [x] `scripts/audit.sh` passing all 7 gates (incl. headless PNG render + `x86_64-pc-windows-msvc` LLVM IR 43-shard emit)
 
-### M1 — `@derive(std.SoA)` Archetype ECS, Scene Tree, Reverse-Z DX12 & Core Studio *(Planned)*
-- [ ] `packages/ecs/`: generational `EntityId`, O(1) sparse-set + `@derive(std.SoA)` tables, `std.simd` transforms, `pkg/graph` DAG schedule, `@budget(max_heap_allocs: 0)` proofs
-- [ ] `packages/scene/`: Scene Tree hierarchy, typed `SignalBus`, Prefabs, Undo/Redo, PIE `SceneSnapshot`, fixed timestep, `.bscene.json`
-- [ ] `packages/assets/`: GUID `.meta` `AssetServer`, procedural meshes, OBJ & glTF 2.0/GLB, `pkg/image` textures, `pkg/watch` hot-reload
-- [ ] Non-stalling DX12 & Linux backends: 3-frame `FrameRing` + `LeaseTracker`, `WM_SIZE` resize, 4096-slot bindless heap, reverse-Z, gizmos, `R32Uint` picking
-- [ ] Core dockable Studio UI (Outliner, Inspector, Viewport toolbar, Content Browser, Console)
+### M1 — `@derive(std.SoA)` Archetype ECS, Scene Tree, Reverse-Z DX12 & Core Studio *(Complete)*
+- [x] `packages/ecs/`: generational `EntityId`, O(1) sparse-set + `@derive(std.SoA)` tables (7 components), `std.simd.f32x4` kinematics, `pkg/graph` DAG parallel schedule, `@budget(max_heap_allocs: 0)` proofs
+- [x] `packages/scene/`: Scene Tree hierarchy, typed `SignalBus`, Prefabs & overrides, Undo/Redo (64-step), tombstone-free PIE `SceneSnapshot`, fixed timestep, `.bscene.json` (`MemFs`-verified)
+- [x] `packages/assets/`: FNV-1a-128 GUID `.meta.json` `AssetServer`, 7 procedural meshes, pure-Blood OBJ & GLB v2 loaders, `pkg/image` textures, content-hash hot-reload
+- [x] Non-stalling DX12 & Linux PBR backends: 3-frame ring + per-slot fences, `WM_SIZE` resize, 4096-slot free-list SRV heap, reverse-Z Cook-Torrance GGX PBR, `R32_UINT` picking (`PICK_OK center=1 sky=miss`)
+- [x] Core dockable Studio UI (Toolbar w/ `Alloc/f` badge, Outliner, Inspector, Content Browser, Console) + 7/7 `scripts/audit.sh` green (51 Windows IR shards)
 
 ### M2 — AAA Rendering, OpenPBR Material Graph, 2D Engine, Animation + IK & Sequencer *(Planned)*
 - [ ] `packages/render/`: clustered Forward+ & Deferred PBR, CSM shadows, IBL, SSAO, Bloom + ACES, OpenPBR (`pkg/materials` / `pkg/shader`), 2D pipeline

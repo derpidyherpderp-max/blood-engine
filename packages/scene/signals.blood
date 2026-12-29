@@ -1,0 +1,68 @@
+/// Zero-allocation reusable signal bus for decoupled editor and engine events.
+namespace blood_scene
+
+/// Engine and editor lifecycle event emitted onto [[SignalBus]].
+@derive(Copy, Eq, Show)
+pub enum EngineSignal {
+    EntitySpawned { id: u32 }
+    EntityDespawned { id: u32 }
+    SelectionChanged { id: u32 }
+    SceneLoaded
+    PlayModeChanged { playing: bool }
+    Custom { tag: u32, payload: u64 }
+}
+
+/// Reusable FIFO queue of [[EngineSignal]] events preserving backing capacity across drains.
+pub struct SignalBus {
+    priv queue: Vec<EngineSignal>
+}
+
+/// Creates an empty [[SignalBus]].
+pub fn SignalBus.new() -> SignalBus {
+    SignalBus { queue: Vec.new() }
+}
+
+/// Creates a [[SignalBus]] pre-reserved for `cap` signals.
+pub fn SignalBus.with_capacity(cap: u64) -> SignalBus {
+    SignalBus { queue: Vec.with_capacity(cap) }
+}
+
+/// Reserves capacity for at least `cap` queued signals so warm frames stay allocation-free.
+pub fn SignalBus.reserve(mut b: SignalBus, cap: u64) {
+    if b.queue.len() < cap {
+        b.queue.reserve(cap - b.queue.len())
+    }
+}
+
+/// Appends `sig` to the bus queue.
+@inline
+pub fn SignalBus.emit(mut b: SignalBus, sig: EngineSignal) {
+    b.queue.push(sig)
+}
+
+/// Appends all pending signals into `out` and clears the bus while preserving backing capacity.
+pub fn SignalBus.drain_into(mut b: SignalBus, mut out: Vec<EngineSignal>) {
+    let n = b.queue.len()
+    for i in 0..n {
+        out.push(b.queue[i])
+    }
+    b.queue.clear()
+}
+
+/// Returns the number of queued signals.
+@inline
+pub fn SignalBus.len(b: SignalBus) -> u64 {
+    b.queue.len()
+}
+
+/// Returns `true` when no signals are queued.
+@inline
+pub fn SignalBus.is_empty(b: SignalBus) -> bool {
+    b.queue.len() == 0u64
+}
+
+/// Drops all queued signals while keeping backing buffer capacity.
+@inline
+pub fn SignalBus.clear(mut b: SignalBus) {
+    b.queue.clear()
+}

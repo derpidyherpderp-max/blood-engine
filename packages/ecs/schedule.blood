@@ -1,0 +1,178 @@
+namespace blood_ecs
+
+/// Typed scheduling error returned on invalid IDs or dependency cycles.
+@derive(Show, Eq)
+pub struct ScheduleError {
+    pub msg: str
+}
+
+/// System registration descriptor carrying 64-bit component read/write access masks.
+pub struct SystemDesc {
+    pub name: str
+    pub read_mask: u64
+    pub write_mask: u64
+}
+
+@derive(Copy)
+priv struct DepEdge {
+    priv before_id: u64
+    priv after_id: u64
+}
+
+/// Directed acyclic system schedule grouped into conflict-free parallel execution waves via `pkg/graph`.
+pub struct Schedule {
+    priv systems: Vec<SystemDesc>
+    priv edges: Vec<DepEdge>
+}
+
+/// Creates an empty [[Schedule]].
+pub fn Schedule.new() -> Schedule {
+    Schedule {
+        systems: Vec.new()
+        edges: Vec.new()
+    }
+}
+
+/// Registers a system with `read_mask` and `write_mask` and returns its stable integer ID.
+pub fn Schedule.add_system(mut s: Schedule, name: str, read_mask: u64, write_mask: u64) -> u64 {
+    let id = s.systems.len()
+    s.systems.push(SystemDesc { name: name.clone(), read_mask, write_mask })
+    id
+}
+
+/// Adds an explicit ordering edge requiring `before_id` to complete in an earlier wave than `after_id`.
+pub fn Schedule.add_dependency(mut s: Schedule, before_id: u64, after_id: u64) -> () fails { ScheduleError } {
+    let n = s.systems.len()
+    if before_id >= n || after_id >= n {
+        fail ScheduleError { msg: "dependency references unknown system id" }
+    }
+    if before_id == after_id {
+        fail ScheduleError { msg: "self-dependency creates a cycle" }
+    }
+    s.edges.push(DepEdge { before_id, after_id })
+}
+
+/// Returns the number of registered systems.
+@inline
+pub fn Schedule.system_count(s: Schedule) -> u64 {
+    s.systems.len()
+}
+
+/// Returns a borrowed view of the descriptor for system `id`, or `None` if out of range.
+pub fn Schedule.system_view(s: Schedule, id: u64) -> Option<view SystemDesc> {
+    s.systems.get_view(id)
+}
+
+/// Returns `true` when systems `a` and `b` have a WAW, RAW, or WAR component mask conflict.
+@inline
+pub fn systems_conflict(a: SystemDesc, b: SystemDesc) -> bool {
+    (a.write_mask & b.write_mask) != 0u64
+        || (a.write_mask & b.read_mask) != 0u64
+        || (a.read_mask & b.write_mask) != 0u64
+}
+
+priv fn map_graph_error(err: graph.Error) -> ScheduleError {
+    match err {
+        .Cycle { .. } => ScheduleError { msg: "dependency cycle detected in system schedule" }
+        .InvalidNode { .. } => ScheduleError { msg: "invalid graph node in schedule" }
+        .InvalidEdge { .. } => ScheduleError { msg: "invalid graph edge in schedule" }
+        .CapacityExceeded => ScheduleError { msg: "schedule exceeds graph capacity" }
+        .NegativeWeight { .. } => ScheduleError { msg: "unexpected negative weight error" }
+        .NonFiniteWeight { .. } => ScheduleError { msg: "unexpected non-finite weight error" }
+        .NegativeCycle { .. } => ScheduleError { msg: "unexpected negative cycle error" }
+        .DistanceOverflow => ScheduleError { msg: "unexpected distance overflow error" }
+    }
+}
+
+/// Validates acyclicity with `pkg/graph` (`DiGraph.toposort`) and partitions systems into
+/// deterministic waves where every wave has zero explicit dependency edges and zero
+/// read/write mask conflicts.
+pub fn Schedule.compute_waves(s: Schedule) -> Vec<Vec<u64>> fails { ScheduleError } {
+    let n = s.systems.len()
+    let waves: Vec<Vec<u64>> = Vec.new()
+    if n == 0u64 {
+        return waves
+    }
+    let g: graph.DiGraph<u64, ()> = graph.DiGraph.with_capacity<u64, ()>(n, s.edges.len())
+    let nodes: Vec<graph.NodeId> = Vec.with_capacity(n)
+    try {
+        for i in 0..n {
+            let nid = g.add_node(i)?
+            nodes.push(nid)
+        }
+        for e in s.edges {
+            let a = nodes[e.before_id]
+            let b = nodes[e.after_id]
+            if !g.contains_edge(a, b) {
+                let _eid = g.add_edge(a, b, ())?
+            }
+        }
+        // Verify DAG acyclicity through pkg/graph before layering.
+        let _order = g.toposort()?
+    } catch {
+        err => fail map_graph_error(err)
+    }
+    let remaining_in: Vec<u64> = Vec.with_capacity(n)
+    let emitted: Vec<u8> = Vec.with_capacity(n)
+    try {
+        for i in 0..n {
+            let deg = g.in_degree(nodes[i])?
+            remaining_in.push(deg)
+            emitted.push(0u8)
+        }
+    } catch {
+        err => fail map_graph_error(err)
+    }
+    let scheduled = 0u64
+    let ready: Vec<u64> = Vec.with_capacity(n)
+    while scheduled < n {
+        ready.clear()
+        for i in 0..n {
+            if emitted[i] == 0u8 && remaining_in[i] == 0u64 {
+                ready.push(i)
+            }
+        }
+        if ready.len() == 0u64 {
+            fail ScheduleError { msg: "dependency cycle detected in system schedule" }
+        }
+        let wave: Vec<u64> = Vec.with_capacity(ready.len())
+        let wave_reads = 0u64
+        let wave_writes = 0u64
+        for sys_id in ready {
+            let rm = s.systems[sys_id].read_mask
+            let wm = s.systems[sys_id].write_mask
+            let conflict = (wave_writes & wm) != 0u64
+                || (wave_writes & rm) != 0u64
+                || (wave_reads & wm) != 0u64
+            if !conflict {
+                wave.push(sys_id)
+                wave_reads = wave_reads | rm
+                wave_writes = wave_writes | wm
+            }
+        }
+        for sys_id in wave {
+            emitted[sys_id] = 1u8
+            scheduled = scheduled + 1u64
+            try {
+                g.for_each_neighbor(nodes[sys_id], { nb =>
+                    let nb_idx = nb.index()
+                    remaining_in[nb_idx] = remaining_in[nb_idx] - 1u64
+                })?
+            } catch {
+                err => fail map_graph_error(err)
+            }
+        }
+        waves.push(move wave)
+    }
+    waves
+}
+
+/// Executes each precomputed wave through `std.tasks.par_for`.
+///
+/// Provide `std.tasks.Tasks.Deterministic` for reproducible ordering or `std.tasks.PoolTasks`
+/// for parallel worker threads.
+pub fn run_waves_deterministic(waves: [Vec<u64>], step: u64 -> () from {}) needs { std.tasks.Tasks } {
+    for wave in waves {
+        std.tasks.par_for(wave.view_of(), step)
+    }
+}

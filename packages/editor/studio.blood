@@ -1,0 +1,992 @@
+/// Pure Blood Engine Studio orchestration, showcase scene construction,
+/// reverse-Z camera framing, and zero-allocation frame/UI extraction.
+namespace blood_editor
+
+pub const NO_ENTITY_ID: u32 = blood_ecs.INVALID_ENTITY_INDEX
+pub const DEFAULT_SCENE_PATH: str = "default_scene.bscene.json"
+pub const DEFAULT_FOV_DEG: f32 = 55.0
+pub const DEFAULT_NEAR_Z: f32 = 0.1
+pub const EDITOR_MAX_ENTITIES: u64 = 128u64
+
+pub const LOG_LEVEL_INFO: u8 = 0u8
+pub const LOG_LEVEL_WARN: u8 = 1u8
+pub const LOG_LEVEL_ERROR: u8 = 2u8
+
+pub const ASSET_KIND_SCENE: u8 = 0u8
+pub const ASSET_KIND_MESH: u8 = 1u8
+pub const ASSET_KIND_TEXTURE: u8 = 2u8
+pub const ASSET_KIND_SHADER: u8 = 3u8
+pub const ASSET_KIND_SCRIPT: u8 = 4u8
+pub const ASSET_KIND_AUDIO: u8 = 5u8
+pub const ASSET_KIND_OTHER: u8 = 6u8
+
+pub const GIZMO_SELECT: u8 = 0u8
+pub const GIZMO_MOVE: u8 = 1u8
+pub const GIZMO_ROTATE: u8 = 2u8
+pub const GIZMO_SCALE: u8 = 3u8
+
+pub const MESH_COUNT: u32 = 7u32
+
+/// Deferred filesystem action returned by `apply_ui_to_scene` so studio logic stays pure.
+@derive(Copy, Eq, Show)
+pub enum UiIoAction {
+    None,
+    Save,
+    Load,
+}
+
+/// Pre-allocated scratch and output buffers reused across frames for zero-allocation extraction.
+pub struct EditorBuffers {
+    pub instances: Vec<blood_abi.RenderInstance>,
+    pub hierarchy: Vec<blood_abi.HierarchyItem>,
+    pub assets: Vec<blood_abi.AssetEntry>,
+    pub logs: Vec<blood_abi.ConsoleEntry>,
+    pub dfs_stack: Vec<u32>,
+    pub signal_drain: Vec<blood_scene.EngineSignal>,
+}
+
+/// Allocates and reserves reusable editor frame buffers and populates built-in mesh assets.
+pub fn EditorBuffers.new() -> EditorBuffers {
+    let buffers = EditorBuffers {
+        instances: Vec.with_capacity(256u64),
+        hierarchy: Vec.with_capacity(EDITOR_MAX_ENTITIES),
+        assets: Vec.with_capacity(64u64),
+        logs: Vec.with_capacity(64u64),
+        dfs_stack: Vec.with_capacity(EDITOR_MAX_ENTITIES),
+        signal_drain: Vec.with_capacity(64u64),
+    }
+    populate_builtin_assets(mut buffers.assets)
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M1 initialized (reverse-Z PBR)")
+    buffers
+}
+
+/// Computes the byte length of a UTF-8 character starting with lead byte `b`, or `0` on invalid lead.
+priv fn utf8_char_len(b: u8) -> u64 {
+    if (b & 0x80u8) == 0u8 {
+        1u64
+    } else if (b & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (b & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (b & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+/// Copies UTF-8 text into `dst`, never splitting a multi-byte sequence and always NUL-terminating.
+priv fn pack_utf8_into(s: view str, mut dst: [u8]) {
+    let cap = dst.len()
+    if cap == 0u64 {
+        return
+    }
+    let max_bytes = cap - 1u64
+    let slen = s.len()
+    let pos = 0u64
+    while pos < slen {
+        let lead = s.byte(pos)
+        let seq = utf8_char_len(lead)
+        if seq == 0u64 || pos + seq > slen || pos + seq > max_bytes {
+            break
+        }
+        for k in 0..seq {
+            dst[pos + k] = s.byte(pos + k)
+        }
+        pos = pos + seq
+    }
+    while pos < cap {
+        dst[pos] = 0u8
+        pos = pos + 1u64
+    }
+}
+
+/// Packs a UTF-8 view into a NUL-terminated 32-byte ABI name buffer.
+pub fn pack_name_32(s: view str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    pack_utf8_into(s, mut out)
+    out
+}
+
+/// Packs a UTF-8 view into a NUL-terminated 72-byte ABI asset label buffer.
+pub fn pack_label_72(s: view str) -> [u8; 72] {
+    let out: [u8; 72] = [0u8; 72]
+    pack_utf8_into(s, mut out)
+    out
+}
+
+/// Packs a UTF-8 view into a NUL-terminated 128-byte ABI console message buffer.
+pub fn pack_text_128(s: view str) -> [u8; 128] {
+    let out: [u8; 128] = [0u8; 128]
+    pack_utf8_into(s, mut out)
+    out
+}
+
+/// Appends a console entry, dropping the oldest row once the ring reaches 64 entries.
+pub fn push_log(mut logs: Vec<blood_abi.ConsoleEntry>, level: u8, text: view str) {
+    let max_logs = 64u64
+    if logs.len() >= max_logs {
+        let last = logs.len() - 1u64
+        for i in 0..last {
+            logs[i] = logs[i + 1u64]
+        }
+        logs.truncate(last)
+    }
+    logs.push(blood_abi.ConsoleEntry {
+        level,
+        pad0: 0u8,
+        pad1: 0u8,
+        pad2: 0u8,
+        text: pack_text_128(text),
+    })
+}
+
+/// Returns a stable ABI asset-kind byte for a `blood_assets.AssetKind`.
+priv fn asset_kind_byte(kind: blood_assets.AssetKind) -> u8 {
+    match kind {
+        .Mesh => ASSET_KIND_MESH,
+        .Scene => ASSET_KIND_SCENE,
+        .Texture => ASSET_KIND_TEXTURE,
+        .Shader => ASSET_KIND_SHADER,
+        .Script => ASSET_KIND_SCRIPT,
+        .Audio => ASSET_KIND_AUDIO,
+        .Other => ASSET_KIND_OTHER,
+    }
+}
+
+/// Seeds the asset browser panel with the 7 procedural built-in mesh entries.
+priv fn populate_builtin_assets(mut assets: Vec<blood_abi.AssetEntry>) {
+    assets.clear()
+    let labels: [str; 7] = [
+        "builtin://mesh/cube",
+        "builtin://mesh/sphere",
+        "builtin://mesh/plane",
+        "builtin://mesh/cylinder",
+        "builtin://mesh/capsule",
+        "builtin://mesh/torus",
+        "builtin://mesh/gizmo_axis",
+    ]
+    for i in 0..7u64 {
+        assets.push(blood_abi.AssetEntry {
+            kind: ASSET_KIND_MESH,
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+            id: i.to_u32(),
+            label: pack_label_72(labels[i]),
+        })
+    }
+}
+
+/// Refreshes `assets` with the 7 built-in meshes plus discovered records from `server`.
+pub fn sync_assets_from_server(server: blood_assets.AssetServer, mut assets: Vec<blood_abi.AssetEntry>) {
+    populate_builtin_assets(mut assets)
+    let recs = server.records()
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        assets.push(blood_abi.AssetEntry {
+            kind: asset_kind_byte(rec.kind),
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+            id: (MESH_COUNT + i.to_u32()),
+            label: pack_label_72(rec.rel_path),
+        })
+    }
+}
+
+/// Converts a single sRGB channel in `[0, 1]` to linear space for physically-based shading.
+priv fn srgb_channel_to_linear(c: f32) -> f32 {
+    let v = std.f32.clamp(c, 0.0, 1.0)
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        std.f32.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Converts an sRGB RGB triple in `[0, 1]` to linear space.
+priv fn srgb_to_linear(r: f32, g: f32, b: f32) -> math.Vec3 {
+    math.Vec3.new(
+        srgb_channel_to_linear(r),
+        srgb_channel_to_linear(g),
+        srgb_channel_to_linear(b),
+    )
+}
+
+/// Converts an 8-bit sRGB hex triple (`0xRR`, `0xGG`, `0xBB`) into linear RGB.
+priv fn hex_srgb_to_linear(r: u8, g: u8, b: u8) -> math.Vec3 {
+    srgb_to_linear(r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0)
+}
+
+/// Converts a `math.Mat4` into a column-major `[f32; 16]` array matching `blood_abi.CameraFrame`.
+pub fn mat4_to_cols_array(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+/// Computes the right-handed camera forward unit vector (`-Z` forward at `yaw = 0, pitch = 0`).
+pub fn camera_forward(yaw: f32, pitch: f32) -> math.Vec3 {
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    math.Vec3.new(sy * cp, sp, -cy * cp).normalize_or_zero()
+}
+
+/// Returns the default directional sun vector (pointing toward the sun in world space).
+pub fn default_sun_dir() -> math.Vec3 {
+    math.Vec3.new(0.45, 0.85, 0.55).normalize_or_zero()
+}
+
+/// Builds a right-handed infinite reverse-Z `CameraFrame` (`[0, 1]` clip depth, near -> `1.0`).
+pub fn build_camera_frame(
+    cam_pos: math.Vec3,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+    sun_dir: math.Vec3,
+) -> blood_abi.CameraFrame {
+    let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 {
+        aspect
+    } else {
+        16.0 / 9.0
+    }
+    let forward = camera_forward(yaw, pitch)
+    let dir = if forward.length_sq() > 1.0e-6 {
+        forward
+    } else {
+        math.Vec3.new(0.0, 0.0, -1.0)
+    }
+    let view = math.Mat4.look_at_rh(cam_pos, cam_pos.add(dir), math.Vec3.Y)
+    let fov_rad = DEFAULT_FOV_DEG * (std.f32.PI / 180.0)
+    let proj = math.Mat4.perspective_infinite_reverse_rh(fov_rad, safe_aspect, DEFAULT_NEAR_Z)
+    let vp = proj.mul(view)
+    let inv_vp = match vp.try_inverse() {
+        .Some(inv) => inv,
+        .None => math.Mat4.IDENTITY,
+    }
+    let sun = match sun_dir.try_normalize() {
+        .Some(s) => s,
+        .None => default_sun_dir(),
+    }
+    blood_abi.CameraFrame {
+        view_proj: mat4_to_cols_array(vp),
+        inv_view_proj: mat4_to_cols_array(inv_vp),
+        eye_x: cam_pos.x,
+        eye_y: cam_pos.y,
+        eye_z: cam_pos.z,
+        near_z: DEFAULT_NEAR_Z,
+        sun_dx: sun.x,
+        sun_dy: sun.y,
+        sun_dz: sun.z,
+        sun_intensity: 2.9,
+    }
+}
+
+/// Converts a quaternion to intrinsic `Yxz` Euler angles `(pitch_x, yaw_y, roll_z)` in degrees.
+pub fn quat_to_euler_deg(q: math.Quat) -> math.Vec3 {
+    let u = q.normalize_or_identity()
+    let m = u.to_mat3()
+    // For R = Ry(yaw) * Rx(pitch) * Rz(roll), column 2 row 1 is -sin(pitch).
+    let sin_p = std.f32.clamp(-m.z_axis.y, -1.0, 1.0)
+    let pitch = std.f32.asin(sin_p)
+    let yaw = 0.0
+    let roll = 0.0
+    if sin_p.abs() < 0.9999 {
+        yaw = std.f32.atan2(m.z_axis.x, m.z_axis.z)
+        roll = std.f32.atan2(m.x_axis.y, m.y_axis.y)
+    } else {
+        yaw = std.f32.atan2(-m.x_axis.z, m.x_axis.x)
+        roll = 0.0
+    }
+    let rad_to_deg = 180.0 / std.f32.PI
+    math.Vec3.new(pitch * rad_to_deg, yaw * rad_to_deg, roll * rad_to_deg)
+}
+
+/// Converts intrinsic `Yxz` Euler angles `(pitch_x, yaw_y, roll_z)` in degrees to a unit quaternion.
+pub fn euler_deg_to_quat(deg: math.Vec3) -> math.Quat {
+    let deg_to_rad = std.f32.PI / 180.0
+    math.Quat.from_euler(
+        .Yxz,
+        deg.y * deg_to_rad,
+        deg.x * deg_to_rad,
+        deg.z * deg_to_rad,
+    ).normalize_or_identity()
+}
+
+/// Creates the Milestone 1 PBR showcase starter scene demonstrating hierarchical transforms
+/// and physically-based dielectric/metal/emissive materials.
+pub fn create_showcase_scene() -> blood_scene.SceneDoc {
+    let scene = blood_scene.SceneDoc.new("Blood Studio M1 Showcase")
+    scene.world.reserve_entities(EDITOR_MAX_ENTITIES)
+    scene.camera_pos = math.Vec3.new(0.65, 2.55, 6.8)
+    scene.camera_yaw = -0.0953
+    scene.camera_pitch = -0.181
+
+    let ground = scene.spawn_mesh_entity(
+        "Ground",
+        blood_ecs.EntityId.NULL,
+        blood_assets.MESH_PLANE,
+        math.Vec3.new(0.0, 0.0, 0.0),
+        math.Quat.IDENTITY,
+        math.Vec3.new(3.0, 1.0, 3.0),
+        hex_srgb_to_linear(0x1Du8, 0x21u8, 0x2Bu8),
+        0.0,
+        0.85,
+        0.0,
+    )
+    // Mark ground non-selectable so clicks on the floor do not hijack viewport selection.
+    if scene.world.meshes.slot_of(ground) is .Some(gslot) {
+        let gc = scene.world.meshes.get_at(gslot.to_u64())
+        scene.world.meshes.set_at(gslot.to_u64(), blood_ecs.MeshComp {
+            mesh_id: gc.mesh_id,
+            r: gc.r,
+            g: gc.g,
+            b: gc.b,
+            metallic: gc.metallic,
+            roughness: gc.roughness,
+            emissive: gc.emissive,
+            flags: blood_ecs.MESH_FLAG_VISIBLE,
+        })
+    }
+
+    // Uniform scale keeps child rotation shear-free during hierarchy propagation.
+    let pedestal = scene.spawn_mesh_entity(
+        "Hero Pedestal",
+        blood_ecs.EntityId.NULL,
+        blood_assets.MESH_CUBE,
+        math.Vec3.new(0.0, 0.75, 0.0),
+        math.Quat.IDENTITY,
+        math.Vec3.new(1.5, 1.5, 1.5),
+        hex_srgb_to_linear(0x2Cu8, 0x32u8, 0x40u8),
+        0.2,
+        0.45,
+        0.0,
+    )
+
+    let _torus = scene.spawn_mesh_entity(
+        "Gold Torus",
+        pedestal,
+        blood_assets.MESH_TORUS,
+        math.Vec3.new(0.0, 1.20, 0.0),
+        math.Quat.from_euler(.Yxz, 0.45, 1.15, 0.0),
+        math.Vec3.new(0.80, 0.80, 0.80),
+        hex_srgb_to_linear(0xE8u8, 0xA8u8, 0x38u8),
+        0.92,
+        0.22,
+        0.0,
+    )
+
+    let _pillar = scene.spawn_mesh_entity(
+        "Crimson Pillar",
+        blood_ecs.EntityId.NULL,
+        blood_assets.MESH_CYLINDER,
+        math.Vec3.new(-2.6, 1.0, 0.5),
+        math.Quat.IDENTITY,
+        math.Vec3.new(1.1, 2.0, 1.1),
+        hex_srgb_to_linear(0xCCu8, 0x3Bu8, 0x52u8),
+        0.05,
+        0.38,
+        0.0,
+    )
+
+    let _sphere = scene.spawn_mesh_entity(
+        "Silver Sphere",
+        blood_ecs.EntityId.NULL,
+        blood_assets.MESH_SPHERE,
+        math.Vec3.new(-2.6, 2.85, 0.5),
+        math.Quat.IDENTITY,
+        math.Vec3.new(1.25, 1.25, 1.25),
+        hex_srgb_to_linear(0x9Eu8, 0xC0u8, 0xE6u8),
+        0.95,
+        0.15,
+        0.0,
+    )
+
+    let _capsule = scene.spawn_mesh_entity(
+        "Emerald Capsule",
+        blood_ecs.EntityId.NULL,
+        blood_assets.MESH_CAPSULE,
+        math.Vec3.new(2.6, 1.35, 0.35),
+        math.Quat.IDENTITY,
+        math.Vec3.new(1.35, 1.35, 1.35),
+        hex_srgb_to_linear(0x2Eu8, 0xC4u8, 0x86u8),
+        0.15,
+        0.30,
+        0.0,
+    )
+
+    let _orb = scene.spawn_mesh_entity(
+        "Emissive Orb",
+        blood_ecs.EntityId.NULL,
+        blood_assets.MESH_SPHERE,
+        math.Vec3.new(1.4, 3.3, -3.2),
+        math.Quat.IDENTITY,
+        math.Vec3.new(1.1, 1.1, 1.1),
+        hex_srgb_to_linear(0xFFu8, 0xAAu8, 0x44u8),
+        0.0,
+        0.20,
+        2.2,
+    )
+
+    scene.signals.clear()
+    blood_ecs.propagate_transforms(mut scene.world)
+    scene
+}
+
+/// Emits one axis arrow instance anchored at `origin` for the active gizmo.
+priv fn push_gizmo_axis(
+    mut out: Vec<blood_abi.RenderInstance>,
+    origin: math.Vec3,
+    rot: math.Quat,
+    scale_len: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+) {
+    let m = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(1.25, scale_len, 1.25),
+        rot,
+        origin,
+    )
+    out.push(blood_abi.RenderInstance {
+        model_c0: [m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w],
+        model_c1: [m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w],
+        model_c2: [m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w],
+        model_c3: [m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w],
+        r,
+        g,
+        b,
+        metallic: 0.0,
+        roughness: 0.35,
+        emissive: 0.65,
+        mesh_id: blood_assets.MESH_GIZMO_AXIS,
+        entity_id: NO_ENTITY_ID,
+    })
+}
+
+/// Propagates world transforms and refills `out` in place with zero heap allocation on warm frames.
+pub fn extract_render_instances(
+    mut scene: blood_scene.SceneDoc,
+    mut out: Vec<blood_abi.RenderInstance>,
+) {
+    blood_ecs.propagate_transforms(mut scene.world)
+    out.clear()
+
+    let mesh_count = scene.world.meshes.len()
+    for s in 0..mesh_count {
+        let e = scene.world.meshes.entity_at(s)
+        if !scene.world.is_alive(e) {
+            continue
+        }
+        let mc = scene.world.meshes.get_at(s)
+        if (mc.flags & blood_ecs.MESH_FLAG_VISIBLE) == 0u32 {
+            continue
+        }
+        let tw = match scene.world.worlds.slot_of(e) {
+            .Some(wslot) => scene.world.worlds.get_at(wslot.to_u64()),
+            .None => blood_ecs.TransformWorld.identity(),
+        }
+        let pick_id = if (mc.flags & blood_ecs.MESH_FLAG_SELECTABLE) != 0u32 {
+            e.index
+        } else {
+            NO_ENTITY_ID
+        }
+        out.push(blood_abi.RenderInstance {
+            model_c0: [tw.c0x, tw.c0y, tw.c0z, tw.c0w],
+            model_c1: [tw.c1x, tw.c1y, tw.c1z, tw.c1w],
+            model_c2: [tw.c2x, tw.c2y, tw.c2z, tw.c2w],
+            model_c3: [tw.c3x, tw.c3y, tw.c3z, tw.c3w],
+            r: mc.r,
+            g: mc.g,
+            b: mc.b,
+            metallic: mc.metallic,
+            roughness: mc.roughness,
+            emissive: mc.emissive,
+            mesh_id: mc.mesh_id,
+            entity_id: pick_id,
+        })
+    }
+
+    if !scene.is_playing && scene.world.is_alive(scene.selected) {
+        let origin = match scene.world.worlds.slot_of(scene.selected) {
+            .Some(wslot) => {
+                let tw = scene.world.worlds.get_at(wslot.to_u64())
+                math.Vec3.new(tw.c3x, tw.c3y, tw.c3z)
+            },
+            .None => math.Vec3.ZERO,
+        }
+        let axis_len = 1.35
+        push_gizmo_axis(
+            mut out,
+            origin,
+            math.Quat.from_rotation_z(-std.f32.HALF_PI),
+            axis_len,
+            0.95, 0.20, 0.22,
+        )
+        push_gizmo_axis(
+            mut out,
+            origin,
+            math.Quat.IDENTITY,
+            axis_len,
+            0.22, 0.90, 0.34,
+        )
+        push_gizmo_axis(
+            mut out,
+            origin,
+            math.Quat.from_rotation_x(std.f32.HALF_PI),
+            axis_len,
+            0.24, 0.50, 0.98,
+        )
+    }
+}
+
+/// Refills `out` in place in DFS parent-before-child order containing alive entities only
+/// (zero tombstones and zero heap allocations when `out`/`stack` are pre-reserved).
+pub fn extract_hierarchy(
+    scene: blood_scene.SceneDoc,
+    mut out: Vec<blood_abi.HierarchyItem>,
+    mut stack: Vec<u32>,
+) {
+    out.clear()
+    stack.clear()
+
+    let n = scene.world.hierarchy.len()
+    if n == 0u64 {
+        return
+    }
+
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        let e = scene.world.hierarchy.entity_at(i)
+        let node = scene.world.hierarchy.get_at(i)
+        if node.parent_index == blood_ecs.NO_PARENT && scene.world.is_alive(e) {
+            stack.push(i.to_u32())
+        }
+    }
+
+    let emitted = 0u64
+    while stack.len() > 0u64 && emitted < n {
+        let top_idx = stack.len() - 1u64
+        let hslot = stack[top_idx].to_u64()
+        stack.truncate(top_idx)
+
+        let e = scene.world.hierarchy.entity_at(hslot)
+        if !scene.world.is_alive(e) {
+            continue
+        }
+        let node = scene.world.hierarchy.get_at(hslot)
+        let parent_id = if node.parent_index == blood_ecs.NO_PARENT {
+            NO_ENTITY_ID
+        } else {
+            node.parent_index
+        }
+        let mesh_id: u16 = 0u16
+        let flags: u32 = 0u32
+        if scene.world.meshes.slot_of(e) is .Some(mslot) {
+            let mc = scene.world.meshes.get_at(mslot.to_u64())
+            mesh_id = mc.mesh_id.to_u16()
+            flags = mc.flags
+        }
+        out.push(blood_abi.HierarchyItem {
+            entity_id: e.index,
+            parent_id,
+            depth: node.depth,
+            mesh_id,
+            flags,
+            name: pack_name_32(scene.world.get_name(e)),
+        })
+        emitted = emitted + 1u64
+
+        let c = n
+        while c > 0u64 {
+            c = c - 1u64
+            let child_node = scene.world.hierarchy.get_at(c)
+            if child_node.parent_index == e.index {
+                let child_e = scene.world.hierarchy.entity_at(c)
+                if scene.world.is_alive(child_e) {
+                    stack.push(c.to_u32())
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a raw entity slot index back to a live generational `EntityId`, or `EntityId.NULL`.
+pub fn resolve_entity_index(world: blood_ecs.World, index: u32) -> blood_ecs.EntityId {
+    if index == NO_ENTITY_ID {
+        return blood_ecs.EntityId.NULL
+    }
+    match world.entities.generation_at(index) {
+        .Some(gen) => {
+            let cand = blood_ecs.EntityId.new(index, gen)
+            if world.is_alive(cand) { cand } else { blood_ecs.EntityId.NULL }
+        },
+        .None => blood_ecs.EntityId.NULL,
+    }
+}
+
+/// Counts total indexed triangles across the extracted render instance list.
+pub fn count_scene_triangles(instances: [blood_abi.RenderInstance], mesh_tris: [u32]) -> u32 {
+    let total = 0u32
+    for inst in instances {
+        let mid = inst.mesh_id.to_u64()
+        if mid < mesh_tris.len() {
+            total = total + mesh_tris[mid]
+        }
+    }
+    total
+}
+
+/// Builds the outbound `EditorUiState` snapshot from the live scene and frame telemetry.
+pub fn sync_scene_to_ui(
+    scene: blood_scene.SceneDoc,
+    draw_calls: u32,
+    tri_count: u32,
+    heap_allocs: u64,
+    fps: f32,
+    frame_ms: f32,
+    gizmo_mode: u8,
+) -> blood_abi.EditorUiState {
+    let selected_id = if scene.world.is_alive(scene.selected) {
+        scene.selected.index
+    } else {
+        NO_ENTITY_ID
+    }
+    let ui = blood_abi.EditorUiState {
+        selected_entity_id: selected_id,
+        entity_count: scene.world.alive_count().to_u32(),
+        draw_calls,
+        tri_count,
+        frame_heap_allocs: heap_allocs,
+        fps,
+        frame_ms,
+        sel_px: 0.0,
+        sel_py: 0.0,
+        sel_pz: 0.0,
+        sel_rx: 0.0,
+        sel_ry: 0.0,
+        sel_rz: 0.0,
+        sel_sx: 1.0,
+        sel_sy: 1.0,
+        sel_sz: 1.0,
+        sel_r: 1.0,
+        sel_g: 1.0,
+        sel_b: 1.0,
+        sel_metallic: 0.0,
+        sel_roughness: 0.5,
+        sel_emissive: 0.0,
+        gizmo_mode,
+        is_playing: if scene.is_playing { 1u8 } else { 0u8 },
+        is_paused: if scene.is_paused { 1u8 } else { 0u8 },
+        can_undo: if scene.history.can_undo() { 1u8 } else { 0u8 },
+        can_redo: if scene.history.can_redo() { 1u8 } else { 0u8 },
+        sel_changed: 0u8,
+        act_spawn_mesh: 0u8,
+        act_duplicate: 0u8,
+        act_delete: 0u8,
+        act_undo: 0u8,
+        act_redo: 0u8,
+        act_toggle_play: 0u8,
+        act_toggle_pause: 0u8,
+        act_step_frame: 0u8,
+        act_save: 0u8,
+        act_load: 0u8,
+        act_reparent_root: 0u8,
+        pad0: 0u8,
+        pad1: 0u8,
+        pad2: 0u8,
+    }
+    if scene.world.is_alive(scene.selected) {
+        if scene.world.locals.slot_of(scene.selected) is .Some(lslot) {
+            let loc = scene.world.locals.get_at(lslot.to_u64())
+            let euler = quat_to_euler_deg(math.Quat.from_xyzw(loc.rx, loc.ry, loc.rz, loc.rw))
+            ui.sel_px = loc.px
+            ui.sel_py = loc.py
+            ui.sel_pz = loc.pz
+            ui.sel_rx = euler.x
+            ui.sel_ry = euler.y
+            ui.sel_rz = euler.z
+            ui.sel_sx = loc.sx
+            ui.sel_sy = loc.sy
+            ui.sel_sz = loc.sz
+        }
+        if scene.world.meshes.slot_of(scene.selected) is .Some(mslot) {
+            let mc = scene.world.meshes.get_at(mslot.to_u64())
+            ui.sel_r = mc.r
+            ui.sel_g = mc.g
+            ui.sel_b = mc.b
+            ui.sel_metallic = mc.metallic
+            ui.sel_roughness = mc.roughness
+            ui.sel_emissive = mc.emissive
+        }
+    }
+    ui
+}
+
+/// Spawns a built-in mesh entity 5 units ahead of the active camera and selects it.
+pub fn spawn_mesh_in_front(mut scene: blood_scene.SceneDoc, mesh_id: u32) -> blood_ecs.EntityId {
+    let clamped_id = if mesh_id < MESH_COUNT { mesh_id } else { blood_assets.MESH_CUBE }
+    let fwd = camera_forward(scene.camera_yaw, scene.camera_pitch)
+    let raw_pos = scene.camera_pos.add(fwd.scale(5.0))
+    let pos = math.Vec3.new(raw_pos.x, std.f32.max(raw_pos.y, 0.75), raw_pos.z)
+    let label = match clamped_id {
+        0u32 => "Cube",
+        1u32 => "Sphere",
+        2u32 => "Plane",
+        3u32 => "Cylinder",
+        4u32 => "Capsule",
+        5u32 => "Torus",
+        _ => "Mesh",
+    }
+    let id = scene.spawn_mesh_entity(
+        label,
+        blood_ecs.EntityId.NULL,
+        clamped_id,
+        pos,
+        math.Quat.IDENTITY,
+        math.Vec3.ONE,
+        hex_srgb_to_linear(0x88u8, 0x9Eu8, 0xD4u8),
+        0.25,
+        0.38,
+        0.0,
+    )
+    scene.select_entity(id)
+    id
+}
+
+/// Applies all returned `EditorUiState` inspector edits and one-shot actions to `scene`.
+pub fn apply_ui_to_scene(
+    mut scene: blood_scene.SceneDoc,
+    ui: blood_abi.EditorUiState,
+    mut gizmo_mode: u8,
+) -> UiIoAction {
+    if ui.gizmo_mode <= GIZMO_SCALE {
+        gizmo_mode = ui.gizmo_mode
+    }
+    if ui.act_toggle_play != 0u8 {
+        if scene.is_playing {
+            scene.exit_play()
+        } else {
+            scene.enter_play()
+        }
+        return .None
+    }
+    if ui.act_toggle_pause != 0u8 {
+        scene.toggle_pause()
+    }
+    if ui.act_step_frame != 0u8 && scene.is_playing {
+        scene.step_play(blood_scene.DEFAULT_FIXED_DT)
+    }
+    if scene.is_playing {
+        return .None
+    }
+
+    if ui.act_save != 0u8 {
+        return .Save
+    }
+    if ui.act_load != 0u8 {
+        return .Load
+    }
+
+    if ui.act_undo != 0u8 {
+        let _u = scene.undo()
+        return .None
+    }
+    if ui.act_redo != 0u8 {
+        let _r = scene.redo()
+        return .None
+    }
+
+    let current_sel = if scene.world.is_alive(scene.selected) {
+        scene.selected.index
+    } else {
+        NO_ENTITY_ID
+    }
+    if ui.selected_entity_id != current_sel {
+        let next = resolve_entity_index(scene.world, ui.selected_entity_id)
+        scene.select_entity(next)
+    }
+
+    if ui.sel_changed != 0u8 && scene.world.is_alive(scene.selected) {
+        scene.record_undo()
+        let q = euler_deg_to_quat(math.Vec3.new(ui.sel_rx, ui.sel_ry, ui.sel_rz))
+        let sx = std.f32.max(ui.sel_sx, 0.05)
+        let sy = std.f32.max(ui.sel_sy, 0.05)
+        let sz = std.f32.max(ui.sel_sz, 0.05)
+        let _sl = scene.world.set_local(scene.selected, blood_ecs.TransformLocal {
+            px: ui.sel_px,
+            py: ui.sel_py,
+            pz: ui.sel_pz,
+            rx: q.x,
+            ry: q.y,
+            rz: q.z,
+            rw: q.w,
+            sx,
+            sy,
+            sz,
+        })
+        if scene.world.meshes.slot_of(scene.selected) is .Some(mslot) {
+            let cur = scene.world.meshes.get_at(mslot.to_u64())
+            scene.world.meshes.set_at(mslot.to_u64(), blood_ecs.MeshComp {
+                mesh_id: cur.mesh_id,
+                r: std.f32.clamp(ui.sel_r, 0.0, 1.0),
+                g: std.f32.clamp(ui.sel_g, 0.0, 1.0),
+                b: std.f32.clamp(ui.sel_b, 0.0, 1.0),
+                metallic: std.f32.clamp(ui.sel_metallic, 0.0, 1.0),
+                roughness: std.f32.clamp(ui.sel_roughness, 0.045, 1.0),
+                emissive: std.f32.max(ui.sel_emissive, 0.0),
+                flags: cur.flags,
+            })
+        }
+        blood_ecs.propagate_transforms(mut scene.world)
+    }
+
+    if ui.act_spawn_mesh != 0u8 {
+        scene.record_undo()
+        let req_mesh = (ui.act_spawn_mesh - 1u8).to_u32()
+        let _new_id = spawn_mesh_in_front(mut scene, req_mesh)
+    }
+    if ui.act_duplicate != 0u8 && scene.world.is_alive(scene.selected) {
+        scene.record_undo()
+        let sel = scene.selected
+        if scene.duplicate_entity(sel) is .Some(dup) {
+            if scene.world.locals.slot_of(dup) is .Some(dslot) {
+                let loc = scene.world.locals.get_at(dslot.to_u64())
+                let _sl = scene.world.set_local(dup, blood_ecs.TransformLocal {
+                    px: loc.px + 1.4,
+                    py: loc.py,
+                    pz: loc.pz,
+                    rx: loc.rx,
+                    ry: loc.ry,
+                    rz: loc.rz,
+                    rw: loc.rw,
+                    sx: loc.sx,
+                    sy: loc.sy,
+                    sz: loc.sz,
+                })
+                blood_ecs.propagate_transforms(mut scene.world)
+            }
+        }
+    }
+    if ui.act_delete != 0u8 && scene.world.is_alive(scene.selected) {
+        scene.record_undo()
+        let sel = scene.selected
+        let _ok = scene.delete_entity(sel)
+    }
+    if ui.act_reparent_root != 0u8 && scene.world.is_alive(scene.selected) {
+        scene.record_undo()
+        let sel = scene.selected
+        let _ok = scene.reparent_entity(sel, blood_ecs.EntityId.NULL)
+    }
+    .None
+}
+
+/// Updates free-fly camera orientation (`RMB` drag) and position (`WASD` / `Q` / `E`).
+pub fn update_camera(mut scene: blood_scene.SceneDoc, input: blood_abi.InputSnapshot, dt: f32) {
+    if input.mouse_rmb != 0u8 && input.ui_wants_mouse == 0u8 {
+        scene.camera_yaw = scene.camera_yaw + input.mouse_dx.to_f32() * 0.004
+        scene.camera_pitch = std.f32.clamp(
+            scene.camera_pitch - input.mouse_dy.to_f32() * 0.004,
+            -1.4,
+            1.4,
+        )
+    }
+    if input.ui_wants_keyboard != 0u8 {
+        return
+    }
+    let fwd = camera_forward(scene.camera_yaw, scene.camera_pitch)
+    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let mult = if input.key_shift != 0u8 { 2.0 } else { 1.0 }
+    let speed = 7.0 * mult * dt
+
+    let move_dir = math.Vec3.ZERO
+    if input.key_w != 0u8 { move_dir = move_dir.add(fwd) }
+    if input.key_s != 0u8 { move_dir = move_dir.sub(fwd) }
+    if input.key_d != 0u8 { move_dir = move_dir.add(right) }
+    if input.key_a != 0u8 { move_dir = move_dir.sub(right) }
+    if input.key_e != 0u8 { move_dir = move_dir.add(math.Vec3.Y) }
+    if input.key_q != 0u8 { move_dir = move_dir.sub(math.Vec3.Y) }
+    scene.camera_pos = scene.camera_pos.add(move_dir.scale(speed))
+
+    if input.scroll_delta.abs() > 0.001 && input.ui_wants_mouse == 0u8 {
+        scene.camera_pos = scene.camera_pos.add(fwd.scale(input.scroll_delta * 0.75))
+    }
+}
+
+/// Applies subtle idle/PIE showcase rotation on the child gold torus to demonstrate hierarchy.
+pub fn step_showcase_spin(mut scene: blood_scene.SceneDoc, dt: f32) {
+    let hlen = scene.world.hierarchy.len()
+    for i in 0..hlen {
+        let e = scene.world.hierarchy.entity_at(i)
+        if !scene.world.is_alive(e) {
+            continue
+        }
+        if scene.world.hierarchy.get_at(i).parent_index != blood_ecs.NO_PARENT {
+            if scene.world.locals.slot_of(e) is .Some(lslot) {
+                let loc = scene.world.locals.get_at(lslot.to_u64())
+                let cur = math.Quat.from_xyzw(loc.rx, loc.ry, loc.rz, loc.rw).normalize_or_identity()
+                let spin = math.Quat.from_rotation_y(dt * 0.9)
+                let next = spin.mul(cur).normalize_or_identity()
+                let _sl = scene.world.set_local(e, blood_ecs.TransformLocal {
+                    px: loc.px,
+                    py: loc.py,
+                    pz: loc.pz,
+                    rx: next.x,
+                    ry: next.y,
+                    rz: next.z,
+                    rw: next.w,
+                    sx: loc.sx,
+                    sy: loc.sy,
+                    sz: loc.sz,
+                })
+            }
+        }
+    }
+}
+
+/// Returns a zeroed `InputSnapshot` configured for a 1280x720 viewport.
+pub fn default_input() -> blood_abi.InputSnapshot {
+    blood_abi.InputSnapshot {
+        should_close: 0u8,
+        key_esc: 0u8,
+        key_w: 0u8,
+        key_a: 0u8,
+        key_s: 0u8,
+        key_d: 0u8,
+        key_q: 0u8,
+        key_e: 0u8,
+        key_r: 0u8,
+        key_f: 0u8,
+        key_n: 0u8,
+        key_c: 0u8,
+        key_del: 0u8,
+        key_z: 0u8,
+        key_y: 0u8,
+        key_ctrl: 0u8,
+        key_shift: 0u8,
+        key_space: 0u8,
+        key_up: 0u8,
+        key_down: 0u8,
+        key_left: 0u8,
+        key_right: 0u8,
+        mouse_lmb: 0u8,
+        mouse_rmb: 0u8,
+        mouse_mmb: 0u8,
+        ui_wants_mouse: 0u8,
+        ui_wants_keyboard: 0u8,
+        pad0: 0u8,
+        scroll_delta: 0.0,
+        mouse_dx: 0i32,
+        mouse_dy: 0i32,
+        mouse_x: 0i32,
+        mouse_y: 0i32,
+        viewport_w: 1280i32,
+        viewport_h: 720i32,
+        hovered_entity_id: NO_ENTITY_ID,
+    }
+}

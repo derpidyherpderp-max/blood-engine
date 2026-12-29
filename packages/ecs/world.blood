@@ -1,0 +1,395 @@
+namespace blood_ecs
+
+/// Central ECS world uniting generational entities, all 7 SoA sparse-set component tables,
+/// slot-indexed entity names, and pre-allocated transform-propagation scratch buffers.
+///
+/// Lifecycle invariant: `World.spawn` automatically inserts identity `TransformLocal`,
+/// identity `TransformWorld` (with `dirty = 1`), and a root `HierarchyNode`.
+pub struct World {
+    pub entities: EntityAllocator
+    pub locals: TransformLocalTable
+    pub worlds: TransformWorldTable
+    pub meshes: MeshTable
+    pub lights: LightTable
+    pub cameras: CameraTable
+    pub velocities: VelocityTable
+    pub hierarchy: HierarchyTable
+    priv names: Vec<str>
+    pub depth_offsets: Vec<u32>
+    pub depth_cursor: Vec<u32>
+    pub depth_order: Vec<u32>
+}
+
+/// Creates an empty [[World]].
+pub fn World.new() -> World {
+    World {
+        entities: EntityAllocator.new()
+        locals: TransformLocalTable.new()
+        worlds: TransformWorldTable.new()
+        meshes: MeshTable.new()
+        lights: LightTable.new()
+        cameras: CameraTable.new()
+        velocities: VelocityTable.new()
+        hierarchy: HierarchyTable.new()
+        names: Vec.new()
+        depth_offsets: Vec.new()
+        depth_cursor: Vec.new()
+        depth_order: Vec.new()
+    }
+}
+
+/// Pre-reserves entity slots, component tables, names, and transform-propagation scratch buffers
+/// so subsequent warm-frame simulation and transform propagation allocate zero heap memory.
+pub fn World.reserve_entities(mut w: World, cap: u64) {
+    w.entities.reserve(cap)
+    w.locals.reserve(cap)
+    w.worlds.reserve(cap)
+    w.meshes.reserve(cap)
+    w.lights.reserve(cap)
+    w.cameras.reserve(cap)
+    w.velocities.reserve(cap)
+    w.hierarchy.reserve(cap)
+    if w.names.len() < cap {
+        w.names.reserve(cap - w.names.len())
+    }
+    let depth_cap = cap + 2u64
+    if w.depth_offsets.len() < depth_cap {
+        w.depth_offsets.reserve(depth_cap - w.depth_offsets.len())
+    }
+    if w.depth_cursor.len() < depth_cap {
+        w.depth_cursor.reserve(depth_cap - w.depth_cursor.len())
+    }
+    if w.depth_order.len() < cap {
+        w.depth_order.reserve(cap - w.depth_order.len())
+    }
+}
+
+priv fn mark_world_dirty(mut w: World, id: EntityId) {
+    match w.worlds.slot_of(id) {
+        .Some(slot) => {
+            let s = slot.to_u64()
+            let cur = w.worlds.get_at(s)
+            w.worlds.set_at(s, TransformWorld {
+                c0x: cur.c0x, c0y: cur.c0y, c0z: cur.c0z, c0w: cur.c0w,
+                c1x: cur.c1x, c1y: cur.c1y, c1z: cur.c1z, c1w: cur.c1w,
+                c2x: cur.c2x, c2y: cur.c2y, c2z: cur.c2z, c2w: cur.c2w,
+                c3x: cur.c3x, c3y: cur.c3y, c3z: cur.c3z, c3w: cur.c3w,
+                dirty: 1u8,
+            })
+        }
+        .None => {
+            let tw = TransformWorld.identity()
+            w.worlds.insert(id, TransformWorld {
+                c0x: tw.c0x, c0y: tw.c0y, c0z: tw.c0z, c0w: tw.c0w,
+                c1x: tw.c1x, c1y: tw.c1y, c1z: tw.c1z, c1w: tw.c1w,
+                c2x: tw.c2x, c2y: tw.c2y, c2z: tw.c2z, c2w: tw.c2w,
+                c3x: tw.c3x, c3y: tw.c3y, c3z: tw.c3z, c3w: tw.c3w,
+                dirty: 1u8,
+            })
+        }
+    }
+}
+
+/// Recomputes `depth` for every node in `w.hierarchy` iteratively with zero heap allocation.
+priv fn recompute_depths(mut w: World) {
+    let n = w.hierarchy.len()
+    let changed = true
+    let iter = 0u64
+    while changed && iter <= n {
+        changed = false
+        for s in 0..n {
+            let cur = w.hierarchy.get_at(s)
+            let desired: u16 = if cur.parent_index == NO_PARENT {
+                0u16
+            } else {
+                match w.hierarchy.slot_of_index(cur.parent_index) {
+                    .Some(pslot) => {
+                        let pd = w.hierarchy.get_at(pslot.to_u64()).depth
+                        if pd < 65535u16 { pd + 1u16 } else { 65535u16 }
+                    }
+                    .None => 0u16
+                }
+            }
+            if cur.depth != desired {
+                w.hierarchy.set_at(s, HierarchyNode {
+                    parent_index: cur.parent_index,
+                    depth: desired,
+                })
+                let e = w.hierarchy.entity_at(s)
+                mark_world_dirty(mut w, e)
+                changed = true
+            }
+        }
+        iter = iter + 1u64
+    }
+}
+
+/// Spawns a new entity with `name`, identity local/world transforms (`dirty = 1`), and root hierarchy node.
+pub fn World.spawn(mut w: World, name: str) -> EntityId {
+    let id = w.entities.spawn()
+    let idx = id.index.to_u64()
+    let need = idx + 1u64
+    if w.names.len() < need {
+        w.names.reserve(need - w.names.len())
+        while w.names.len() < need {
+            w.names.push("")
+        }
+    }
+    w.names[idx] = name.clone()
+    w.locals.insert(id, TransformLocal.identity())
+    let tw = TransformWorld.identity()
+    w.worlds.insert(id, TransformWorld {
+        c0x: tw.c0x, c0y: tw.c0y, c0z: tw.c0z, c0w: tw.c0w,
+        c1x: tw.c1x, c1y: tw.c1y, c1z: tw.c1z, c1w: tw.c1w,
+        c2x: tw.c2x, c2y: tw.c2y, c2z: tw.c2z, c2w: tw.c2w,
+        c3x: tw.c3x, c3y: tw.c3y, c3z: tw.c3z, c3w: tw.c3w,
+        dirty: 1u8,
+    })
+    w.hierarchy.insert(id, HierarchyNode.root())
+    id
+}
+
+/// Despawns `id`, detaching and re-rooting any direct children, removing all component entries,
+/// clearing its name, and bumping its entity generation.
+///
+/// Returns `false` if `id` is null or stale.
+pub fn World.despawn(mut w: World, id: EntityId) -> bool {
+    if !w.entities.is_alive(id) {
+        return false
+    }
+    let victim_index = id.index
+    let detached = false
+    for s in 0..w.hierarchy.len() {
+        let node = w.hierarchy.get_at(s)
+        if node.parent_index == victim_index {
+            w.hierarchy.set_at(s, HierarchyNode {
+                parent_index: NO_PARENT,
+                depth: 0u16,
+            })
+            let child_e = w.hierarchy.entity_at(s)
+            mark_world_dirty(mut w, child_e)
+            detached = true
+        }
+    }
+    let _rl = w.locals.remove(id)
+    let _rw = w.worlds.remove(id)
+    let _rm = w.meshes.remove(id)
+    let _rli = w.lights.remove(id)
+    let _rc = w.cameras.remove(id)
+    let _rv = w.velocities.remove(id)
+    let _rh = w.hierarchy.remove(id)
+    if detached {
+        recompute_depths(mut w)
+    }
+    let idx = victim_index.to_u64()
+    if idx < w.names.len() {
+        w.names[idx] = ""
+    }
+    w.entities.despawn(id)
+}
+
+/// Returns `true` if `id` is currently live in `w`.
+@inline
+pub fn World.is_alive(w: World, id: EntityId) -> bool {
+    w.entities.is_alive(id)
+}
+
+/// Returns the number of live entities in `w`.
+@inline
+pub fn World.alive_count(w: World) -> u64 {
+    w.entities.alive_count()
+}
+
+/// Returns a borrowed view of `id`'s name, or `""` if `id` is dead.
+pub fn World.get_name(w: World, id: EntityId) -> view str {
+    if !w.entities.is_alive(id) {
+        return ""
+    }
+    let idx = id.index.to_u64()
+    if idx < w.names.len() {
+        w.names[idx]
+    } else {
+        ""
+    }
+}
+
+/// Updates `id`'s name. Returns `false` if `id` is dead.
+pub fn World.set_name(mut w: World, id: EntityId, name: str) -> bool {
+    if !w.entities.is_alive(id) {
+        return false
+    }
+    let idx = id.index.to_u64()
+    let need = idx + 1u64
+    if w.names.len() < need {
+        w.names.reserve(need - w.names.len())
+        while w.names.len() < need {
+            w.names.push("")
+        }
+    }
+    w.names[idx] = name.clone()
+    true
+}
+
+/// Inserts or updates `TransformLocal` for a live entity and keeps `TransformWorld` (dirty)
+/// and `HierarchyNode` synchronized. Returns `false` if `id` is dead.
+pub fn World.set_local(mut w: World, id: EntityId, local: TransformLocal) -> bool {
+    if !w.entities.is_alive(id) {
+        return false
+    }
+    w.locals.insert(id, local)
+    mark_world_dirty(mut w, id)
+    if !w.hierarchy.has(id) {
+        w.hierarchy.insert(id, HierarchyNode.root())
+    }
+    true
+}
+
+/// Reparents `child` under `parent`, or detaches `child` to root when `parent.is_null()`.
+///
+/// Rejects dead entities, self-parenting, ancestor cycles, and depths exceeding `u16.MAX - 1`.
+/// Recomputes subtree depths and marks affected world transforms dirty.
+pub fn World.set_parent(mut w: World, child: EntityId, parent: EntityId) -> bool {
+    if !w.entities.is_alive(child) {
+        return false
+    }
+    if !w.hierarchy.has(child) {
+        w.hierarchy.insert(child, HierarchyNode.root())
+    }
+    if parent.is_null() {
+        match w.hierarchy.slot_of(child) {
+            .Some(cslot) => {
+                w.hierarchy.set_at(cslot.to_u64(), HierarchyNode {
+                    parent_index: NO_PARENT,
+                    depth: 0u16,
+                })
+                mark_world_dirty(mut w, child)
+                recompute_depths(mut w)
+                return true
+            }
+            .None => return false
+        }
+    }
+    if !w.entities.is_alive(parent) {
+        return false
+    }
+    if child.index == parent.index {
+        return false
+    }
+    if !w.hierarchy.has(parent) {
+        w.hierarchy.insert(parent, HierarchyNode.root())
+    }
+    // Walk upward from `parent` to reject cycles and prevent u16 depth overflow.
+    let cur_idx = parent.index
+    let steps = 0u64
+    let max_steps = w.hierarchy.len() + 1u64
+    while cur_idx != NO_PARENT {
+        if cur_idx == child.index {
+            return false
+        }
+        if steps >= max_steps {
+            return false
+        }
+        match w.hierarchy.slot_of_index(cur_idx) {
+            .Some(pslot) => {
+                cur_idx = w.hierarchy.get_at(pslot.to_u64()).parent_index
+            }
+            .None => {
+                cur_idx = NO_PARENT
+            }
+        }
+        steps = steps + 1u64
+    }
+    if steps >= 65535u64 {
+        return false
+    }
+    let parent_depth = match w.hierarchy.slot_of(parent) {
+        .Some(pslot) => w.hierarchy.get_at(pslot.to_u64()).depth
+        .None => 0u16
+    }
+    if parent_depth >= 65535u16 {
+        return false
+    }
+    match w.hierarchy.slot_of(child) {
+        .Some(cslot) => {
+            w.hierarchy.set_at(cslot.to_u64(), HierarchyNode {
+                parent_index: parent.index,
+                depth: parent_depth + 1u16,
+            })
+            mark_world_dirty(mut w, child)
+            recompute_depths(mut w)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Detaches `child` to root level.
+pub fn World.clear_parent(mut w: World, child: EntityId) -> bool {
+    w.set_parent(child, EntityId.NULL)
+}
+
+/// Returns the live parent [[EntityId]] of `id`, or [[EntityId.NULL]] if `id` is dead or a root.
+pub fn World.parent_of(w: World, id: EntityId) -> EntityId {
+    if !w.entities.is_alive(id) {
+        return EntityId.NULL
+    }
+    match w.hierarchy.get(id) {
+        .None => EntityId.NULL
+        .Some(node) => {
+            if node.parent_index == NO_PARENT {
+                return EntityId.NULL
+            }
+            match w.entities.generation_at(node.parent_index) {
+                .Some(g) => {
+                    let cand = EntityId.new(node.parent_index, g)
+                    if w.entities.is_alive(cand) { cand } else { EntityId.NULL }
+                }
+                .None => EntityId.NULL
+            }
+        }
+    }
+}
+
+/// Returns the first live entity carrying a [[CameraComp]] with `is_primary != 0`, if any.
+pub fn World.primary_camera(w: World) -> Option<EntityId> {
+    for s in 0..w.cameras.len() {
+        if w.cameras.data.is_primary[s] != 0u8 {
+            let e = w.cameras.entity_at(s)
+            if w.entities.is_alive(e) {
+                return .Some(e)
+            }
+        }
+    }
+    .None
+}
+
+/// Verifies that the hierarchy contains zero dangling parent indices, zero cycles,
+/// and exact cached depths for every node.
+pub fn World.hierarchy_is_valid(w: World) -> bool {
+    let n = w.hierarchy.len()
+    for s in 0..n {
+        let node = w.hierarchy.get_at(s)
+        let cur = node.parent_index
+        let steps = 0u64
+        while cur != NO_PARENT {
+            if steps >= n {
+                return false
+            }
+            match w.hierarchy.slot_of_index(cur) {
+                .None => return false
+                .Some(pslot) => {
+                    let p_e = w.hierarchy.entity_at(pslot.to_u64())
+                    if !w.entities.is_alive(p_e) {
+                        return false
+                    }
+                    cur = w.hierarchy.get_at(pslot.to_u64()).parent_index
+                }
+            }
+            steps = steps + 1u64
+        }
+        if steps != node.depth.to_u64() {
+            return false
+        }
+    }
+    true
+}

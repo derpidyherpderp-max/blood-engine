@@ -1,0 +1,121 @@
+/// Asset error type, pure-Blood FNV-1a-128 GUIDs, and persisted `.meta.json` schema.
+namespace blood_assets
+
+priv const FNV1A_128_OFFSET_HI: u64 = 0x6c62_272e_07bb_0142u64
+priv const FNV1A_128_OFFSET_LO: u64 = 0x62b8_2175_6295_c58du64
+priv const FNV1A_128_PRIME_LOW: u64 = 0x13bu64
+
+/// Typed error returned by asset loaders, decoders, and the asset server.
+@derive(Show, Eq)
+pub struct AssetError {
+    pub kind: str,
+    pub msg: str,
+}
+
+/// Deterministic 128-bit FNV-1a asset identifier and content fingerprint.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct AssetGuid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// Sidecar metadata stored at `<asset_path>.meta.json` to preserve stable GUIDs across scans.
+@derive(std.Json, Eq, Show)
+pub struct AssetMeta {
+    pub guid: str,
+    pub kind: str,
+    pub source_path: str,
+    pub version: u32,
+}
+
+@overflow(wrap)
+priv fn fnv1a_128_step(hi: u64, lo: u64, byte: u8) -> (u64, u64) {
+    let x_lo = lo ^ byte.to_u64()
+    let a_lo = x_lo & 0xffff_ffffu64
+    let a_hi = x_lo >> 32u64
+    let p_lo = a_lo * FNV1A_128_PRIME_LOW
+    let p_mid = a_hi * FNV1A_128_PRIME_LOW + (p_lo >> 32u64)
+    let next_lo = (p_lo & 0xffff_ffffu64) | (p_mid << 32u64)
+    // Multiply by 2^88 + 0x13b modulo 2^128: low*2^88 lands at bit 24 of the high word.
+    let next_hi = (p_mid >> 32u64) + hi * FNV1A_128_PRIME_LOW + (x_lo << 24u64)
+    (next_hi, next_lo)
+}
+
+/// Hashes arbitrary bytes with pure-Blood FNV-1a-128.
+pub fn AssetGuid.from_bytes(bytes: [u8]) -> AssetGuid {
+    let hi = FNV1A_128_OFFSET_HI
+    let lo = FNV1A_128_OFFSET_LO
+    for b in bytes {
+        let (nh, nl) = fnv1a_128_step(hi, lo, b)
+        hi = nh
+        lo = nl
+    }
+    AssetGuid { hi, lo }
+}
+
+/// Derives a stable GUID from an asset's relative UTF-8 path bytes.
+pub fn AssetGuid.from_path(path: str) -> AssetGuid {
+    let hi = FNV1A_128_OFFSET_HI
+    let lo = FNV1A_128_OFFSET_LO
+    for i in 0..path.len() {
+        let (nh, nl) = fnv1a_128_step(hi, lo, path.byte(i))
+        hi = nh
+        lo = nl
+    }
+    AssetGuid { hi, lo }
+}
+
+/// Formats `g` as 32 lowercase hexadecimal characters (big-endian `hi` then `lo`).
+pub fn AssetGuid.to_hex(g: AssetGuid) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_hex(g.hi, 16u64, .Lower)
+    buf.push_hex(g.lo, 16u64, .Lower)
+    buf.into_str_lossy()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u64())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 87u8).to_u64())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 55u8).to_u64())
+    }
+    .None
+}
+
+priv fn parse_hex_u64(hex: str, start: u64) -> Option<u64> {
+    if hex.len() < start + 16u64 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0..16u64 {
+        match hex_nibble(hex.byte(start + i)) {
+            .Some(n) => {
+                acc = (acc << 4u64) | n
+            },
+            .None => {
+                return .None
+            },
+        }
+    }
+    .Some(acc)
+}
+
+/// Parses a 32-character hex string back into an `AssetGuid`.
+pub fn AssetGuid.from_hex(hex: str) -> Option<AssetGuid> {
+    if hex.len() != 32u64 {
+        return .None
+    }
+    let hi = match parse_hex_u64(hex, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let lo = match parse_hex_u64(hex, 16u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(AssetGuid { hi, lo })
+}

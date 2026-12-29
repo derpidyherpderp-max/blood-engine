@@ -1,0 +1,1168 @@
+namespace blood_ecs
+
+/// Sparse-set sentinel denoting an absent component entry.
+pub const EMPTY_SLOT: u32 = 0xFFFF_FFFFu32
+
+/// Hierarchy sentinel denoting a root entity with no parent.
+pub const NO_PARENT: u32 = 0xFFFF_FFFFu32
+
+/// Mesh visibility flag.
+pub const MESH_FLAG_VISIBLE: u32 = 1u32
+/// Mesh ray-picking / editor selection flag.
+pub const MESH_FLAG_SELECTABLE: u32 = 2u32
+/// Mesh shadow-casting flag.
+pub const MESH_FLAG_CAST_SHADOW: u32 = 4u32
+
+/// Directional light kind tag.
+pub const LIGHT_DIRECTIONAL: u8 = 0u8
+/// Point light kind tag.
+pub const LIGHT_POINT: u8 = 1u8
+/// Spot light kind tag.
+pub const LIGHT_SPOT: u8 = 2u8
+
+/// Local TRS transform component stored in SoA columns.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct TransformLocal {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub rx: f32
+    pub ry: f32
+    pub rz: f32
+    pub rw: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+}
+
+/// Returns the identity local transform: translation `(0, 0, 0)`, quat `(0, 0, 0, 1)`, scale `(1, 1, 1)`.
+@inline
+pub fn TransformLocal.identity() -> TransformLocal {
+    TransformLocal {
+        px: 0.0, py: 0.0, pz: 0.0,
+        rx: 0.0, ry: 0.0, rz: 0.0, rw: 1.0,
+        sx: 1.0, sy: 1.0, sz: 1.0,
+    }
+}
+
+/// Returns a local transform translated to `(px, py, pz)` with identity rotation and unit scale.
+@inline
+pub fn TransformLocal.from_position(px: f32, py: f32, pz: f32) -> TransformLocal {
+    TransformLocal {
+        px, py, pz,
+        rx: 0.0, ry: 0.0, rz: 0.0, rw: 1.0,
+        sx: 1.0, sy: 1.0, sz: 1.0,
+    }
+}
+
+/// Computes the column-major `T * R * S` matrix for `t` using `pkg/math`.
+pub fn TransformLocal.to_mat4(t: TransformLocal) -> math.Mat4 {
+    let q = math.Quat.from_xyzw(t.rx, t.ry, t.rz, t.rw).normalize_or_identity()
+    let s = math.Vec3.new(t.sx, t.sy, t.sz)
+    let p = math.Vec3.new(t.px, t.py, t.pz)
+    math.Mat4.from_scale_rotation_translation(s, q, p)
+}
+
+/// Cached column-major 4x4 world matrix component with dirty bit.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct TransformWorld {
+    pub c0x: f32
+    pub c0y: f32
+    pub c0z: f32
+    pub c0w: f32
+    pub c1x: f32
+    pub c1y: f32
+    pub c1z: f32
+    pub c1w: f32
+    pub c2x: f32
+    pub c2y: f32
+    pub c2z: f32
+    pub c2w: f32
+    pub c3x: f32
+    pub c3y: f32
+    pub c3z: f32
+    pub c3w: f32
+    pub dirty: u8
+}
+
+/// Returns an identity world transform marked clean (`dirty = 0`).
+@inline
+pub fn TransformWorld.identity() -> TransformWorld {
+    TransformWorld {
+        c0x: 1.0, c0y: 0.0, c0z: 0.0, c0w: 0.0,
+        c1x: 0.0, c1y: 1.0, c1z: 0.0, c1w: 0.0,
+        c2x: 0.0, c2y: 0.0, c2z: 1.0, c2w: 0.0,
+        c3x: 0.0, c3y: 0.0, c3z: 0.0, c3w: 1.0,
+        dirty: 0u8,
+    }
+}
+
+/// Converts `t` into a column-major `math.Mat4`.
+@inline
+pub fn TransformWorld.to_mat4(t: TransformWorld) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(t.c0x, t.c0y, t.c0z, t.c0w),
+        math.Vec4.new(t.c1x, t.c1y, t.c1z, t.c1w),
+        math.Vec4.new(t.c2x, t.c2y, t.c2z, t.c2w),
+        math.Vec4.new(t.c3x, t.c3y, t.c3z, t.c3w),
+    )
+}
+
+/// Packs a column-major `math.Mat4` and `dirty` flag into a [[TransformWorld]].
+@inline
+pub fn TransformWorld.from_mat4(m: math.Mat4, dirty: u8) -> TransformWorld {
+    TransformWorld {
+        c0x: m.x_axis.x, c0y: m.x_axis.y, c0z: m.x_axis.z, c0w: m.x_axis.w,
+        c1x: m.y_axis.x, c1y: m.y_axis.y, c1z: m.y_axis.z, c1w: m.y_axis.w,
+        c2x: m.z_axis.x, c2y: m.z_axis.y, c2z: m.z_axis.z, c2w: m.z_axis.w,
+        c3x: m.w_axis.x, c3y: m.w_axis.y, c3z: m.w_axis.z, c3w: m.w_axis.w,
+        dirty,
+    }
+}
+
+/// Mesh renderer component with PBR material parameters and flags.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct MeshComp {
+    pub mesh_id: u32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: f32
+    pub flags: u32
+}
+
+/// Constructs a default visible, selectable, shadow-casting [[MeshComp]].
+@inline
+pub fn MeshComp.default_pbr(mesh_id: u32, r: f32, g: f32, b: f32) -> MeshComp {
+    MeshComp {
+        mesh_id,
+        r, g, b,
+        metallic: 0.0,
+        roughness: 0.5,
+        emissive: 0.0,
+        flags: MESH_FLAG_VISIBLE | MESH_FLAG_SELECTABLE | MESH_FLAG_CAST_SHADOW,
+    }
+}
+
+/// Light emitter component.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct LightComp {
+    pub kind: u8
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub intensity: f32
+    pub range: f32
+}
+
+/// Camera component.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct CameraComp {
+    pub fov_deg: f32
+    pub near_z: f32
+    pub is_primary: u8
+}
+
+/// Linear velocity component in world units per second.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct VelocityComp {
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+}
+
+/// Scene hierarchy link storing parent slot index and cached tree depth.
+@repr(C)
+@derive(Copy, std.SoA)
+pub struct HierarchyNode {
+    pub parent_index: u32
+    pub depth: u16
+}
+
+/// Returns a root [[HierarchyNode]] (`parent_index = NO_PARENT`, `depth = 0`).
+@inline
+pub fn HierarchyNode.root() -> HierarchyNode {
+    HierarchyNode {
+        parent_index: NO_PARENT,
+        depth: 0u16,
+    }
+}
+
+priv fn ensure_sparse(mut sparse: Vec<u32>, idx: u64) {
+    let need = idx + 1u64
+    if sparse.len() < need {
+        sparse.reserve(need - sparse.len())
+        while sparse.len() < need {
+            sparse.push(EMPTY_SLOT)
+        }
+    }
+}
+
+priv fn reserve_sparse(mut sparse: Vec<u32>, cap: u64) {
+    if sparse.len() < cap {
+        sparse.reserve(cap - sparse.len())
+    }
+}
+
+priv fn reserve_entities_vec(mut dense: Vec<EntityId>, cap: u64) {
+    if dense.len() < cap {
+        dense.reserve(cap - dense.len())
+    }
+}
+
+/// O(1) sparse-set SoA table for [[TransformLocal]].
+pub struct TransformLocalTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: TransformLocal.SoA
+}
+
+pub fn TransformLocalTable.new() -> TransformLocalTable {
+    TransformLocalTable { sparse: Vec.new(), dense_entity: Vec.new(), data: TransformLocal.SoA.new() }
+}
+
+pub fn TransformLocalTable.reserve(mut t: TransformLocalTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn TransformLocalTable.clear(mut t: TransformLocalTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn TransformLocalTable.len(t: TransformLocalTable) -> u64 { t.dense_entity.len() }
+pub fn TransformLocalTable.is_empty(t: TransformLocalTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn TransformLocalTable.entity_at(t: TransformLocalTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn TransformLocalTable.slot_of(t: TransformLocalTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn TransformLocalTable.has(t: TransformLocalTable, id: EntityId) -> bool {
+    t.slot_of(id).is_some()
+}
+
+pub fn TransformLocalTable.get_at(t: TransformLocalTable, slot: u64) -> TransformLocal {
+    TransformLocal {
+        px: t.data.px[slot], py: t.data.py[slot], pz: t.data.pz[slot],
+        rx: t.data.rx[slot], ry: t.data.ry[slot], rz: t.data.rz[slot], rw: t.data.rw[slot],
+        sx: t.data.sx[slot], sy: t.data.sy[slot], sz: t.data.sz[slot],
+    }
+}
+
+pub fn TransformLocalTable.set_at(mut t: TransformLocalTable, slot: u64, v: TransformLocal) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn TransformLocalTable.get(t: TransformLocalTable, id: EntityId) -> Option<TransformLocal> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn TransformLocalTable.set(mut t: TransformLocalTable, id: EntityId, v: TransformLocal) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn TransformLocalTable.insert(mut t: TransformLocalTable, id: EntityId, v: TransformLocal) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn TransformLocalTable.remove(mut t: TransformLocalTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn TransformLocalTable.check_bijection(t: TransformLocalTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
+
+/// O(1) sparse-set SoA table for [[TransformWorld]].
+pub struct TransformWorldTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: TransformWorld.SoA
+}
+
+pub fn TransformWorldTable.new() -> TransformWorldTable {
+    TransformWorldTable { sparse: Vec.new(), dense_entity: Vec.new(), data: TransformWorld.SoA.new() }
+}
+
+pub fn TransformWorldTable.reserve(mut t: TransformWorldTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn TransformWorldTable.clear(mut t: TransformWorldTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn TransformWorldTable.len(t: TransformWorldTable) -> u64 { t.dense_entity.len() }
+pub fn TransformWorldTable.is_empty(t: TransformWorldTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn TransformWorldTable.entity_at(t: TransformWorldTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn TransformWorldTable.slot_of(t: TransformWorldTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn TransformWorldTable.slot_of_index(t: TransformWorldTable, entity_index: u32) -> Option<u32> {
+    if entity_index == INVALID_ENTITY_INDEX { return .None }
+    let idx = entity_index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()].index == entity_index { .Some(slot) } else { .None }
+}
+
+pub fn TransformWorldTable.has(t: TransformWorldTable, id: EntityId) -> bool {
+    t.slot_of(id).is_some()
+}
+
+pub fn TransformWorldTable.get_at(t: TransformWorldTable, slot: u64) -> TransformWorld {
+    TransformWorld {
+        c0x: t.data.c0x[slot], c0y: t.data.c0y[slot], c0z: t.data.c0z[slot], c0w: t.data.c0w[slot],
+        c1x: t.data.c1x[slot], c1y: t.data.c1y[slot], c1z: t.data.c1z[slot], c1w: t.data.c1w[slot],
+        c2x: t.data.c2x[slot], c2y: t.data.c2y[slot], c2z: t.data.c2z[slot], c2w: t.data.c2w[slot],
+        c3x: t.data.c3x[slot], c3y: t.data.c3y[slot], c3z: t.data.c3z[slot], c3w: t.data.c3w[slot],
+        dirty: t.data.dirty[slot],
+    }
+}
+
+pub fn TransformWorldTable.set_at(mut t: TransformWorldTable, slot: u64, v: TransformWorld) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn TransformWorldTable.get(t: TransformWorldTable, id: EntityId) -> Option<TransformWorld> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn TransformWorldTable.set(mut t: TransformWorldTable, id: EntityId, v: TransformWorld) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn TransformWorldTable.insert(mut t: TransformWorldTable, id: EntityId, v: TransformWorld) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn TransformWorldTable.remove(mut t: TransformWorldTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn TransformWorldTable.check_bijection(t: TransformWorldTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
+
+/// O(1) sparse-set SoA table for [[MeshComp]].
+pub struct MeshTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: MeshComp.SoA
+}
+
+pub fn MeshTable.new() -> MeshTable {
+    MeshTable { sparse: Vec.new(), dense_entity: Vec.new(), data: MeshComp.SoA.new() }
+}
+
+pub fn MeshTable.reserve(mut t: MeshTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn MeshTable.clear(mut t: MeshTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn MeshTable.len(t: MeshTable) -> u64 { t.dense_entity.len() }
+pub fn MeshTable.is_empty(t: MeshTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn MeshTable.entity_at(t: MeshTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn MeshTable.slot_of(t: MeshTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn MeshTable.has(t: MeshTable, id: EntityId) -> bool { t.slot_of(id).is_some() }
+
+pub fn MeshTable.get_at(t: MeshTable, slot: u64) -> MeshComp {
+    MeshComp {
+        mesh_id: t.data.mesh_id[slot],
+        r: t.data.r[slot], g: t.data.g[slot], b: t.data.b[slot],
+        metallic: t.data.metallic[slot], roughness: t.data.roughness[slot], emissive: t.data.emissive[slot],
+        flags: t.data.flags[slot],
+    }
+}
+
+pub fn MeshTable.set_at(mut t: MeshTable, slot: u64, v: MeshComp) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn MeshTable.get(t: MeshTable, id: EntityId) -> Option<MeshComp> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn MeshTable.set(mut t: MeshTable, id: EntityId, v: MeshComp) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn MeshTable.insert(mut t: MeshTable, id: EntityId, v: MeshComp) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn MeshTable.remove(mut t: MeshTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn MeshTable.check_bijection(t: MeshTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
+
+/// O(1) sparse-set SoA table for [[LightComp]].
+pub struct LightTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: LightComp.SoA
+}
+
+pub fn LightTable.new() -> LightTable {
+    LightTable { sparse: Vec.new(), dense_entity: Vec.new(), data: LightComp.SoA.new() }
+}
+
+pub fn LightTable.reserve(mut t: LightTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn LightTable.clear(mut t: LightTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn LightTable.len(t: LightTable) -> u64 { t.dense_entity.len() }
+pub fn LightTable.is_empty(t: LightTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn LightTable.entity_at(t: LightTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn LightTable.slot_of(t: LightTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn LightTable.has(t: LightTable, id: EntityId) -> bool { t.slot_of(id).is_some() }
+
+pub fn LightTable.get_at(t: LightTable, slot: u64) -> LightComp {
+    LightComp {
+        kind: t.data.kind[slot],
+        r: t.data.r[slot], g: t.data.g[slot], b: t.data.b[slot],
+        intensity: t.data.intensity[slot],
+        range: t.data.range[slot],
+    }
+}
+
+pub fn LightTable.set_at(mut t: LightTable, slot: u64, v: LightComp) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn LightTable.get(t: LightTable, id: EntityId) -> Option<LightComp> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn LightTable.set(mut t: LightTable, id: EntityId, v: LightComp) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn LightTable.insert(mut t: LightTable, id: EntityId, v: LightComp) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn LightTable.remove(mut t: LightTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn LightTable.check_bijection(t: LightTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
+
+/// O(1) sparse-set SoA table for [[CameraComp]].
+pub struct CameraTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: CameraComp.SoA
+}
+
+pub fn CameraTable.new() -> CameraTable {
+    CameraTable { sparse: Vec.new(), dense_entity: Vec.new(), data: CameraComp.SoA.new() }
+}
+
+pub fn CameraTable.reserve(mut t: CameraTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn CameraTable.clear(mut t: CameraTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn CameraTable.len(t: CameraTable) -> u64 { t.dense_entity.len() }
+pub fn CameraTable.is_empty(t: CameraTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn CameraTable.entity_at(t: CameraTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn CameraTable.slot_of(t: CameraTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn CameraTable.has(t: CameraTable, id: EntityId) -> bool { t.slot_of(id).is_some() }
+
+pub fn CameraTable.get_at(t: CameraTable, slot: u64) -> CameraComp {
+    CameraComp {
+        fov_deg: t.data.fov_deg[slot],
+        near_z: t.data.near_z[slot],
+        is_primary: t.data.is_primary[slot],
+    }
+}
+
+pub fn CameraTable.set_at(mut t: CameraTable, slot: u64, v: CameraComp) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn CameraTable.get(t: CameraTable, id: EntityId) -> Option<CameraComp> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn CameraTable.set(mut t: CameraTable, id: EntityId, v: CameraComp) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn CameraTable.insert(mut t: CameraTable, id: EntityId, v: CameraComp) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn CameraTable.remove(mut t: CameraTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn CameraTable.check_bijection(t: CameraTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
+
+/// O(1) sparse-set SoA table for [[VelocityComp]].
+pub struct VelocityTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: VelocityComp.SoA
+}
+
+pub fn VelocityTable.new() -> VelocityTable {
+    VelocityTable { sparse: Vec.new(), dense_entity: Vec.new(), data: VelocityComp.SoA.new() }
+}
+
+pub fn VelocityTable.reserve(mut t: VelocityTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn VelocityTable.clear(mut t: VelocityTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn VelocityTable.len(t: VelocityTable) -> u64 { t.dense_entity.len() }
+pub fn VelocityTable.is_empty(t: VelocityTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn VelocityTable.entity_at(t: VelocityTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn VelocityTable.slot_of(t: VelocityTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn VelocityTable.has(t: VelocityTable, id: EntityId) -> bool { t.slot_of(id).is_some() }
+
+pub fn VelocityTable.get_at(t: VelocityTable, slot: u64) -> VelocityComp {
+    VelocityComp {
+        vx: t.data.vx[slot],
+        vy: t.data.vy[slot],
+        vz: t.data.vz[slot],
+    }
+}
+
+pub fn VelocityTable.set_at(mut t: VelocityTable, slot: u64, v: VelocityComp) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn VelocityTable.get(t: VelocityTable, id: EntityId) -> Option<VelocityComp> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn VelocityTable.set(mut t: VelocityTable, id: EntityId, v: VelocityComp) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn VelocityTable.insert(mut t: VelocityTable, id: EntityId, v: VelocityComp) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn VelocityTable.remove(mut t: VelocityTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn VelocityTable.check_bijection(t: VelocityTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
+
+/// O(1) sparse-set SoA table for [[HierarchyNode]].
+pub struct HierarchyTable {
+    pub sparse: Vec<u32>
+    pub dense_entity: Vec<EntityId>
+    pub data: HierarchyNode.SoA
+}
+
+pub fn HierarchyTable.new() -> HierarchyTable {
+    HierarchyTable { sparse: Vec.new(), dense_entity: Vec.new(), data: HierarchyNode.SoA.new() }
+}
+
+pub fn HierarchyTable.reserve(mut t: HierarchyTable, cap: u64) {
+    reserve_sparse(mut t.sparse, cap)
+    reserve_entities_vec(mut t.dense_entity, cap)
+    if t.data.len() < cap { t.data.reserve(cap - t.data.len()) }
+}
+
+pub fn HierarchyTable.clear(mut t: HierarchyTable) {
+    t.sparse.clear()
+    t.dense_entity.clear()
+    t.data.clear()
+}
+
+pub fn HierarchyTable.len(t: HierarchyTable) -> u64 { t.dense_entity.len() }
+pub fn HierarchyTable.is_empty(t: HierarchyTable) -> bool { t.dense_entity.len() == 0u64 }
+pub fn HierarchyTable.entity_at(t: HierarchyTable, slot: u64) -> EntityId { t.dense_entity[slot] }
+
+pub fn HierarchyTable.slot_of(t: HierarchyTable, id: EntityId) -> Option<u32> {
+    if id.is_null() { return .None }
+    let idx = id.index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()] == id { .Some(slot) } else { .None }
+}
+
+pub fn HierarchyTable.slot_of_index(t: HierarchyTable, entity_index: u32) -> Option<u32> {
+    if entity_index == INVALID_ENTITY_INDEX { return .None }
+    let idx = entity_index.to_u64()
+    if idx >= t.sparse.len() { return .None }
+    let slot = t.sparse[idx]
+    if slot == EMPTY_SLOT { return .None }
+    if t.dense_entity[slot.to_u64()].index == entity_index { .Some(slot) } else { .None }
+}
+
+pub fn HierarchyTable.has(t: HierarchyTable, id: EntityId) -> bool { t.slot_of(id).is_some() }
+
+pub fn HierarchyTable.get_at(t: HierarchyTable, slot: u64) -> HierarchyNode {
+    HierarchyNode {
+        parent_index: t.data.parent_index[slot],
+        depth: t.data.depth[slot],
+    }
+}
+
+pub fn HierarchyTable.set_at(mut t: HierarchyTable, slot: u64, v: HierarchyNode) {
+    try {
+        t.data.set(slot, v)?
+    } catch {
+        std.NotFound { .. } => assert false
+    }
+}
+
+pub fn HierarchyTable.get(t: HierarchyTable, id: EntityId) -> Option<HierarchyNode> {
+    match t.slot_of(id) {
+        .Some(slot) => .Some(t.get_at(slot.to_u64()))
+        .None => .None
+    }
+}
+
+pub fn HierarchyTable.set(mut t: HierarchyTable, id: EntityId, v: HierarchyNode) -> bool {
+    match t.slot_of(id) {
+        .Some(slot) => {
+            t.set_at(slot.to_u64(), v)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn HierarchyTable.insert(mut t: HierarchyTable, id: EntityId, v: HierarchyNode) {
+    if id.is_null() { return }
+    let idx = id.index.to_u64()
+    ensure_sparse(mut t.sparse, idx)
+    let existing = t.sparse[idx]
+    if existing != EMPTY_SLOT {
+        let slot = existing.to_u64()
+        t.dense_entity[slot] = id
+        t.set_at(slot, v)
+        return
+    }
+    let new_slot = t.dense_entity.len().to_u32()
+    t.sparse[idx] = new_slot
+    t.dense_entity.push(id)
+    t.data.push(v)
+}
+
+pub fn HierarchyTable.remove(mut t: HierarchyTable, id: EntityId) -> bool {
+    match t.slot_of(id) {
+        .None => false
+        .Some(slot) => {
+            let slot_u64 = slot.to_u64()
+            let last = t.dense_entity.len() - 1u64
+            t.sparse[id.index.to_u64()] = EMPTY_SLOT
+            if slot_u64 != last {
+                let moved = t.dense_entity[last]
+                t.dense_entity[slot_u64] = moved
+                t.sparse[moved.index.to_u64()] = slot
+            }
+            t.dense_entity.truncate(last)
+            try {
+                let _removed = t.data.swap_remove(slot_u64)?
+                true
+            } catch {
+                std.NotFound { .. } => {
+                    assert false
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn HierarchyTable.check_bijection(t: HierarchyTable) -> bool {
+    if t.dense_entity.len() != t.data.len() { return false }
+    for s in 0..t.dense_entity.len() {
+        let e = t.dense_entity[s]
+        if e.is_null() { return false }
+        let idx = e.index.to_u64()
+        if idx >= t.sparse.len() || t.sparse[idx] != s.to_u32() { return false }
+    }
+    for idx in 0..t.sparse.len() {
+        let slot = t.sparse[idx]
+        if slot != EMPTY_SLOT {
+            let s = slot.to_u64()
+            if s >= t.dense_entity.len() || t.dense_entity[s].index != idx.to_u32() { return false }
+        }
+    }
+    true
+}
