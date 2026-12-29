@@ -1,0 +1,10 @@
+/// CLI generator that emits `native/blood_engine_abi.h` and `native/shaders_abi.hlsli`.
+Package {
+    name: "blood_abi_gen"
+    src: "."
+    entry: "blood_abi_gen.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "blood_abi" }
+    ]
+}

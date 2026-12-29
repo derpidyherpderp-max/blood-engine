@@ -1,0 +1,24 @@
+Package {
+    name: "blood_editor"
+    version: "0.1.0"
+    entry: "blood_editor.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "blood_abi" }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["gfx_*"]
+        linux: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["linux_backend", "stdc++", "m"]
+        }
+        windows: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["d3d12_backend", "d3d12", "dxgi", "d3dcompiler", "user32", "gdi32"]
+        }
+    }
+}

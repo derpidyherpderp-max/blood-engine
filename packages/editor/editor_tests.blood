@@ -1,0 +1,367 @@
+namespace blood_editor
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "starter scene layout and flags" {
+    let scene = create_starter_scene()
+    assert scene.nodes.len() == 4u64
+    assert scene.selected_id == -1i32
+    assert !scene.is_playing
+
+    // Floor: non-selectable at y = -0.25
+    assert scene.nodes[0].id == 0u32
+    assert scene.nodes[0].selectable == 0u8
+    assert scene.nodes[0].active == 1u8
+    assert approx_eq(scene.nodes[0].y, -0.25, 0.0001)
+
+    // Center magenta cube
+    assert scene.nodes[1].id == 1u32
+    assert scene.nodes[1].selectable == 1u8
+    assert approx_eq(scene.nodes[1].x, 0.0, 0.0001)
+    assert approx_eq(scene.nodes[1].y, 2.5, 0.0001)
+    assert approx_eq(scene.nodes[1].r, 0.72, 0.0001)
+
+    // Left and right silver cubes
+    assert scene.nodes[2].selectable == 1u8
+    assert approx_eq(scene.nodes[2].x, -4.0, 0.0001)
+    assert scene.nodes[3].selectable == 1u8
+    assert approx_eq(scene.nodes[3].x, 4.0, 0.0001)
+}
+
+test "spawn_box assigns sequential ids and zero padding" {
+    let scene = create_starter_scene()
+    let id = spawn_box(mut scene, 1i32, 1u8, 2.0, 3.0, 4.0, 1.5, 2.5, 3.5, 0.2, 0.4, 0.6)
+    assert id == 4u32
+    assert scene.nodes.len() == 5u64
+    assert scene.nodes[4].id == 4u32
+    assert scene.nodes[4].parent == 1i32
+    assert scene.nodes[4].active == 1u8
+    assert scene.nodes[4].selectable == 1u8
+    assert scene.nodes[4].pad0 == 0u8
+    assert scene.nodes[4].pad1 == 0u8
+    assert approx_eq(scene.nodes[4].x, 2.0, 0.0001)
+    assert approx_eq(scene.nodes[4].sy, 2.5, 0.0001)
+    assert approx_eq(scene.nodes[4].b, 0.6, 0.0001)
+}
+
+test "spawn_node_in_front places node ahead and clamps y" {
+    let scene = create_starter_scene()
+    let cam = blood_abi.CameraState { x: 0.0, y: 0.0, z: -5.0, yaw: 0.0, pitch: -0.5 }
+    spawn_node_in_front(mut scene, cam)
+    assert scene.nodes.len() == 5u64
+    assert scene.selected_id == 4i32
+    assert scene.nodes[4].y >= 0.5
+    assert scene.nodes[4].z > cam.z
+}
+
+test "duplicate_selected clones selected node with x offset" {
+    let scene = create_starter_scene()
+    // No-op when nothing is selected
+    duplicate_selected(mut scene)
+    assert scene.nodes.len() == 4u64
+
+    scene.selected_id = 1i32
+    duplicate_selected(mut scene)
+    assert scene.nodes.len() == 5u64
+    assert scene.selected_id == 4i32
+    assert approx_eq(scene.nodes[4].x, scene.nodes[1].x + 1.5, 0.0001)
+    assert approx_eq(scene.nodes[4].y, scene.nodes[1].y, 0.0001)
+    assert approx_eq(scene.nodes[4].z, scene.nodes[1].z, 0.0001)
+    assert approx_eq(scene.nodes[4].sx, scene.nodes[1].sx, 0.0001)
+    assert approx_eq(scene.nodes[4].r, scene.nodes[1].r, 0.0001)
+}
+
+test "delete_selected deactivates node and clears selection" {
+    let scene = create_starter_scene()
+    delete_selected(mut scene)
+    assert scene.selected_id == -1i32
+
+    scene.selected_id = 2i32
+    delete_selected(mut scene)
+    assert scene.selected_id == -1i32
+    assert scene.nodes[2].active == 0u8
+    assert scene.nodes[1].active == 1u8
+}
+
+test "toggle_play_mode snapshots and restores editor scene" {
+    let scene = create_starter_scene()
+    scene.selected_id = 1i32
+    let orig_y1 = scene.nodes[1].y
+    let orig_y2 = scene.nodes[2].y
+    let orig_y3 = scene.nodes[3].y
+
+    toggle_play_mode(mut scene)
+    assert scene.is_playing
+    assert scene.selected_id == -1i32
+    assert scene.backup_nodes.len() == 4u64
+    assert scene.vel_y.len() == 4u64
+
+    for _ in 0..90u64 {
+        tick_play_simulation(mut scene, 0.016)
+    }
+    // Simulation should have moved at least one cube
+    let moved = !approx_eq(scene.nodes[1].y, orig_y1, 0.001)
+        || !approx_eq(scene.nodes[2].y, orig_y2, 0.001)
+        || !approx_eq(scene.nodes[3].y, orig_y3, 0.001)
+    assert moved
+
+    // All selectable cubes stay above their floor height
+    for n in scene.nodes {
+        if n.active != 0u8 && n.selectable != 0u8 {
+            assert n.y >= n.sy * 0.5 - 0.0001
+        }
+    }
+    // Non-selectable floor stays put
+    assert approx_eq(scene.nodes[0].y, -0.25, 0.0001)
+
+    toggle_play_mode(mut scene)
+    assert !scene.is_playing
+    assert scene.vel_y.len() == 0u64
+    assert approx_eq(scene.nodes[1].y, orig_y1, 0.0001)
+    assert approx_eq(scene.nodes[2].y, orig_y2, 0.0001)
+    assert approx_eq(scene.nodes[3].y, orig_y3, 0.0001)
+}
+
+test "ray_hit_aabb hits and misses accurately" {
+    // Direct front hit
+    let t_hit = ray_hit_aabb(0.0, 0.0, -5.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    assert approx_eq(t_hit, 4.0, 0.001)
+
+    // Miss to the right
+    let t_miss_x = ray_hit_aabb(5.0, 0.0, -5.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    assert t_miss_x < 0.0
+
+    // Miss above (parallel dy == 0)
+    let t_miss_y = ray_hit_aabb(0.0, 2.5, -5.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    assert t_miss_y < 0.0
+
+    // Box behind ray origin
+    let t_behind = ray_hit_aabb(0.0, 0.0, 5.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    assert t_behind < 0.0
+
+    // Origin inside box returns minimum positive t
+    let t_inside = ray_hit_aabb(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    assert approx_eq(t_inside, 0.001, 0.0001)
+}
+
+test "pick_node selects center cube and ignores floor and deleted nodes" {
+    let scene = create_starter_scene()
+    let cam = blood_abi.CameraState { x: 0.0, y: 2.5, z: -9.0, yaw: 0.0, pitch: 0.0 }
+    let input = default_input()
+    input.mouse_x = 640i32
+    input.mouse_y = 360i32
+    pick_node(mut scene, cam, input)
+    assert scene.selected_id == 1i32
+
+    // Deleting node 1 makes same ray miss
+    delete_selected(mut scene)
+    pick_node(mut scene, cam, input)
+    assert scene.selected_id == -1i32
+
+    // Zero viewport safely leaves selection unchanged
+    scene.selected_id = 2i32
+    input.viewport_w = 0i32
+    pick_node(mut scene, cam, input)
+    assert scene.selected_id == 2i32
+}
+
+test "camera look clamp and ui input gating" {
+    let cam = default_camera()
+    let input = default_input()
+    input.mouse_rmb = 1u8
+    input.mouse_dy = -10000i32
+    input.key_w = 1u8
+    let moved = update_camera(cam, input, 0.1)
+    assert approx_eq(moved.pitch, 1.4, 0.0001)
+    assert moved.z > cam.z
+
+    // UI capture blocks camera movement and rotation
+    input.ui_wants_mouse = 1u8
+    input.ui_wants_keyboard = 1u8
+    let blocked = update_camera(cam, input, 0.1)
+    assert approx_eq(blocked.pitch, cam.pitch, 0.0001)
+    assert approx_eq(blocked.z, cam.z, 0.0001)
+}
+
+test "extract_render_list counts grid nodes and gizmo" {
+    let scene = create_starter_scene()
+    let out: Vec<blood_abi.RenderInstance> = Vec.with_capacity(64u64)
+
+    // 42 grid bars + 4 starter nodes = 46
+    extract_render_list(scene, mut out)
+    assert out.len() == 46u64
+
+    // Selecting node 1 highlights it gold and adds 3 gizmo axes = 49
+    scene.selected_id = 1i32
+    extract_render_list(scene, mut out)
+    assert out.len() == 49u64
+    let center_inst = out[43]
+    assert approx_eq(center_inst.r, 1.00, 0.0001)
+    assert approx_eq(center_inst.g, 0.78, 0.0001)
+    assert approx_eq(center_inst.b, 0.20, 0.0001)
+
+    // Playing suppresses selection highlight and gizmo = 46
+    scene.is_playing = true
+    extract_render_list(scene, mut out)
+    assert out.len() == 46u64
+
+    // Deleting node 1 excludes it from render list = 45
+    scene.is_playing = false
+    delete_selected(mut scene)
+    extract_render_list(scene, mut out)
+    assert out.len() == 45u64
+}
+
+test "sync_scene_to_ui and apply_ui_edits round-trip" {
+    let scene = create_starter_scene()
+    scene.selected_id = 1i32
+    let ui = sync_scene_to_ui(scene)
+    assert ui.selected_id == 1i32
+    assert ui.node_count == 4i32
+    assert ui.is_playing == 0u8
+    assert approx_eq(ui.sel_y, 2.5, 0.0001)
+    assert approx_eq(ui.sel_r, 0.72, 0.0001)
+
+    // Apply inspector transform/color edit back to scene
+    ui.sel_x = 3.25
+    ui.sel_sy = 4.0
+    ui.sel_b = 0.99
+    ui.sel_changed = 1u8
+    let cam = default_camera()
+    apply_ui_edits(mut scene, cam, ui)
+    assert approx_eq(scene.nodes[1].x, 3.25, 0.0001)
+    assert approx_eq(scene.nodes[1].sy, 4.0, 0.0001)
+    assert approx_eq(scene.nodes[1].b, 0.99, 0.0001)
+
+    // Toggle play via UI action
+    let play_ui = sync_scene_to_ui(scene)
+    play_ui.act_toggle_play = 1u8
+    apply_ui_edits(mut scene, cam, play_ui)
+    assert scene.is_playing
+}
+
+test "edit_selected_node moves and clamps scale" {
+    let scene = create_starter_scene()
+    scene.selected_id = 1i32
+    let input = default_input()
+    input.key_right = 1u8
+    input.key_up = 1u8
+    input.key_r = 1u8
+    input.key_minus = 1u8
+    edit_selected_node(mut scene, input, 2.0)
+    assert approx_eq(scene.nodes[1].x, 10.0, 0.001)
+    assert approx_eq(scene.nodes[1].z, 10.0, 0.001)
+    assert approx_eq(scene.nodes[1].y, 12.5, 0.001)
+    assert approx_eq(scene.nodes[1].sx, 0.2, 0.001)
+    assert approx_eq(scene.nodes[1].sy, 0.2, 0.001)
+    assert approx_eq(scene.nodes[1].sz, 0.2, 0.001)
+}
+
+test "parse_cli_args handles headless screenshot smoke test and errors" {
+    let args_ok: Vec<str> = ["--headless-screenshot", "/tmp/out.png", "--frames", "5"]
+    let cfg_ok = parse_cli_args(args_ok)
+    assert cfg_ok.error_msg.is_none()
+    assert cfg_ok.frames == 5i32
+    assert cfg_ok.screenshot_path is .Some("/tmp/out.png")
+
+    let args_smoke: Vec<str> = ["--smoke-test"]
+    let cfg_smoke = parse_cli_args(args_smoke)
+    assert cfg_smoke.error_msg.is_none()
+    assert cfg_smoke.smoke_test
+
+    let args_missing: Vec<str> = ["--headless-screenshot"]
+    assert parse_cli_args(args_missing).error_msg.is_some()
+
+    let args_bad_frames: Vec<str> = ["--frames", "0"]
+    assert parse_cli_args(args_bad_frames).error_msg.is_some()
+
+    let args_unknown: Vec<str> = ["--nope"]
+    assert parse_cli_args(args_unknown).error_msg.is_some()
+}
+
+test "property: wrap_pi stays within [-pi, pi]" (seed: u64) {
+    verify.property(seed: seed, trials: 8u64, name: "wrap_pi_bounds") { mut t =>
+        let raw = t.int_span(-1000i64, 1000i64).to_f32() * 0.13
+        let w = wrap_pi(raw)
+        w >= -3.1416 && w <= 3.1416
+    }
+}
+
+test "property: ray_hit_aabb hits center and misses outside box" (seed: u64) {
+    verify.property(seed: seed, trials: 8u64, name: "ray_aabb_center") { mut t =>
+        let cx = t.int_span(-20i64, 20i64).to_f32()
+        let cy = t.int_span(-20i64, 20i64).to_f32()
+        let cz = t.int_span(5i64, 30i64).to_f32()
+        let hx = t.uint_span(1u64, 5u64).to_f32() * 0.5
+        let hy = t.uint_span(1u64, 5u64).to_f32() * 0.5
+        let hz = t.uint_span(1u64, 5u64).to_f32() * 0.5
+
+        let hit = ray_hit_aabb(
+            cx, cy, cz - hz - 4.0,
+            0.0, 0.0, 1.0,
+            cx - hx, cx + hx,
+            cy - hy, cy + hy,
+            cz - hz, cz + hz,
+        )
+        let miss = ray_hit_aabb(
+            cx + hx + 1.0, cy, cz - hz - 4.0,
+            0.0, 0.0, 1.0,
+            cx - hx, cx + hx,
+            cy - hy, cy + hy,
+            cz - hz, cz + hz,
+        )
+        approx_eq(hit, 4.0, 0.001) && miss < 0.0
+    }
+}
+
+test "property: play simulation never drops selectable box below floor" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "play_floor_invariant") { mut t =>
+        let scene = create_starter_scene()
+        let start_y = t.uint_span(1u64, 100u64).to_f32() * 0.1
+        let box_h = t.uint_span(2u64, 40u64).to_f32() * 0.1
+        let steps = t.uint_span(1u64, 120u64)
+        scene.nodes[1].y = start_y
+        scene.nodes[1].sy = box_h
+        toggle_play_mode(mut scene)
+        for _ in 0..steps {
+            tick_play_simulation(mut scene, 0.016)
+        }
+        let ok = true
+        for n in scene.nodes {
+            if n.active != 0u8 && n.selectable != 0u8 && n.y < n.sy * 0.5 - 0.0001 {
+                ok = false
+            }
+        }
+        toggle_play_mode(mut scene)
+        ok && approx_eq(scene.nodes[1].y, start_y, 0.0001)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_tick_budget(mut scene: Scene) {
+    for _ in 0..60u64 {
+        tick_play_simulation(mut scene, 0.016)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_extract_budget(scene: Scene, mut out: Vec<blood_abi.RenderInstance>) {
+    for _ in 0..10u64 {
+        extract_render_list(scene, mut out)
+    }
+}
+
+test "zero-allocation hot path: play tick and render extraction" {
+    let scene = create_starter_scene()
+    let out: Vec<blood_abi.RenderInstance> = Vec.with_capacity(64u64)
+    toggle_play_mode(mut scene)
+    run_hot_tick_budget(mut scene)
+    scene.is_playing = false
+    scene.selected_id = 1i32
+    run_hot_extract_budget(scene, mut out)
+    assert out.len() == 49u64
+    assert scene.nodes[0].y == -0.25
+}

@@ -1,0 +1,18 @@
+/// CLI entry point that emits `native/blood_engine_abi.h` and `native/shaders_abi.hlsli`.
+namespace blood_abi_gen
+
+priv const NATIVE_DIR: str = "native"
+priv const C_HEADER_PATH: str = "native/blood_engine_abi.h"
+priv const HLSL_HEADER_PATH: str = "native/shaders_abi.hlsli"
+
+/// Write both generated ABI headers atomically under `native/`.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all(NATIVE_DIR)?
+        let c_src = blood_abi.gen_c_header()
+        let hlsl_src = blood_abi.gen_hlsl_header()
+        std.sys.Fs.write_atomic(C_HEADER_PATH, std.text.into_bytes(c_src).view_of())?
+        std.sys.Fs.write_atomic(HLSL_HEADER_PATH, std.text.into_bytes(hlsl_src).view_of())?
+        std.sys.Stdio.write_out("blood_abi_gen: wrote ${C_HEADER_PATH} and ${HLSL_HEADER_PATH}\n")?
+    }
+}

@@ -1,0 +1,74 @@
+/// Layout and header-generation tests for `blood_abi`.
+namespace blood_abi
+
+test "FFI struct sizes and alignments match the native D3D12 contract" {
+    assert std.mem.size_of<RenderInstance>() == 36
+    assert std.mem.align_of<RenderInstance>() == 4
+
+    assert std.mem.size_of<CameraState>() == 20
+    assert std.mem.align_of<CameraState>() == 4
+
+    assert std.mem.size_of<NodeData>() == 48
+    assert std.mem.align_of<NodeData>() == 4
+
+    assert std.mem.size_of<InputSnapshot>() == 48
+    assert std.mem.align_of<InputSnapshot>() == 4
+
+    assert std.mem.size_of<EditorUiState>() == 52
+    assert std.mem.align_of<EditorUiState>() == 4
+}
+
+test "gen_c_header emits include guard, all 5 structs, layout asserts, and all 8 gfx prototypes" {
+    let h = gen_c_header()
+    assert h.contains("#ifndef BLOOD_ENGINE_ABI_H")
+    assert h.contains("#define BLOOD_ENGINE_ABI_H")
+    assert h.contains("#define _Static_assert static_assert")
+    assert h.contains("#define _Alignof alignof")
+    assert h.contains("extern \"C\" {")
+
+    assert h.contains("typedef struct RenderInstance {")
+    assert h.contains("_Static_assert(sizeof(RenderInstance) == 36, \"RenderInstance: size\");")
+    assert h.contains("_Static_assert(offsetof(RenderInstance, b) == 32, \"RenderInstance.b: offset\");")
+
+    assert h.contains("typedef struct CameraState {")
+    assert h.contains("_Static_assert(sizeof(CameraState) == 20, \"CameraState: size\");")
+    assert h.contains("_Static_assert(offsetof(CameraState, pitch) == 16, \"CameraState.pitch: offset\");")
+
+    assert h.contains("typedef struct NodeData {")
+    assert h.contains("uint8_t pad0;")
+    assert h.contains("uint8_t pad1;")
+    assert h.contains("_Static_assert(sizeof(NodeData) == 48, \"NodeData: size\");")
+    assert h.contains("_Static_assert(offsetof(NodeData, x) == 12, \"NodeData.x: offset\");")
+
+    assert h.contains("typedef struct InputSnapshot {")
+    assert h.contains("_Static_assert(sizeof(InputSnapshot) == 48, \"InputSnapshot: size\");")
+    assert h.contains("_Static_assert(offsetof(InputSnapshot, mouse_dx) == 24, \"InputSnapshot.mouse_dx: offset\");")
+    assert h.contains("_Static_assert(offsetof(InputSnapshot, viewport_h) == 44, \"InputSnapshot.viewport_h: offset\");")
+
+    assert h.contains("typedef struct EditorUiState {")
+    assert h.contains("_Static_assert(sizeof(EditorUiState) == 52, \"EditorUiState: size\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, sel_changed) == 44, \"EditorUiState.sel_changed: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, act_load) == 51, \"EditorUiState.act_load: offset\");")
+
+    assert h.contains("int32_t gfx_init(const char* title, int32_t width, int32_t height);")
+    assert h.contains("void gfx_poll_input(InputSnapshot* out);")
+    assert h.contains("void gfx_submit_frame(const CameraState* cam, const RenderInstance* instances, size_t count, EditorUiState* ui);")
+    assert h.contains("int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int32_t height);")
+    assert h.contains("int32_t gfx_save_scene(const NodeData* nodes, size_t count);")
+    assert h.contains("int32_t gfx_load_scene_begin(void);")
+    assert h.contains("void gfx_load_scene_get(int32_t index, NodeData* out);")
+    assert h.contains("void gfx_shutdown(void);")
+}
+
+test "gen_hlsl_header emits scalar-packed GPU struct declarations" {
+    let h = gen_hlsl_header()
+    assert h.contains("SM 6.x StructuredBuffer / scalar-packed layout")
+    assert h.contains("struct RenderInstance {")
+    assert h.contains("// abi: size=36 align=4")
+    assert h.contains("float x; // offset 0")
+    assert h.contains("float b; // offset 32")
+    assert h.contains("struct CameraState {")
+    assert h.contains("// abi: size=20 align=4")
+    assert h.contains("float yaw; // offset 12")
+    assert h.contains("float pitch; // offset 16")
+}

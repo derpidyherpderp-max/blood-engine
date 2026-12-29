@@ -1,0 +1,946 @@
+namespace blood_editor
+
+priv struct Scene {
+    priv nodes: Vec<blood_abi.NodeData>
+    priv backup_nodes: Vec<blood_abi.NodeData>
+    priv vel_y: Vec<f32>
+    priv selected_id: i32
+    priv is_playing: bool
+}
+
+priv struct CliConfig {
+    priv screenshot_path: Option<str>
+    priv frames: i32
+    priv smoke_test: bool
+    priv show_help: bool
+    priv error_msg: Option<str>
+}
+
+extern service Gfx {
+    fn init(title: std.ffi.CStr, width: i32, height: i32) -> i32 = "gfx_init"
+    fn poll_input(mut out: blood_abi.InputSnapshot) -> () = "gfx_poll_input"
+    fn submit_frame(cam: blood_abi.CameraState, instances: [blood_abi.RenderInstance], mut ui: blood_abi.EditorUiState) -> () = "gfx_submit_frame"
+    fn readback_rgba(mut out_rgba: [u8], width: i32, height: i32) -> i32 = "gfx_readback_rgba"
+    fn save_scene(nodes: [blood_abi.NodeData]) -> i32 = "gfx_save_scene"
+    fn load_scene_begin() -> i32 = "gfx_load_scene_begin"
+    fn load_scene_get(index: i32, mut out: blood_abi.NodeData) -> () = "gfx_load_scene_get"
+    fn shutdown() -> () = "gfx_shutdown"
+}
+
+priv fn wrap_pi(angle: f32) -> f32 {
+    let a = angle
+    while a > 3.14159265 {
+        a = a - 6.2831853
+    }
+    while a < -3.14159265 {
+        a = a + 6.2831853
+    }
+    a
+}
+
+priv fn sin_f32(angle: f32) -> f32 {
+    let x = wrap_pi(angle)
+    let x2 = x * x
+    x * (1.0 - x2 * (0.16666667 - x2 * (0.00833333 - x2 * 0.00019841)))
+}
+
+priv fn cos_f32(angle: f32) -> f32 {
+    sin_f32(angle + 1.5707963)
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn default_input() -> blood_abi.InputSnapshot {
+    blood_abi.InputSnapshot {
+        should_close: 0u8,
+        key_esc: 0u8,
+        key_w: 0u8,
+        key_a: 0u8,
+        key_s: 0u8,
+        key_d: 0u8,
+        key_q: 0u8,
+        key_e: 0u8,
+        mouse_rmb: 0u8,
+        mouse_lmb: 0u8,
+        key_up: 0u8,
+        key_down: 0u8,
+        key_left: 0u8,
+        key_right: 0u8,
+        key_r: 0u8,
+        key_f: 0u8,
+        key_minus: 0u8,
+        key_plus: 0u8,
+        key_n: 0u8,
+        key_c: 0u8,
+        key_del: 0u8,
+        ui_wants_mouse: 0u8,
+        ui_wants_keyboard: 0u8,
+        pad0: 0u8,
+        mouse_dx: 0i32,
+        mouse_dy: 0i32,
+        mouse_x: 0i32,
+        mouse_y: 0i32,
+        viewport_w: 1280i32,
+        viewport_h: 720i32,
+    }
+}
+
+priv fn default_node() -> blood_abi.NodeData {
+    blood_abi.NodeData {
+        id: 0u32,
+        parent: -1i32,
+        active: 1u8,
+        selectable: 1u8,
+        pad0: 0u8,
+        pad1: 0u8,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        sx: 1.0,
+        sy: 1.0,
+        sz: 1.0,
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+    }
+}
+
+priv fn default_camera() -> blood_abi.CameraState {
+    blood_abi.CameraState {
+        x: 0.0,
+        y: 3.5,
+        z: -9.0,
+        yaw: 0.0,
+        pitch: -0.25,
+    }
+}
+
+priv fn spawn_box(
+    mut scene: Scene,
+    parent: i32,
+    selectable: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+) -> u32 {
+    let id = scene.nodes.len().to_u32()
+    scene.nodes.push(blood_abi.NodeData {
+        id,
+        parent,
+        active: 1u8,
+        selectable,
+        pad0: 0u8,
+        pad1: 0u8,
+        x,
+        y,
+        z,
+        sx,
+        sy,
+        sz,
+        r,
+        g,
+        b,
+    })
+    id
+}
+
+priv fn create_starter_scene() -> Scene {
+    let scene = Scene {
+        nodes: Vec.new(),
+        backup_nodes: Vec.new(),
+        vel_y: Vec.new(),
+        selected_id: -1i32,
+        is_playing: false,
+    }
+    let _floor = spawn_box(mut scene, -1i32, 0u8, 0.0, -0.25, 0.0, 20.0, 0.5, 20.0, 0.11, 0.11, 0.15)
+    let _center = spawn_box(mut scene, -1i32, 1u8, 0.0, 2.5, 0.0, 1.5, 2.0, 1.5, 0.72, 0.18, 0.42)
+    let _left = spawn_box(mut scene, -1i32, 1u8, -4.0, 1.8, 2.0, 1.2, 1.5, 1.2, 0.65, 0.68, 0.74)
+    let _right = spawn_box(mut scene, -1i32, 1u8, 4.0, 3.2, 2.0, 1.2, 1.5, 1.2, 0.65, 0.68, 0.74)
+    scene
+}
+
+priv fn toggle_play_mode(mut scene: Scene) {
+    if !scene.is_playing {
+        // Snapshot editor scene before entering Play-in-Editor mode
+        scene.backup_nodes.clear()
+        scene.vel_y.clear()
+        for n in scene.nodes {
+            scene.backup_nodes.push(n)
+            scene.vel_y.push(0.0)
+        }
+        scene.selected_id = -1i32
+        scene.is_playing = true
+    } else {
+        // Restore editor scene when exiting Play-in-Editor mode
+        scene.nodes.clear()
+        scene.vel_y.clear()
+        for n in scene.backup_nodes {
+            scene.nodes.push(n)
+        }
+        scene.selected_id = -1i32
+        scene.is_playing = false
+    }
+}
+
+priv fn tick_play_simulation(mut scene: Scene, dt: f32) {
+    let count = scene.nodes.len()
+    for i in 0..count {
+        if scene.nodes[i].active != 0u8 && scene.nodes[i].selectable != 0u8 {
+            if i >= scene.vel_y.len() {
+                continue
+            }
+            let vy = scene.vel_y[i] - 14.0 * dt
+            let next_y = scene.nodes[i].y + vy * dt
+            let floor_y = scene.nodes[i].sy * 0.5
+            if next_y < floor_y {
+                next_y = floor_y
+                vy = -vy * 0.65
+                if vy < 0.8 {
+                    vy = 4.5
+                }
+            }
+            scene.vel_y[i] = vy
+            scene.nodes[i].y = next_y
+        }
+    }
+}
+
+priv fn update_camera(cam: blood_abi.CameraState, input: blood_abi.InputSnapshot, dt: f32) -> blood_abi.CameraState {
+    let next = cam
+    if input.mouse_rmb != 0u8 && input.ui_wants_mouse == 0u8 {
+        next.yaw = next.yaw + input.mouse_dx.to_f32() * 0.004
+        next.pitch = next.pitch - input.mouse_dy.to_f32() * 0.004
+        if next.pitch > 1.4 {
+            next.pitch = 1.4
+        }
+        if next.pitch < -1.4 {
+            next.pitch = -1.4
+        }
+    }
+
+    if input.ui_wants_keyboard != 0u8 {
+        return next
+    }
+
+    let cp = cos_f32(next.pitch)
+    let sp = sin_f32(next.pitch)
+    let cy = cos_f32(next.yaw)
+    let sy = sin_f32(next.yaw)
+
+    let fx = cp * sy
+    let fy = sp
+    let fz = cp * cy
+    let rx = cy
+    let rz = -sy
+
+    let speed = 8.0 * dt
+    if input.key_w != 0u8 {
+        next.x = next.x + fx * speed
+        next.y = next.y + fy * speed
+        next.z = next.z + fz * speed
+    }
+    if input.key_s != 0u8 {
+        next.x = next.x - fx * speed
+        next.y = next.y - fy * speed
+        next.z = next.z - fz * speed
+    }
+    if input.key_d != 0u8 {
+        next.x = next.x + rx * speed
+        next.z = next.z + rz * speed
+    }
+    if input.key_a != 0u8 {
+        next.x = next.x - rx * speed
+        next.z = next.z - rz * speed
+    }
+    if input.key_e != 0u8 {
+        next.y = next.y + speed
+    }
+    if input.key_q != 0u8 {
+        next.y = next.y - speed
+    }
+    next
+}
+
+priv fn ray_hit_aabb(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    min_z: f32,
+    max_z: f32,
+) -> f32 {
+    let tmin = 0.001
+    let tmax = 1000.0
+
+    if dx > 0.00001 || dx < -0.00001 {
+        let inv = 1.0 / dx
+        let t1 = (min_x - ox) * inv
+        let t2 = (max_x - ox) * inv
+        tmin = max_f32(tmin, min_f32(t1, t2))
+        tmax = min_f32(tmax, max_f32(t1, t2))
+    } else if ox < min_x || ox > max_x {
+        return -1.0
+    }
+
+    if dy > 0.00001 || dy < -0.00001 {
+        let inv = 1.0 / dy
+        let t1 = (min_y - oy) * inv
+        let t2 = (max_y - oy) * inv
+        tmin = max_f32(tmin, min_f32(t1, t2))
+        tmax = min_f32(tmax, max_f32(t1, t2))
+    } else if oy < min_y || oy > max_y {
+        return -1.0
+    }
+
+    if dz > 0.00001 || dz < -0.00001 {
+        let inv = 1.0 / dz
+        let t1 = (min_z - oz) * inv
+        let t2 = (max_z - oz) * inv
+        tmin = max_f32(tmin, min_f32(t1, t2))
+        tmax = min_f32(tmax, max_f32(t1, t2))
+    } else if oz < min_z || oz > max_z {
+        return -1.0
+    }
+
+    if tmax >= tmin { tmin } else { -1.0 }
+}
+
+priv fn pick_node(mut scene: Scene, cam: blood_abi.CameraState, input: blood_abi.InputSnapshot) {
+    let vw = input.viewport_w.to_f32()
+    let vh = input.viewport_h.to_f32()
+    if vw <= 1.0 || vh <= 1.0 {
+        return
+    }
+
+    let ndc_x = (2.0 * input.mouse_x.to_f32() / vw) - 1.0
+    let ndc_y = 1.0 - (2.0 * input.mouse_y.to_f32() / vh)
+    let tan_half_fov = 0.57735027
+    let vx = ndc_x * (vw / vh) * tan_half_fov
+    let vy = ndc_y * tan_half_fov
+
+    let cp = cos_f32(cam.pitch)
+    let sp = sin_f32(cam.pitch)
+    let cy = cos_f32(cam.yaw)
+    let sy = sin_f32(cam.yaw)
+
+    let dx = vx * cy + vy * (-sp * sy) + cp * sy
+    let dy = vy * cp + sp
+    let dz = vx * (-sy) + vy * (-sp * cy) + cp * cy
+
+    let best_t = 1000.0
+    let best_id: i32 = -1i32
+
+    for n in scene.nodes {
+        if n.active != 0u8 && n.selectable != 0u8 {
+            let hx = n.sx * 0.5
+            let hy = n.sy * 0.5
+            let hz = n.sz * 0.5
+            let t = ray_hit_aabb(
+                cam.x,
+                cam.y,
+                cam.z,
+                dx,
+                dy,
+                dz,
+                n.x - hx,
+                n.x + hx,
+                n.y - hy,
+                n.y + hy,
+                n.z - hz,
+                n.z + hz,
+            )
+            if t > 0.0 && t < best_t {
+                best_t = t
+                best_id = n.id.to_i32()
+            }
+        }
+    }
+
+    scene.selected_id = best_id
+}
+
+priv fn edit_selected_node(mut scene: Scene, input: blood_abi.InputSnapshot, dt: f32) {
+    if scene.selected_id < 0i32 || input.ui_wants_keyboard != 0u8 || scene.is_playing {
+        return
+    }
+    let move_speed = 5.0 * dt
+    let scale_speed = 1.5 * dt
+    let target_id = scene.selected_id
+
+    for n in mut scene.nodes {
+        if n.id.to_i32() == target_id && n.active != 0u8 {
+            if input.key_right != 0u8 { n.x = n.x + move_speed }
+            if input.key_left != 0u8 { n.x = n.x - move_speed }
+            if input.key_up != 0u8 { n.z = n.z + move_speed }
+            if input.key_down != 0u8 { n.z = n.z - move_speed }
+            if input.key_r != 0u8 { n.y = n.y + move_speed }
+            if input.key_f != 0u8 { n.y = n.y - move_speed }
+            if input.key_plus != 0u8 {
+                n.sx = n.sx + scale_speed
+                n.sy = n.sy + scale_speed
+                n.sz = n.sz + scale_speed
+            }
+            if input.key_minus != 0u8 {
+                n.sx = max_f32(0.2, n.sx - scale_speed)
+                n.sy = max_f32(0.2, n.sy - scale_speed)
+                n.sz = max_f32(0.2, n.sz - scale_speed)
+            }
+            return
+        }
+    }
+}
+
+priv fn spawn_node_in_front(mut scene: Scene, cam: blood_abi.CameraState) {
+    let cp = cos_f32(cam.pitch)
+    let sp = sin_f32(cam.pitch)
+    let cy = cos_f32(cam.yaw)
+    let sy = sin_f32(cam.yaw)
+
+    let sx = cam.x + (cp * sy) * 5.0
+    let sy_pos = max_f32(0.5, cam.y + sp * 5.0)
+    let sz = cam.z + (cp * cy) * 5.0
+
+    let new_id = spawn_box(mut scene, -1i32, 1u8, sx, sy_pos, sz, 1.0, 1.0, 1.0, 0.55, 0.25, 0.78)
+    scene.selected_id = new_id.to_i32()
+}
+
+priv fn duplicate_selected(mut scene: Scene) {
+    if scene.selected_id < 0i32 {
+        return
+    }
+    let found = false
+    let src = default_node()
+    for n in scene.nodes {
+        if n.id.to_i32() == scene.selected_id && n.active != 0u8 {
+            src = n
+            found = true
+            break
+        }
+    }
+    if found {
+        let new_id = spawn_box(
+            mut scene,
+            src.parent,
+            1u8,
+            src.x + 1.5,
+            src.y,
+            src.z,
+            src.sx,
+            src.sy,
+            src.sz,
+            src.r,
+            src.g,
+            src.b,
+        )
+        scene.selected_id = new_id.to_i32()
+    }
+}
+
+priv fn delete_selected(mut scene: Scene) {
+    if scene.selected_id < 0i32 {
+        return
+    }
+    let target_id = scene.selected_id
+    for n in mut scene.nodes {
+        if n.id.to_i32() == target_id {
+            n.active = 0u8
+            scene.selected_id = -1i32
+            return
+        }
+    }
+}
+
+priv fn load_scene_from_disk(mut scene: Scene) needs { Gfx } {
+    let count = Gfx.load_scene_begin()
+    if count <= 0i32 {
+        return
+    }
+    scene.nodes.clear()
+    scene.selected_id = -1i32
+    let n_u64 = count.to_u64()
+    for i in 0..n_u64 {
+        let node = default_node()
+        Gfx.load_scene_get(i.to_i32(), mut node)
+        scene.nodes.push(node)
+    }
+}
+
+priv fn sync_scene_to_ui(scene: Scene) -> blood_abi.EditorUiState {
+    let ui = blood_abi.EditorUiState {
+        selected_id: scene.selected_id,
+        node_count: scene.nodes.len().to_i32(),
+        sel_x: 0.0,
+        sel_y: 0.0,
+        sel_z: 0.0,
+        sel_sx: 1.0,
+        sel_sy: 1.0,
+        sel_sz: 1.0,
+        sel_r: 1.0,
+        sel_g: 1.0,
+        sel_b: 1.0,
+        sel_changed: 0u8,
+        act_spawn: 0u8,
+        act_duplicate: 0u8,
+        act_delete: 0u8,
+        is_playing: if scene.is_playing { 1u8 } else { 0u8 },
+        act_toggle_play: 0u8,
+        act_save: 0u8,
+        act_load: 0u8,
+    }
+    if scene.selected_id >= 0i32 {
+        for n in scene.nodes {
+            if n.id.to_i32() == scene.selected_id && n.active != 0u8 {
+                ui.sel_x = n.x
+                ui.sel_y = n.y
+                ui.sel_z = n.z
+                ui.sel_sx = n.sx
+                ui.sel_sy = n.sy
+                ui.sel_sz = n.sz
+                ui.sel_r = n.r
+                ui.sel_g = n.g
+                ui.sel_b = n.b
+                return ui
+            }
+        }
+    }
+    ui
+}
+
+priv fn apply_ui_edits(mut scene: Scene, cam: blood_abi.CameraState, ui: blood_abi.EditorUiState) {
+    if ui.act_toggle_play != 0u8 {
+        toggle_play_mode(mut scene)
+        return
+    }
+    if scene.is_playing {
+        return
+    }
+
+    if ui.selected_id != scene.selected_id {
+        scene.selected_id = ui.selected_id
+    }
+    if ui.sel_changed != 0u8 && scene.selected_id >= 0i32 {
+        let target_id = scene.selected_id
+        for n in mut scene.nodes {
+            if n.id.to_i32() == target_id && n.active != 0u8 {
+                n.x = ui.sel_x
+                n.y = ui.sel_y
+                n.z = ui.sel_z
+                n.sx = ui.sel_sx
+                n.sy = ui.sel_sy
+                n.sz = ui.sel_sz
+                n.r = ui.sel_r
+                n.g = ui.sel_g
+                n.b = ui.sel_b
+                break
+            }
+        }
+    }
+    if ui.act_spawn != 0u8 {
+        spawn_node_in_front(mut scene, cam)
+    }
+    if ui.act_duplicate != 0u8 {
+        duplicate_selected(mut scene)
+    }
+    if ui.act_delete != 0u8 {
+        delete_selected(mut scene)
+    }
+}
+
+priv fn apply_ui_to_scene(mut scene: Scene, cam: blood_abi.CameraState, ui: blood_abi.EditorUiState) needs { Gfx } {
+    if ui.act_toggle_play == 0u8 && !scene.is_playing {
+        if ui.act_save != 0u8 {
+            let _rc = Gfx.save_scene(scene.nodes)
+        }
+        if ui.act_load != 0u8 {
+            load_scene_from_disk(mut scene)
+            return
+        }
+    }
+    apply_ui_edits(mut scene, cam, ui)
+}
+
+priv fn push_editor_grid(mut out: Vec<blood_abi.RenderInstance>) {
+    for idx in 0..21u64 {
+        let i: i32 = idx.to_i32() - 10i32
+        let pos = i.to_f32()
+        let is_axis = i == 0i32
+        out.push(blood_abi.RenderInstance {
+            x: pos,
+            y: 0.008,
+            z: 0.0,
+            sx: if is_axis { 0.045 } else { 0.02 },
+            sy: 0.008,
+            sz: 20.0,
+            r: if is_axis { 0.25 } else { 0.24 },
+            g: if is_axis { 0.45 } else { 0.25 },
+            b: if is_axis { 0.90 } else { 0.32 },
+        })
+        out.push(blood_abi.RenderInstance {
+            x: 0.0,
+            y: 0.008,
+            z: pos,
+            sx: 20.0,
+            sy: 0.008,
+            sz: if is_axis { 0.045 } else { 0.02 },
+            r: if is_axis { 0.88 } else { 0.24 },
+            g: if is_axis { 0.22 } else { 0.25 },
+            b: if is_axis { 0.26 } else { 0.32 },
+        })
+    }
+}
+
+priv fn push_gizmo(x: f32, y: f32, z: f32, mut out: Vec<blood_abi.RenderInstance>) {
+    let len = 1.6
+    let thick = 0.07
+    out.push(blood_abi.RenderInstance {
+        x: x + len * 0.5,
+        y,
+        z,
+        sx: len,
+        sy: thick,
+        sz: thick,
+        r: 0.95,
+        g: 0.18,
+        b: 0.22,
+    })
+    out.push(blood_abi.RenderInstance {
+        x,
+        y: y + len * 0.5,
+        z,
+        sx: thick,
+        sy: len,
+        sz: thick,
+        r: 0.20,
+        g: 0.92,
+        b: 0.32,
+    })
+    out.push(blood_abi.RenderInstance {
+        x,
+        y,
+        z: z + len * 0.5,
+        sx: thick,
+        sy: thick,
+        sz: len,
+        r: 0.22,
+        g: 0.48,
+        b: 0.98,
+    })
+}
+
+priv fn extract_render_list(scene: Scene, mut out: Vec<blood_abi.RenderInstance>) {
+    out.clear()
+    push_editor_grid(mut out)
+
+    for n in scene.nodes {
+        if n.active != 0u8 {
+            let is_sel = (!scene.is_playing) && (n.id.to_i32() == scene.selected_id)
+            out.push(blood_abi.RenderInstance {
+                x: n.x,
+                y: n.y,
+                z: n.z,
+                sx: n.sx,
+                sy: n.sy,
+                sz: n.sz,
+                r: if is_sel { 1.00 } else { n.r },
+                g: if is_sel { 0.78 } else { n.g },
+                b: if is_sel { 0.20 } else { n.b },
+            })
+            if is_sel {
+                push_gizmo(n.x, n.y, n.z, mut out)
+            }
+        }
+    }
+}
+
+priv fn step_editor_frame(
+    mut scene: Scene,
+    mut cam: blood_abi.CameraState,
+    mut render_buf: Vec<blood_abi.RenderInstance>,
+    input: blood_abi.InputSnapshot,
+    mut prev_lmb: u8,
+    mut prev_n: u8,
+    mut prev_c: u8,
+    mut prev_del: u8,
+) needs { Gfx } {
+    cam = update_camera(cam, input, 0.016)
+
+    if !scene.is_playing {
+        if input.mouse_lmb != 0u8 && prev_lmb == 0u8 && input.ui_wants_mouse == 0u8 {
+            pick_node(mut scene, cam, input)
+        }
+        if input.ui_wants_keyboard == 0u8 {
+            if input.key_n != 0u8 && prev_n == 0u8 {
+                spawn_node_in_front(mut scene, cam)
+            }
+            if input.key_c != 0u8 && prev_c == 0u8 {
+                duplicate_selected(mut scene)
+            }
+            if input.key_del != 0u8 && prev_del == 0u8 {
+                delete_selected(mut scene)
+            }
+        }
+        edit_selected_node(mut scene, input, 0.016)
+    } else {
+        tick_play_simulation(mut scene, 0.016)
+    }
+
+    prev_lmb = input.mouse_lmb
+    prev_n = input.key_n
+    prev_c = input.key_c
+    prev_del = input.key_del
+
+    extract_render_list(scene, mut render_buf)
+
+    let ui = sync_scene_to_ui(scene)
+    Gfx.submit_frame(cam, render_buf, mut ui)
+    apply_ui_to_scene(mut scene, cam, ui)
+}
+
+priv fn write_png_screenshot(path: str, width: i32, height: i32, move pixels: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let img = image.Image {
+        w: width.to_u32(),
+        h: height.to_u32(),
+        pixels: move pixels,
+    }
+    let png_bytes = try {
+        image.png.encode(img)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-editor: PNG encode failed: $e")
+            return false
+        }
+    }
+    try {
+        std.sys.Fs.write(path, png_bytes)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-editor: failed to write screenshot '$path': $e")
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_headless_screenshot(out_path: str, frames: i32) -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
+    let width: i32 = 1280i32
+    let height: i32 = 720i32
+    let rc = Gfx.init(c"BLOOD ENGINE - EDITOR", width, height)
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
+        return 1u8
+    }
+    defer Gfx.shutdown()
+
+    let scene = create_starter_scene()
+    let render_buf: Vec<blood_abi.RenderInstance> = Vec.new()
+    let cam = default_camera()
+    let input = default_input()
+    let prev_lmb: u8 = 0u8
+    let prev_n: u8 = 0u8
+    let prev_c: u8 = 0u8
+    let prev_del: u8 = 0u8
+
+    let frame_count = if frames > 0i32 { frames.to_u64() } else { 1u64 }
+    for _ in 0..frame_count {
+        Gfx.poll_input(mut input)
+        step_editor_frame(
+            mut scene,
+            mut cam,
+            mut render_buf,
+            input,
+            mut prev_lmb,
+            mut prev_n,
+            mut prev_c,
+            mut prev_del,
+        )
+    }
+
+    let pixel_bytes = width.to_u64() * height.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled(pixel_bytes, 0u8)
+    let rb_buf = pixels.view_of_mut()
+    let rb_rc = Gfx.readback_rgba(mut rb_buf, width, height)
+    if rb_rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Gfx.readback_rgba failed with code $rb_rc")
+        return 1u8
+    }
+
+    if !write_png_screenshot(out_path, width, height, move pixels) {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_interactive() -> u8 needs { Gfx, std.sys.Stdio } {
+    let rc = Gfx.init(c"BLOOD ENGINE - EDITOR", 1280i32, 720i32)
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
+        return 1u8
+    }
+    defer Gfx.shutdown()
+
+    let scene = create_starter_scene()
+    let render_buf: Vec<blood_abi.RenderInstance> = Vec.new()
+    let cam = default_camera()
+    let input = default_input()
+    let prev_lmb: u8 = 0u8
+    let prev_n: u8 = 0u8
+    let prev_c: u8 = 0u8
+    let prev_del: u8 = 0u8
+
+    while input.should_close == 0u8 && input.key_esc == 0u8 {
+        Gfx.poll_input(mut input)
+        step_editor_frame(
+            mut scene,
+            mut cam,
+            mut render_buf,
+            input,
+            mut prev_lmb,
+            mut prev_n,
+            mut prev_c,
+            mut prev_del,
+        )
+    }
+
+    0u8
+}
+
+priv fn run_smoke_test() -> bool {
+    let scene = create_starter_scene()
+    if scene.nodes.len() != 4u64 {
+        return false
+    }
+    let render_buf: Vec<blood_abi.RenderInstance> = Vec.new()
+    extract_render_list(scene, mut render_buf)
+    if render_buf.len() != 46u64 {
+        return false
+    }
+    scene.selected_id = 1i32
+    extract_render_list(scene, mut render_buf)
+    if render_buf.len() != 49u64 {
+        return false
+    }
+    let ui = sync_scene_to_ui(scene)
+    if ui.selected_id != 1i32 || ui.node_count != 4i32 {
+        return false
+    }
+    duplicate_selected(mut scene)
+    if scene.nodes.len() != 5u64 {
+        return false
+    }
+    toggle_play_mode(mut scene)
+    for _ in 0..60u64 {
+        tick_play_simulation(mut scene, 0.016)
+    }
+    for n in scene.nodes {
+        if n.active != 0u8 && n.selectable != 0u8 && n.y < n.sy * 0.5 - 0.0001 {
+            return false
+        }
+    }
+    toggle_play_mode(mut scene)
+    delete_selected(mut scene)
+    scene.selected_id == -1i32
+}
+
+priv fn cli_error(msg: str) -> CliConfig {
+    CliConfig {
+        screenshot_path: .None,
+        frames: 2i32,
+        smoke_test: false,
+        show_help: false,
+        error_msg: .Some(msg.clone()),
+    }
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
+    let cfg = CliConfig {
+        screenshot_path: .None,
+        frames: 2i32,
+        smoke_test: false,
+        show_help: false,
+        error_msg: .None,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--headless-screenshot" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing output path after --headless-screenshot")
+            }
+            cfg.screenshot_path = .Some(args[i].clone())
+        } else if arg == "--frames" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing frame count after --frames")
+            }
+            let raw = args[i]
+            let parsed = try {
+                std.num.parse_i64(raw)?
+            } catch {
+                std.Malformed { .. } => {
+                    return cli_error("invalid integer for --frames: $raw")
+                }
+                std.Overflow { .. } => {
+                    return cli_error("integer overflow for --frames: $raw")
+                }
+            }
+            if parsed <= 0i64 || parsed > 10000i64 {
+                return cli_error("--frames must be between 1 and 10000")
+            }
+            cfg.frames = parsed.to_i32()
+        } else if arg == "--smoke-test" {
+            cfg.smoke_test = true
+        } else if arg == "--help" || arg == "-h" {
+            cfg.show_help = true
+        } else {
+            return cli_error("unknown flag: $arg")
+        }
+        i = i + 1u64
+    }
+    cfg
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let cfg = parse_cli_args(args)
+    if cfg.error_msg is .Some(msg) {
+        std.sys.Stdio.eprintln("blood-editor: $msg")
+        return 2u8
+    }
+    if cfg.show_help {
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--smoke-test]")
+        return 0u8
+    }
+    if cfg.smoke_test {
+        if run_smoke_test() {
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("blood-editor: smoke test failed")
+        return 1u8
+    }
+    provide { Gfx } {
+        if cfg.screenshot_path is .Some(out_path) {
+            run_headless_screenshot(out_path, cfg.frames)
+        } else {
+            run_interactive()
+        }
+    }
+}

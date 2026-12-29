@@ -1,0 +1,12 @@
+/// Pure shared C/HLSL FFI ABI types and header generators for Blood Engine.
+Package {
+    name: "blood_abi"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "abi", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

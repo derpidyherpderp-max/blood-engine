@@ -1,0 +1,21 @@
+# Build & compiler artifacts
+*.obj
+*.lib
+*.a
+*.o
+*.exe
+*.dll
+*.exp
+*.pdb
+*.ilk
+target/
+build/
+.blood/
+
+# Local editor/runtime state
+scene.dat
+imgui.ini
+
+# Vendored Dear ImGui docking source (fetched locally on Windows)
+native/imgui/
+packages/editor/vendor/

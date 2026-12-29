@@ -1,0 +1,65 @@
+# Blood Engine Roadmap (M0–M7)
+
+Milestone tracking aligned with the Blood Engine Architecture & Implementation Plan (Blood **v0.0.26**).
+
+| Milestone | Status | Summary |
+|---|---|---|
+| **M0** | **Complete** | Toolchain bootstrap (`v0.0.26`), multi-package workspace migration, `packages/abi` + `packages/abi_gen`, DX12 + Linux verification backends, Windows build scripts, 7-gate `scripts/audit.sh` |
+| **M1** | Planned | `@derive(std.SoA)` Archetype ECS, hierarchical Scene Tree, Assets, reverse-Z non-stalling DX12 upgrade, Core Studio |
+| **M2** | Planned | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
+| **M3** | Planned | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
+| **M4** | Planned | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
+| **M5** | Planned | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
+| **M6** | Planned | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited WAN security, STUN/Relay) & model-checked Live Co-Dev |
+| **M7** | Planned | Blood Hub launcher, 4 Genre Starter Kits, Extension SDK, Automated Visual Regression CI, Offline Docs Portal |
+
+## Milestone Checklists
+
+### M0 — Toolchain Bootstrap, Workspace Migration & Audit Harness *(Complete)*
+- [x] Install SHA-256 verified Blood `0.0.26` and verify `.Blood` package fetching (`math`, `abi`, `image`, `gpu`, `verify`)
+- [x] Initialize `blood-engine` git repository, `.gitignore`, `.gitattributes`, `workspace.blood`, `AGENTS.md`, `ROADMAP.md`, `README.md`
+- [x] `packages/abi/` (`caps: []`) + `packages/abi_gen/` (`caps: [.Fs, .Stdio]`): `@repr(C) @derive(Copy, abi.C, abi.Hlsl)` shared structs & header generator (`native/blood_engine_abi.h`, `native/shaders_abi.hlsli`)
+- [x] `native/`: DX12 + Dear ImGui (docking) Windows 11 backend (`d3d12_backend.cpp`) & paired Linux C++17 Z-buffer software rasterizer verification backend (`linux_backend.cpp`)
+- [x] `packages/editor/`: migrate prototype to idiomatic Blood v0.0.26 (0 lint findings, 20/20 tests, 256-seed property tests, `@budget(max_heap_allocs: 0)` proof)
+- [x] `build_windows.ps1` & `native/build_native.ps1` reproducible Windows 11 builds
+- [x] `scripts/audit.sh` passing all 7 gates (incl. headless PNG render + `x86_64-pc-windows-msvc` LLVM IR 43-shard emit)
+
+### M1 — `@derive(std.SoA)` Archetype ECS, Scene Tree, Reverse-Z DX12 & Core Studio *(Planned)*
+- [ ] `packages/ecs/`: generational `EntityId`, O(1) sparse-set + `@derive(std.SoA)` tables, `std.simd` transforms, `pkg/graph` DAG schedule, `@budget(max_heap_allocs: 0)` proofs
+- [ ] `packages/scene/`: Scene Tree hierarchy, typed `SignalBus`, Prefabs, Undo/Redo, PIE `SceneSnapshot`, fixed timestep, `.bscene.json`
+- [ ] `packages/assets/`: GUID `.meta` `AssetServer`, procedural meshes, OBJ & glTF 2.0/GLB, `pkg/image` textures, `pkg/watch` hot-reload
+- [ ] Non-stalling DX12 & Linux backends: 3-frame `FrameRing` + `LeaseTracker`, `WM_SIZE` resize, 4096-slot bindless heap, reverse-Z, gizmos, `R32Uint` picking
+- [ ] Core dockable Studio UI (Outliner, Inspector, Viewport toolbar, Content Browser, Console)
+
+### M2 — AAA Rendering, OpenPBR Material Graph, 2D Engine, Animation + IK & Sequencer *(Planned)*
+- [ ] `packages/render/`: clustered Forward+ & Deferred PBR, CSM shadows, IBL, SSAO, Bloom + ACES, OpenPBR (`pkg/materials` / `pkg/shader`), 2D pipeline
+- [ ] `packages/anim/`: glTF 2.0 & ASCII FBX skeletal import, GPU skinning, blend trees, 2-bone/FABRIK IK, retargeting, `Sequencer`
+- [ ] Studio dock tabs: Shader/Material Graph, Sequencer, Tilemap Painter
+
+### M3 — Physics, Studio Audio DSP & Dual Scripting *(Planned)*
+- [ ] `packages/physics/`: SoA+SIMD 3D/2D rigid-body physics (`@budget(max_heap_allocs: 0)` + `pkg/verify` properties)
+- [ ] `packages/audio/`: `pkg/audio` 4-bus mixer, Bus DSP Rack, spatial attenuation, procedural SFX, WAV/`pkg/flac`, WASAPI + Linux capture sink, LUFS QA
+- [ ] `packages/script/`: Blueprints bytecode VM, sandboxed `pkg/lua`, hot-reloadable native Blood `dylib` plugins
+- [ ] Studio dock tabs: Blueprints, Script Editor, Audio Mixer & Bus DSP Rack, Plugins
+
+### M4 — Open-World Terrain, GPU FX, NavMesh/AI & Retained UI *(Planned)*
+- [ ] `packages/world/`: heightmap/splatmap + erosion (`pkg/noise`), Surface Nets voxels, splines, instanced foliage, async World Partition, GPU compute particles
+- [ ] `packages/ai/`: heightfield NavMesh baker (`pkg/graph` A* + funnel), crowd avoidance, BT + FSM (`pkg/verify` model-checked)
+- [ ] `packages/ui_game/`: anchor/flex Retained HUD (`.bui.json`), font atlas, rebindable `InputMap`
+- [ ] Studio dock tabs: Terrain & World, Blood FX, AI & NavMesh, UI Designer, Input Map
+
+### M5 — `.bpak` VFS, Live Flamegraph Profiler & Multi-Platform Exporter *(Planned)*
+- [ ] `packages/pak/`: `.bpak` compressed VFS (`pkg/lz4`, `std.compress.zstd`, Store, CRC32, `mmap_ro`)
+- [ ] `packages/export/`: Windows 11 x64 DX12, Linux x64, macOS arm64, WebAssembly/WebGPU (`wasm32-unknown-unknown`)
+- [ ] Live 120-frame CPU + GPU + `std.perf` zero-alloc flamegraph profiler & Export/Inspector dock tab
+
+### M6 — Deterministic Multiplayer & Live Concurrent Co-Dev *(Planned)*
+- [ ] `packages/net/`: `BNET` framing over `std.sys.Net` (`SimClock`/`NetEnv` deterministic), delta replication, prediction/reconciliation, 120-frame lag comp
+- [ ] Audited pure-Blood RFC test-vector WAN security (HMAC-SHA256, ChaCha20, `AuthToken`, `ReplayWindow`), STUN/NAT hole-punching, `UdpRelayServer`
+- [ ] Live Concurrent Co-Dev (Lamport LWW, soft locks, camera frustums, pins, chat, Multi-Client PIE) model-checked via `pkg/verify`
+
+### M7 — Blood Hub, Starter Kits, Extension SDK, Visual Regression CI & Docs Portal *(Planned)*
+- [ ] `packages/sdk/`: `.bext.json` extension SDK with 4 built-in extensions
+- [ ] `packages/templates/`: 4 playable starter kits (FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG)
+- [ ] `packages/hub/`: standalone `blood-hub` launcher
+- [ ] `docs/` offline portal & `scripts/visual_regression.sh` 8-case suite
