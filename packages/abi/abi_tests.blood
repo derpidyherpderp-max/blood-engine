@@ -1,20 +1,32 @@
-/// Layout and header-generation tests for `blood_abi` (M1).
+/// Layout and header-generation tests for `blood_abi` (M2).
 namespace blood_abi
 
-test "M1 FFI struct sizes and alignments match the native contract" {
+test "M2 FFI struct sizes and alignments match the native contract" {
     assert std.mem.size_of<MeshVertex>() == 32
     assert std.mem.align_of<MeshVertex>() == 4
 
-    assert std.mem.size_of<RenderInstance>() == 96
+    assert std.mem.size_of<RenderInstance>() == 112
     assert std.mem.align_of<RenderInstance>() == 4
 
     assert std.mem.size_of<CameraFrame>() == 160
     assert std.mem.align_of<CameraFrame>() == 4
 
+    assert std.mem.size_of<GpuLight>() == 48
+    assert std.mem.align_of<GpuLight>() == 4
+
+    assert std.mem.size_of<PostProcessConfig>() == 48
+    assert std.mem.align_of<PostProcessConfig>() == 4
+
+    assert std.mem.size_of<Sprite2DInstance>() == 64
+    assert std.mem.align_of<Sprite2DInstance>() == 4
+
+    assert std.mem.size_of<Light2DInstance>() == 36
+    assert std.mem.align_of<Light2DInstance>() == 4
+
     assert std.mem.size_of<InputSnapshot>() == 60
     assert std.mem.align_of<InputSnapshot>() == 4
 
-    assert std.mem.size_of<EditorUiState>() == 112
+    assert std.mem.size_of<EditorUiState>() == 144
     assert std.mem.align_of<EditorUiState>() == 8
 
     assert std.mem.size_of<HierarchyItem>() == 48
@@ -27,7 +39,7 @@ test "M1 FFI struct sizes and alignments match the native contract" {
     assert std.mem.align_of<ConsoleEntry>() == 1
 }
 
-test "gen_c_header emits include guard, all 8 structs, layout asserts, and all 7 gfx prototypes" {
+test "gen_c_header emits include guard, all 12 structs, layout asserts, and all 8 gfx prototypes" {
     let h = gen_c_header()
     assert h.contains("#ifndef BLOOD_ENGINE_ABI_H")
     assert h.contains("#define BLOOD_ENGINE_ABI_H")
@@ -40,14 +52,44 @@ test "gen_c_header emits include guard, all 8 structs, layout asserts, and all 7
     assert h.contains("_Static_assert(offsetof(MeshVertex, v) == 28, \"MeshVertex.v: offset\");")
 
     assert h.contains("typedef struct RenderInstance {")
-    assert h.contains("_Static_assert(sizeof(RenderInstance) == 96, \"RenderInstance: size\");")
+    assert h.contains("_Static_assert(sizeof(RenderInstance) == 112, \"RenderInstance: size\");")
     assert h.contains("_Static_assert(offsetof(RenderInstance, model_c3) == 48, \"RenderInstance.model_c3: offset\");")
     assert h.contains("_Static_assert(offsetof(RenderInstance, entity_id) == 92, \"RenderInstance.entity_id: offset\");")
+    assert h.contains("_Static_assert(offsetof(RenderInstance, tex_id) == 96, \"RenderInstance.tex_id: offset\");")
+    assert h.contains("_Static_assert(offsetof(RenderInstance, material_id) == 100, \"RenderInstance.material_id: offset\");")
+    assert h.contains("_Static_assert(offsetof(RenderInstance, flags) == 104, \"RenderInstance.flags: offset\");")
+    assert h.contains("_Static_assert(offsetof(RenderInstance, pad0) == 108, \"RenderInstance.pad0: offset\");")
 
     assert h.contains("typedef struct CameraFrame {")
     assert h.contains("_Static_assert(sizeof(CameraFrame) == 160, \"CameraFrame: size\");")
     assert h.contains("_Static_assert(offsetof(CameraFrame, inv_view_proj) == 64, \"CameraFrame.inv_view_proj: offset\");")
     assert h.contains("_Static_assert(offsetof(CameraFrame, sun_intensity) == 156, \"CameraFrame.sun_intensity: offset\");")
+
+    assert h.contains("typedef struct GpuLight {")
+    assert h.contains("_Static_assert(sizeof(GpuLight) == 48, \"GpuLight: size\");")
+    assert h.contains("_Static_assert(_Alignof(GpuLight) == 4, \"GpuLight: align\");")
+    assert h.contains("_Static_assert(offsetof(GpuLight, intensity) == 28, \"GpuLight.intensity: offset\");")
+    assert h.contains("_Static_assert(offsetof(GpuLight, kind) == 44, \"GpuLight.kind: offset\");")
+
+    assert h.contains("typedef struct PostProcessConfig {")
+    assert h.contains("_Static_assert(sizeof(PostProcessConfig) == 48, \"PostProcessConfig: size\");")
+    assert h.contains("_Static_assert(_Alignof(PostProcessConfig) == 4, \"PostProcessConfig: align\");")
+    assert h.contains("_Static_assert(offsetof(PostProcessConfig, flags) == 8, \"PostProcessConfig.flags: offset\");")
+    assert h.contains("_Static_assert(offsetof(PostProcessConfig, fog_b) == 44, \"PostProcessConfig.fog_b: offset\");")
+
+    assert h.contains("typedef struct Sprite2DInstance {")
+    assert h.contains("_Static_assert(sizeof(Sprite2DInstance) == 64, \"Sprite2DInstance: size\");")
+    assert h.contains("_Static_assert(_Alignof(Sprite2DInstance) == 4, \"Sprite2DInstance: align\");")
+    assert h.contains("_Static_assert(offsetof(Sprite2DInstance, u0) == 32, \"Sprite2DInstance.u0: offset\");")
+    assert h.contains("_Static_assert(offsetof(Sprite2DInstance, tex_id) == 48, \"Sprite2DInstance.tex_id: offset\");")
+    assert h.contains("_Static_assert(offsetof(Sprite2DInstance, z_order) == 56, \"Sprite2DInstance.z_order: offset\");")
+    assert h.contains("_Static_assert(offsetof(Sprite2DInstance, flags) == 60, \"Sprite2DInstance.flags: offset\");")
+
+    assert h.contains("typedef struct Light2DInstance {")
+    assert h.contains("_Static_assert(sizeof(Light2DInstance) == 36, \"Light2DInstance: size\");")
+    assert h.contains("_Static_assert(_Alignof(Light2DInstance) == 4, \"Light2DInstance: align\");")
+    assert h.contains("_Static_assert(offsetof(Light2DInstance, r) == 16, \"Light2DInstance.r: offset\");")
+    assert h.contains("_Static_assert(offsetof(Light2DInstance, kind) == 32, \"Light2DInstance.kind: offset\");")
 
     assert h.contains("typedef struct InputSnapshot {")
     assert h.contains("_Static_assert(sizeof(InputSnapshot) == 60, \"InputSnapshot: size\");")
@@ -57,7 +99,7 @@ test "gen_c_header emits include guard, all 8 structs, layout asserts, and all 7
     assert h.contains("_Static_assert(offsetof(InputSnapshot, hovered_entity_id) == 56, \"InputSnapshot.hovered_entity_id: offset\");")
 
     assert h.contains("typedef struct EditorUiState {")
-    assert h.contains("_Static_assert(sizeof(EditorUiState) == 112, \"EditorUiState: size\");")
+    assert h.contains("_Static_assert(sizeof(EditorUiState) == 144, \"EditorUiState: size\");")
     assert h.contains("_Static_assert(_Alignof(EditorUiState) == 8, \"EditorUiState: align\");")
     assert h.contains("_Static_assert(offsetof(EditorUiState, frame_heap_allocs) == 16, \"EditorUiState.frame_heap_allocs: offset\");")
     assert h.contains("_Static_assert(offsetof(EditorUiState, fps) == 24, \"EditorUiState.fps: offset\");")
@@ -65,6 +107,14 @@ test "gen_c_header emits include guard, all 8 structs, layout asserts, and all 7
     assert h.contains("_Static_assert(offsetof(EditorUiState, sel_r) == 68, \"EditorUiState.sel_r: offset\");")
     assert h.contains("_Static_assert(offsetof(EditorUiState, gizmo_mode) == 92, \"EditorUiState.gizmo_mode: offset\");")
     assert h.contains("_Static_assert(offsetof(EditorUiState, pad2) == 111, \"EditorUiState.pad2: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, active_light_count) == 112, \"EditorUiState.active_light_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, active_sprite_count) == 116, \"EditorUiState.active_sprite_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, seq_time) == 120, \"EditorUiState.seq_time: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, seq_duration) == 124, \"EditorUiState.seq_duration: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, render_path) == 128, \"EditorUiState.render_path: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, act_toggle_seq) == 137, \"EditorUiState.act_toggle_seq: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, pad4) == 139, \"EditorUiState.pad4: offset\");")
+    assert h.contains("_Static_assert(offsetof(EditorUiState, pad5) == 140, \"EditorUiState.pad5: offset\");")
 
     assert h.contains("typedef struct HierarchyItem {")
     assert h.contains("_Static_assert(sizeof(HierarchyItem) == 48, \"HierarchyItem: size\");")
@@ -82,28 +132,59 @@ test "gen_c_header emits include guard, all 8 structs, layout asserts, and all 7
 
     assert h.contains("int32_t gfx_init(const char* title, int32_t width, int32_t height);")
     assert h.contains("int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);")
+    assert h.contains("int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len);")
     assert h.contains("void gfx_poll_input(InputSnapshot* out);")
-    assert h.contains("void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, size_t inst_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);")
+    assert h.contains("void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post, const GpuLight* lights, size_t light_count, const RenderInstance* instances, size_t inst_count, const Sprite2DInstance* sprites, size_t sprite_count, const Light2DInstance* lights2d, size_t light2d_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);")
     assert h.contains("uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y);")
     assert h.contains("int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int32_t height);")
     assert h.contains("void gfx_shutdown(void);")
 }
 
-test "gen_hlsl_header emits GPU struct declarations for MeshVertex, RenderInstance, and CameraFrame" {
+test "gen_hlsl_header emits all 7 GPU struct declarations and omits u8 CPU structs" {
     let h = gen_hlsl_header()
     assert h.contains("SM 6.x StructuredBuffer / scalar-packed layout")
+
     assert h.contains("struct MeshVertex {")
     assert h.contains("// abi: size=32 align=4")
     assert h.contains("float px; // offset 0")
     assert h.contains("float v; // offset 28")
 
     assert h.contains("struct RenderInstance {")
-    assert h.contains("// abi: size=96 align=4")
+    assert h.contains("// abi: size=112 align=4")
     assert h.contains("float model_c0[4]; // offset 0")
     assert h.contains("uint entity_id; // offset 92")
+    assert h.contains("uint tex_id; // offset 96")
+    assert h.contains("uint pad0; // offset 108")
 
     assert h.contains("struct CameraFrame {")
     assert h.contains("// abi: size=160 align=4")
     assert h.contains("float view_proj[16]; // offset 0")
     assert h.contains("float sun_intensity; // offset 156")
+
+    assert h.contains("struct GpuLight {")
+    assert h.contains("// abi: size=48 align=4")
+    assert h.contains("float px; // offset 0")
+    assert h.contains("uint kind; // offset 44")
+
+    assert h.contains("struct PostProcessConfig {")
+    assert h.contains("// abi: size=48 align=4")
+    assert h.contains("uint render_path; // offset 0")
+    assert h.contains("float fog_b; // offset 44")
+
+    assert h.contains("struct Sprite2DInstance {")
+    assert h.contains("// abi: size=64 align=4")
+    assert h.contains("float x; // offset 0")
+    assert h.contains("int z_order; // offset 56")
+    assert h.contains("uint flags; // offset 60")
+
+    assert h.contains("struct Light2DInstance {")
+    assert h.contains("// abi: size=36 align=4")
+    assert h.contains("float x; // offset 0")
+    assert h.contains("uint kind; // offset 32")
+
+    assert !h.contains("struct InputSnapshot {")
+    assert !h.contains("struct EditorUiState {")
+    assert !h.contains("struct HierarchyItem {")
+    assert !h.contains("struct AssetEntry {")
+    assert !h.contains("struct ConsoleEntry {")
 }

@@ -1,0 +1,207 @@
+/// Skeleton hierarchy, rest pose, global transform propagation, and zero-allocation skinning palette.
+namespace blood_anim
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return lo
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    clamp_f32(x, 0.0, 1.0)
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Single joint in a skeleton hierarchy with local rest TRS and inverse bind matrix.
+pub struct Joint {
+    pub name: str,
+    pub parent_index: i32,
+    pub rest_pos: math.Vec3,
+    pub rest_rot: math.Quat,
+    pub rest_scale: math.Vec3,
+    pub inv_bind: math.Mat4,
+}
+
+/// Articulated skeleton stored in parent-before-child order.
+pub struct Skeleton {
+    pub joints: Vec<Joint>,
+}
+
+/// Local-space joint transforms matching a `Skeleton`'s joint order.
+pub struct JointPose {
+    pub pos: Vec<math.Vec3>,
+    pub rot: Vec<math.Quat>,
+    pub scale: Vec<math.Vec3>,
+}
+
+priv fn push_joint(
+    mut joints: Vec<Joint>,
+    move name: str,
+    parent_index: i32,
+    rest_pos: math.Vec3,
+    rest_rot: math.Quat,
+) {
+    joints.push(Joint {
+        name,
+        parent_index,
+        rest_pos,
+        rest_rot: rest_rot.normalize_or_identity(),
+        rest_scale: math.Vec3.ONE,
+        inv_bind: math.Mat4.IDENTITY,
+    })
+}
+
+priv fn compute_inv_binds(mut joints: Vec<Joint>) {
+    let n = joints.len()
+    let world: Vec<math.Mat4> = Vec.with_capacity(n)
+    for i in 0..n {
+        let j = joints[i]
+        let local = math.Mat4.from_scale_rotation_translation(
+            j.rest_scale,
+            j.rest_rot.normalize_or_identity(),
+            j.rest_pos,
+        )
+        let w = if j.parent_index >= 0 && j.parent_index.to_u64() < i {
+            world[j.parent_index.to_u64()].mul(local)
+        } else {
+            local
+        }
+        world.push(w)
+    }
+    for i in 0..n {
+        let inv = world[i].try_inverse() ?? math.Mat4.IDENTITY
+        joints[i].inv_bind = inv
+    }
+}
+
+/// Builds a 12-joint stylized biped humanoid (`hips` through `hand_l`, `hand_r`, `leg_l`, `leg_r`).
+pub fn Skeleton.stylized_biped() -> Skeleton {
+    let joints: Vec<Joint> = Vec.with_capacity(12u64)
+    push_joint(mut joints, "hips", -1, math.Vec3.new(0.0, 0.95, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "spine", 0, math.Vec3.new(0.0, 0.20, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "chest", 1, math.Vec3.new(0.0, 0.25, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "head", 2, math.Vec3.new(0.0, 0.25, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "upper_arm_l", 2, math.Vec3.new(-0.22, 0.14, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "lower_arm_l", 4, math.Vec3.new(-0.28, 0.0, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "hand_l", 5, math.Vec3.new(-0.24, 0.0, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "upper_arm_r", 2, math.Vec3.new(0.22, 0.14, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "lower_arm_r", 7, math.Vec3.new(0.28, 0.0, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "hand_r", 8, math.Vec3.new(0.24, 0.0, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "leg_l", 0, math.Vec3.new(-0.12, -0.45, 0.0), math.Quat.IDENTITY)
+    push_joint(mut joints, "leg_r", 0, math.Vec3.new(0.12, -0.45, 0.0), math.Quat.IDENTITY)
+    compute_inv_binds(mut joints)
+    Skeleton { joints }
+}
+
+/// Returns the number of joints in `skel`.
+pub fn Skeleton.joint_count(skel: Skeleton) -> u64 {
+    skel.joints.len()
+}
+
+/// Looks up a joint index by exact joint name.
+pub fn Skeleton.find_joint(skel: Skeleton, name: str) -> Option<u64> {
+    for i in 0..skel.joints.len() {
+        if skel.joints[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Allocates a local pose initialized to `skel`'s rest transforms.
+pub fn rest_pose(skel: Skeleton) -> JointPose {
+    let n = skel.joints.len()
+    let pos: Vec<math.Vec3> = Vec.with_capacity(n)
+    let rot: Vec<math.Quat> = Vec.with_capacity(n)
+    let scale: Vec<math.Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let j = skel.joints[i]
+        pos.push(j.rest_pos)
+        rot.push(j.rest_rot.normalize_or_identity())
+        scale.push(j.rest_scale)
+    }
+    JointPose { pos, rot, scale }
+}
+
+/// Resets a pre-allocated pose buffer to `skel`'s rest transforms without allocating.
+pub fn reset_pose_to_rest(skel: Skeleton, mut out_pose: JointPose) {
+    let n = min_u64(
+        skel.joints.len(),
+        min_u64(out_pose.pos.len(), min_u64(out_pose.rot.len(), out_pose.scale.len())),
+    )
+    for i in 0..n {
+        let j = skel.joints[i]
+        out_pose.pos[i] = j.rest_pos
+        out_pose.rot[i] = j.rest_rot.normalize_or_identity()
+        out_pose.scale[i] = j.rest_scale
+    }
+}
+
+/// Allocates a zero-initialized identity matrix buffer for skinning or world transforms.
+pub fn make_matrix_buffer(joint_count: u64) -> Vec<math.Mat4> {
+    let out: Vec<math.Mat4> = Vec.with_capacity(joint_count)
+    for _ in 0..joint_count {
+        out.push(math.Mat4.IDENTITY)
+    }
+    out
+}
+
+/// Computes model/world-space joint transforms into pre-allocated `out_world` with zero heap allocations.
+pub fn compute_global_transforms(skel: Skeleton, pose: JointPose, mut out_world: Vec<math.Mat4>) {
+    let n = min_u64(
+        skel.joints.len(),
+        min_u64(
+            min_u64(pose.pos.len(), pose.rot.len()),
+            min_u64(pose.scale.len(), out_world.len()),
+        ),
+    )
+    for i in 0..n {
+        let q = pose.rot[i].normalize_or_identity()
+        let p = if pose.pos[i].is_finite() { pose.pos[i] } else { skel.joints[i].rest_pos }
+        let s = if pose.scale[i].is_finite() { pose.scale[i] } else { skel.joints[i].rest_scale }
+        let local = math.Mat4.from_scale_rotation_translation(s, q, p)
+        let pid = skel.joints[i].parent_index
+        let world = if pid >= 0 && pid.to_u64() < i {
+            out_world[pid.to_u64()].mul(local)
+        } else {
+            local
+        }
+        out_world[i] = if world.is_finite() { world } else { math.Mat4.IDENTITY }
+    }
+}
+
+/// Computes final skinning matrices (`world * inv_bind`) into pre-allocated `out_mats` with zero heap allocations.
+pub fn compute_skinning_palette(skel: Skeleton, pose: JointPose, mut out_mats: Vec<math.Mat4>) {
+    compute_global_transforms(skel, pose, mut out_mats)
+    let n = min_u64(skel.joints.len(), out_mats.len())
+    for i in 0..n {
+        let skin = out_mats[i].mul(skel.joints[i].inv_bind)
+        out_mats[i] = if skin.is_finite() { skin } else { math.Mat4.IDENTITY }
+    }
+}

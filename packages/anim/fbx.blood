@@ -1,0 +1,648 @@
+/// Pure-Blood ASCII FBX 7.x geometry loader with binary rejection and multi-geometry merging.
+namespace blood_anim
+
+priv const MAX_FBX_FLOATS: u64 = 16_777_216u64
+priv const MAX_FBX_INDICES: u64 = 16_777_216u64
+priv const MAX_FBX_VERTICES: u64 = 4_194_304u64
+priv const MAX_FBX_POLY_CORNERS: u64 = 65_536u64
+
+/// Typed error returned when parsing malformed, empty, or unsupported binary FBX data.
+@derive(Eq, Show)
+pub struct FbxError {
+    pub kind: str,
+    pub msg: str,
+}
+
+/// Interleaved static/skinned-ready vertex extracted from an ASCII FBX 7.x mesh.
+@derive(Copy)
+pub struct FbxVertex {
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub u: f32,
+    pub v: f32,
+}
+
+/// Merged indexed triangle mesh decoded from one or more FBX `Geometry:` blocks.
+pub struct FbxMesh {
+    pub name: str,
+    pub vertices: Vec<FbxVertex>,
+    pub indices: Vec<u32>,
+    pub geometry_count: u32,
+}
+
+@derive(Copy)
+priv struct FbxCorner {
+    priv pos_idx: u64,
+    priv pv_idx: u64,
+}
+
+priv fn fbx_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn fbx_is_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn fbx_is_num_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 43u8
+        || b == 46u8
+        || b == 101u8
+        || b == 69u8
+}
+
+priv fn bytes_starts_with(raw: [u8], pos: u64, pat: view str) -> bool {
+    let plen = pat.len()
+    if pos + plen > raw.len() {
+        return false
+    }
+    for i in 0..plen {
+        if raw[pos + i] != pat.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_ascii(raw: [u8], start: u64, end: u64, pat: view str) -> bool {
+    let plen = pat.len()
+    if plen == 0u64 || end < start || end - start < plen {
+        return false
+    }
+    let last = end - plen
+    let i = start
+    while i <= last {
+        if bytes_starts_with(raw, i, pat) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn skip_ws_and_comments(raw: [u8], start: u64, end: u64) -> u64 {
+    let p = start
+    while p < end {
+        let b = raw[p]
+        if fbx_is_ws(b) {
+            p += 1u64
+        } else if b == 59u8 {
+            // FBX line comment starting with `;`.
+            while p < end && raw[p] != 10u8 {
+                p += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn find_open_brace(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    let p = start
+    let in_quote = false
+    while p < end {
+        let b = raw[p]
+        if b == 59u8 && !in_quote {
+            while p < end && raw[p] != 10u8 {
+                p += 1u64
+            }
+            continue
+        }
+        if b == 34u8 {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if b == 123u8 {
+                return .Some(p)
+            }
+            if b == 125u8 {
+                return .None
+            }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn find_matching_brace(raw: [u8], open_pos: u64, limit: u64) -> Option<u64> {
+    if open_pos >= limit || raw[open_pos] != 123u8 {
+        return .None
+    }
+    let depth = 1u64
+    let p = open_pos + 1u64
+    let in_quote = false
+    while p < limit {
+        let b = raw[p]
+        if b == 59u8 && !in_quote {
+            while p < limit && raw[p] != 10u8 {
+                p += 1u64
+            }
+            continue
+        }
+        if b == 34u8 {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if b == 123u8 {
+                depth += 1u64
+            } else if b == 125u8 {
+                depth -= 1u64
+                if depth == 0u64 {
+                    return .Some(p)
+                }
+            }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn find_array_data_start(raw: [u8], open_pos: u64, close_pos: u64) -> Option<u64> {
+    let p = open_pos + 1u64
+    while p < close_pos {
+        p = skip_ws_and_comments(raw, p, close_pos)
+        if p >= close_pos {
+            return .None
+        }
+        if raw[p] == 97u8 && p + 1u64 < close_pos {
+            let after = skip_ws_and_comments(raw, p + 1u64, close_pos)
+            if after < close_pos && raw[after] == 58u8 {
+                return .Some(after + 1u64)
+            }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn parse_fbx_floats(raw: [u8], open_pos: u64, close_pos: u64, mut out: Vec<f32>) fails { FbxError } {
+    out.clear()
+    let data_start = match find_array_data_start(raw, open_pos, close_pos) {
+        .Some(s) => s,
+        .None => fail FbxError { kind: "fbx_array", msg: "missing 'a:' payload in FBX float array" },
+    }
+    let p = data_start
+    while p < close_pos {
+        p = skip_ws_and_comments(raw, p, close_pos)
+        if p >= close_pos {
+            break
+        }
+        if raw[p] == 44u8 {
+            p += 1u64
+            continue
+        }
+        let start = p
+        while p < close_pos && fbx_is_num_char(raw[p]) {
+            p += 1u64
+        }
+        if p == start {
+            fail FbxError { kind: "fbx_float", msg: "unexpected character in FBX float array" }
+        }
+        if out.len() >= MAX_FBX_FLOATS {
+            fail FbxError { kind: "fbx_limit", msg: "FBX float array exceeds safety limit" }
+        }
+        let tok = raw[start..p]
+        let val = try {
+            std.num.parse_f32_bytes(tok)?
+        } catch {
+            std.Malformed => fail FbxError { kind: "fbx_float", msg: "malformed floating-point number in FBX" },
+        }
+        if !std.f32.is_finite(val) {
+            fail FbxError { kind: "fbx_float", msg: "non-finite floating-point number in FBX" }
+        }
+        out.push(val)
+    }
+}
+
+priv fn parse_fbx_ints(raw: [u8], open_pos: u64, close_pos: u64, mut out: Vec<i64>) fails { FbxError } {
+    out.clear()
+    let data_start = match find_array_data_start(raw, open_pos, close_pos) {
+        .Some(s) => s,
+        .None => fail FbxError { kind: "fbx_array", msg: "missing 'a:' payload in FBX integer array" },
+    }
+    let p = data_start
+    while p < close_pos {
+        p = skip_ws_and_comments(raw, p, close_pos)
+        if p >= close_pos {
+            break
+        }
+        if raw[p] == 44u8 {
+            p += 1u64
+            continue
+        }
+        let start = p
+        if raw[p] == 45u8 || raw[p] == 43u8 {
+            p += 1u64
+        }
+        let digits_start = p
+        while p < close_pos && raw[p] >= 48u8 && raw[p] <= 57u8 {
+            p += 1u64
+        }
+        if p == digits_start {
+            fail FbxError { kind: "fbx_index", msg: "malformed integer in FBX index array" }
+        }
+        if out.len() >= MAX_FBX_INDICES {
+            fail FbxError { kind: "fbx_limit", msg: "FBX integer array exceeds safety limit" }
+        }
+        let tok = raw[start..p]
+        let val = try {
+            std.num.parse_i64_bytes(tok)?
+        } catch {
+            std.Malformed => fail FbxError { kind: "fbx_index", msg: "malformed FBX integer index" },
+            std.Overflow => fail FbxError { kind: "fbx_index", msg: "overflowing FBX integer index" },
+        }
+        out.push(val)
+    }
+}
+
+priv fn decode_fbx_poly_index(raw_idx: i64, pos_count: u64) -> (u64, bool) fails { FbxError } {
+    if raw_idx < 0i64 {
+        // Avoid overflow on i64.MIN by adding 1 before negating.
+        let min_i64 = -9_223_372_036_854_775_807i64 - 1i64
+        if raw_idx == min_i64 {
+            fail FbxError { kind: "fbx_index", msg: "FBX polygon index out of range" }
+        }
+        let decoded = (-(raw_idx + 1i64)).to_u64()
+        if decoded >= pos_count {
+            fail FbxError { kind: "fbx_index", msg: "FBX polygon vertex index exceeds vertex count" }
+        }
+        (decoded, true)
+    } else {
+        let idx = raw_idx.to_u64()
+        if idx >= pos_count {
+            fail FbxError { kind: "fbx_index", msg: "FBX polygon vertex index exceeds vertex count" }
+        }
+        (idx, false)
+    }
+}
+
+priv fn lookup_normal(
+    normals: Vec<f32>,
+    by_vert: bool,
+    c: FbxCorner,
+    fallback: math.Vec3,
+) -> math.Vec3 {
+    let n_count = normals.len() / 3u64
+    if n_count == 0u64 {
+        return fallback
+    }
+    let idx = if by_vert { c.pos_idx } else { c.pv_idx }
+    if idx >= n_count {
+        return fallback
+    }
+    let base = idx * 3u64
+    let v = math.Vec3.new(normals[base], normals[base + 1u64], normals[base + 2u64])
+    v.try_normalize() ?? fallback
+}
+
+priv fn lookup_uv(
+    uvs: Vec<f32>,
+    uv_indices: Vec<i64>,
+    by_vert: bool,
+    c: FbxCorner,
+) -> math.Vec2 {
+    let uv_count = uvs.len() / 2u64
+    if uv_count == 0u64 {
+        return math.Vec2.ZERO
+    }
+    let idx = if uv_indices.len() > 0u64 {
+        let map_pos = if by_vert { c.pos_idx } else { c.pv_idx }
+        if map_pos >= uv_indices.len() {
+            return math.Vec2.ZERO
+        }
+        let raw_uv = uv_indices[map_pos]
+        if raw_uv < 0i64 {
+            return math.Vec2.ZERO
+        }
+        raw_uv.to_u64()
+    } else if by_vert {
+        c.pos_idx
+    } else {
+        c.pv_idx
+    }
+    if idx >= uv_count {
+        return math.Vec2.ZERO
+    }
+    let base = idx * 2u64
+    math.Vec2.new(uvs[base], uvs[base + 1u64])
+}
+
+priv fn emit_fbx_triangle(
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    norm_by_vert: bool,
+    uvs: Vec<f32>,
+    uv_indices: Vec<i64>,
+    uv_by_vert: bool,
+    c0: FbxCorner,
+    c1: FbxCorner,
+    c2: FbxCorner,
+    mut out_verts: Vec<FbxVertex>,
+    mut out_indices: Vec<u32>,
+) fails { FbxError } {
+    if out_verts.len() + 3u64 > MAX_FBX_VERTICES {
+        fail FbxError { kind: "fbx_limit", msg: "FBX merged vertex count exceeds safety limit" }
+    }
+    let p0 = math.Vec3.new(positions[c0.pos_idx * 3u64], positions[c0.pos_idx * 3u64 + 1u64], positions[c0.pos_idx * 3u64 + 2u64])
+    let p1 = math.Vec3.new(positions[c1.pos_idx * 3u64], positions[c1.pos_idx * 3u64 + 1u64], positions[c1.pos_idx * 3u64 + 2u64])
+    let p2 = math.Vec3.new(positions[c2.pos_idx * 3u64], positions[c2.pos_idx * 3u64 + 1u64], positions[c2.pos_idx * 3u64 + 2u64])
+
+    let face_norm = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? math.Vec3.Y
+    let n0 = lookup_normal(normals, norm_by_vert, c0, face_norm)
+    let n1 = lookup_normal(normals, norm_by_vert, c1, face_norm)
+    let n2 = lookup_normal(normals, norm_by_vert, c2, face_norm)
+    let t0 = lookup_uv(uvs, uv_indices, uv_by_vert, c0)
+    let t1 = lookup_uv(uvs, uv_indices, uv_by_vert, c1)
+    let t2 = lookup_uv(uvs, uv_indices, uv_by_vert, c2)
+
+    let base = out_verts.len().to_u32()
+    out_verts.push(FbxVertex { px: p0.x, py: p0.y, pz: p0.z, nx: n0.x, ny: n0.y, nz: n0.z, u: t0.x, v: t0.y })
+    out_verts.push(FbxVertex { px: p1.x, py: p1.y, pz: p1.z, nx: n1.x, ny: n1.y, nz: n1.z, u: t1.x, v: t1.y })
+    out_verts.push(FbxVertex { px: p2.x, py: p2.y, pz: p2.z, nx: n2.x, ny: n2.y, nz: n2.z, u: t2.x, v: t2.y })
+    out_indices.push(base)
+    out_indices.push(base + 1u32)
+    out_indices.push(base + 2u32)
+}
+
+priv fn parse_mapping_by_vert(raw: [u8], block_open: u64, block_close: u64) -> bool {
+    let p = block_open + 1u64
+    while p < block_close {
+        p = skip_ws_and_comments(raw, p, block_close)
+        if bytes_starts_with(raw, p, "MappingInformationType:") {
+            let line_end = p
+            while line_end < block_close && raw[line_end] != 10u8 {
+                line_end += 1u64
+            }
+            return bytes_contains_ascii(raw, p, line_end, "ByVertice")
+                || bytes_contains_ascii(raw, p, line_end, "ByControlPoint")
+        }
+        p += 1u64
+    }
+    false
+}
+
+priv fn parse_geometry_block(
+    raw: [u8],
+    open_pos: u64,
+    close_pos: u64,
+    mut out_verts: Vec<FbxVertex>,
+    mut out_indices: Vec<u32>,
+) -> bool fails { FbxError } {
+    let positions: Vec<f32> = Vec.new()
+    let poly_indices: Vec<i64> = Vec.new()
+    let normals: Vec<f32> = Vec.new()
+    let uvs: Vec<f32> = Vec.new()
+    let uv_indices: Vec<i64> = Vec.new()
+    let norm_by_vert = false
+    let uv_by_vert = false
+
+    let p = open_pos + 1u64
+    while p < close_pos {
+        p = skip_ws_and_comments(raw, p, close_pos)
+        if p >= close_pos {
+            break
+        }
+        if raw[p] == 34u8 {
+            p += 1u64
+            while p < close_pos && raw[p] != 34u8 {
+                p += 1u64
+            }
+            if p < close_pos {
+                p += 1u64
+            }
+            continue
+        }
+        let prev_is_ident = p > open_pos + 1u64 && fbx_is_ident_char(raw[p - 1u64])
+        if !prev_is_ident && bytes_starts_with(raw, p, "Vertices:") {
+            let bo = find_open_brace(raw, p + 9u64, close_pos) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated Vertices block",
+            }
+            let bc = find_matching_brace(raw, bo, close_pos + 1u64) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for Vertices block",
+            }
+            parse_fbx_floats(raw, bo, bc, mut positions)?
+            p = bc + 1u64
+            continue
+        }
+        if !prev_is_ident && bytes_starts_with(raw, p, "PolygonVertexIndex:") {
+            let bo = find_open_brace(raw, p + 19u64, close_pos) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated PolygonVertexIndex block",
+            }
+            let bc = find_matching_brace(raw, bo, close_pos + 1u64) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for PolygonVertexIndex block",
+            }
+            parse_fbx_ints(raw, bo, bc, mut poly_indices)?
+            p = bc + 1u64
+            continue
+        }
+        if !prev_is_ident && bytes_starts_with(raw, p, "LayerElementNormal:") {
+            let bo = find_open_brace(raw, p + 19u64, close_pos) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated LayerElementNormal block",
+            }
+            let bc = find_matching_brace(raw, bo, close_pos + 1u64) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for LayerElementNormal block",
+            }
+            norm_by_vert = parse_mapping_by_vert(raw, bo, bc)
+            let q = bo + 1u64
+            while q < bc {
+                q = skip_ws_and_comments(raw, q, bc)
+                let q_prev = q > bo + 1u64 && fbx_is_ident_char(raw[q - 1u64])
+                if !q_prev && bytes_starts_with(raw, q, "Normals:") {
+                    let nbo = find_open_brace(raw, q + 8u64, bc) ?? break
+                    let nbc = find_matching_brace(raw, nbo, bc + 1u64) ?? break
+                    parse_fbx_floats(raw, nbo, nbc, mut normals)?
+                    q = nbc + 1u64
+                    continue
+                }
+                q += 1u64
+            }
+            p = bc + 1u64
+            continue
+        }
+        if !prev_is_ident && bytes_starts_with(raw, p, "LayerElementUV:") {
+            let bo = find_open_brace(raw, p + 15u64, close_pos) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated LayerElementUV block",
+            }
+            let bc = find_matching_brace(raw, bo, close_pos + 1u64) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for LayerElementUV block",
+            }
+            uv_by_vert = parse_mapping_by_vert(raw, bo, bc)
+            let q = bo + 1u64
+            while q < bc {
+                q = skip_ws_and_comments(raw, q, bc)
+                let q_prev = q > bo + 1u64 && fbx_is_ident_char(raw[q - 1u64])
+                if !q_prev && bytes_starts_with(raw, q, "UV:") {
+                    let ubo = find_open_brace(raw, q + 3u64, bc) ?? break
+                    let ubc = find_matching_brace(raw, ubo, bc + 1u64) ?? break
+                    parse_fbx_floats(raw, ubo, ubc, mut uvs)?
+                    q = ubc + 1u64
+                    continue
+                }
+                if !q_prev && bytes_starts_with(raw, q, "UVIndex:") {
+                    let ibo = find_open_brace(raw, q + 8u64, bc) ?? break
+                    let ibc = find_matching_brace(raw, ibo, bc + 1u64) ?? break
+                    parse_fbx_ints(raw, ibo, ibc, mut uv_indices)?
+                    q = ibc + 1u64
+                    continue
+                }
+                q += 1u64
+            }
+            p = bc + 1u64
+            continue
+        }
+        if !prev_is_ident && bytes_starts_with(raw, p, "Normals:") {
+            let nbo = find_open_brace(raw, p + 8u64, close_pos) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated Normals block",
+            }
+            let nbc = find_matching_brace(raw, nbo, close_pos + 1u64) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for Normals block",
+            }
+            parse_fbx_floats(raw, nbo, nbc, mut normals)?
+            p = nbc + 1u64
+            continue
+        }
+        if !prev_is_ident && bytes_starts_with(raw, p, "UV:") {
+            let ubo = find_open_brace(raw, p + 3u64, close_pos) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated UV block",
+            }
+            let ubc = find_matching_brace(raw, ubo, close_pos + 1u64) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for UV block",
+            }
+            parse_fbx_floats(raw, ubo, ubc, mut uvs)?
+            p = ubc + 1u64
+            continue
+        }
+        p += 1u64
+    }
+
+    if positions.len() == 0u64 || poly_indices.len() == 0u64 {
+        return false
+    }
+    if positions.len() % 3u64 != 0u64 {
+        fail FbxError { kind: "fbx_vertices", msg: "FBX Vertices count must be a multiple of 3" }
+    }
+    let pos_count = positions.len() / 3u64
+    let poly: Vec<FbxCorner> = Vec.new()
+    let pv_cursor = 0u64
+    let emitted = 0u64
+
+    for i in 0..poly_indices.len() {
+        let (pos_idx, is_end) = decode_fbx_poly_index(poly_indices[i], pos_count)?
+        if poly.len() >= MAX_FBX_POLY_CORNERS {
+            fail FbxError { kind: "fbx_limit", msg: "FBX polygon corner count exceeds safety limit" }
+        }
+        poly.push(FbxCorner { pos_idx, pv_idx: pv_cursor })
+        pv_cursor += 1u64
+        if is_end {
+            if poly.len() >= 3u64 {
+                let c0 = poly[0u64]
+                for k in 1u64..(poly.len() - 1u64) {
+                    emit_fbx_triangle(
+                        positions,
+                        normals,
+                        norm_by_vert,
+                        uvs,
+                        uv_indices,
+                        uv_by_vert,
+                        c0,
+                        poly[k],
+                        poly[k + 1u64],
+                        mut out_verts,
+                        mut out_indices,
+                    )?
+                    emitted += 1u64
+                }
+            }
+            poly.clear()
+        }
+    }
+    emitted > 0u64
+}
+
+/// Parses an ASCII FBX 7.x document string into a merged indexed triangle `FbxMesh`.
+/// Rejects binary `Kaydara FBX Binary` headers cleanly and never traps on malformed input.
+pub fn load_ascii_fbx_str(name: str, src: str) -> FbxMesh fails { FbxError } {
+    let raw_buf = std.bytes.Bytes.with_capacity(src.len())
+    raw_buf.push_str(src)
+    let raw = raw_buf.view_of()
+    let total = raw.len()
+
+    if total == 0u64 {
+        fail FbxError { kind: "fbx_empty", msg: "FBX input is empty" }
+    }
+    if bytes_starts_with(raw, 0u64, "Kaydara FBX Binary") {
+        fail FbxError {
+            kind: "fbx_binary",
+            msg: "binary FBX format is not supported; export as ASCII FBX 7.x",
+        }
+    }
+
+    let vertices: Vec<FbxVertex> = Vec.new()
+    let indices: Vec<u32> = Vec.new()
+    let geom_count = 0u32
+
+    let p = 0u64
+    while p < total {
+        p = skip_ws_and_comments(raw, p, total)
+        if p >= total {
+            break
+        }
+        if raw[p] == 34u8 {
+            p += 1u64
+            while p < total && raw[p] != 34u8 {
+                p += 1u64
+            }
+            if p < total {
+                p += 1u64
+            }
+            continue
+        }
+        let prev_is_ident = p > 0u64 && fbx_is_ident_char(raw[p - 1u64])
+        if !prev_is_ident && bytes_starts_with(raw, p, "Geometry:") {
+            let bo = find_open_brace(raw, p + 9u64, total) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "unterminated Geometry block",
+            }
+            let bc = find_matching_brace(raw, bo, total) ?? fail FbxError {
+                kind: "fbx_syntax",
+                msg: "missing closing brace for Geometry block",
+            }
+            if parse_geometry_block(raw, bo, bc, mut vertices, mut indices)? {
+                geom_count += 1u32
+            }
+            p = bc + 1u64
+            continue
+        }
+        p += 1u64
+    }
+
+    if geom_count == 0u32 || vertices.len() == 0u64 {
+        fail FbxError { kind: "fbx_empty", msg: "no valid FBX Geometry mesh blocks found" }
+    }
+    FbxMesh {
+        name: name.clone(),
+        vertices,
+        indices,
+        geometry_count: geom_count,
+    }
+}

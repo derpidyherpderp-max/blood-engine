@@ -10,6 +10,24 @@ Lock {
       path: "pkg/abi"
     }
     LockedDep {
+      name: "color"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:484063e81d436a451d6068e93f7bda269d90cb1a928fab6ea83a7bfb465809d5"
+      path: "pkg/color"
+    }
+    LockedDep {
+      name: "gpu"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:0e9491dc755e3c03694b36e9e23efb6e5827cb254b43209ad15883026c6bedd3"
+      path: "pkg/gpu"
+    }
+    LockedDep {
       name: "graph"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -28,6 +46,16 @@ Lock {
       path: "pkg/image"
     }
     LockedDep {
+      name: "materials"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:cfdde3bb74416163577f69598b1d38bba382f4ca63031235e7472a9a29e6ed5e"
+      path: "pkg/materials"
+      deps: ["noise"]
+    }
+    LockedDep {
       name: "math"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -35,6 +63,43 @@ Lock {
       commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:4cab60c623580f21264a107fb388a3527db9069bb9585cac0d213dde827eb158"
       path: "pkg/math"
+    }
+    LockedDep {
+      name: "motion"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:ae0fdf7f5fab0cb421a4cd6b2d77927ac693fe5537f883c328c778bf04c022db"
+      path: "pkg/motion"
+    }
+    LockedDep {
+      name: "noise"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:db88a68f0aab9caa30a1ded0a3b7663083e93fdb4340a42c2d04935ca2cd36fd"
+      path: "pkg/noise"
+    }
+    LockedDep {
+      name: "shader"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:b229eb7ba8c43795b2a06edfe99d3f5563a24dd908919a096769615b489ea634"
+      path: "pkg/shader"
+      deps: ["color"]
+    }
+    LockedDep {
+      name: "timeline"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:521a72859f8c0c6a2e34522f2773f7e9c30faf2237e9f460e47501d334d6fd28"
+      path: "pkg/timeline"
     }
     LockedDep {
       name: "verify"

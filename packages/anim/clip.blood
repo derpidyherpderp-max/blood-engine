@@ -1,0 +1,286 @@
+/// Keyframe animation clips, shortest-arc quaternion sampling, and built-in biped animations.
+namespace blood_anim
+
+/// Timed vector keyframe for joint translation or scale tracks.
+@derive(Copy)
+pub struct KeyframeVec3 {
+    pub time_s: f32,
+    pub value: math.Vec3,
+}
+
+/// Timed quaternion keyframe for joint rotation tracks.
+@derive(Copy)
+pub struct KeyframeQuat {
+    pub time_s: f32,
+    pub value: math.Quat,
+}
+
+/// Per-joint animation curves targeting `joint_index` inside a `Skeleton`.
+pub struct JointTrack {
+    pub joint_index: u32,
+    pub pos_keys: Vec<KeyframeVec3>,
+    pub rot_keys: Vec<KeyframeQuat>,
+    pub scale_keys: Vec<KeyframeVec3>,
+}
+
+/// Named keyframe animation clip composed of per-joint TRS tracks.
+pub struct AnimationClip {
+    pub name: str,
+    pub duration_s: f32,
+    pub tracks: Vec<JointTrack>,
+}
+
+priv fn wrap_clip_time(time_s: f32, duration_s: f32, looping: bool) -> f32 {
+    if !std.f32.is_finite(time_s) || !std.f32.is_finite(duration_s) || duration_s <= 0.0 {
+        return 0.0
+    }
+    if !looping {
+        return clamp_f32(time_s, 0.0, duration_s)
+    }
+    let ratio = (time_s / duration_s).to_f64()
+    let cycles = std.f64.floor(ratio)
+    let wrapped = (time_s.to_f64() - cycles * duration_s.to_f64()).to_f32()
+    clamp_f32(wrapped, 0.0, duration_s)
+}
+
+priv fn sample_vec3_keys(keys: Vec<KeyframeVec3>, t: f32) -> Option<math.Vec3> {
+    let n = keys.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n == 1u64 || t <= keys[0u64].time_s {
+        return .Some(keys[0u64].value)
+    }
+    if t >= keys[n - 1u64].time_s {
+        return .Some(keys[n - 1u64].value)
+    }
+    for i in 0..(n - 1u64) {
+        let a = keys[i]
+        let b = keys[i + 1u64]
+        if t >= a.time_s && t <= b.time_s {
+            let span = b.time_s - a.time_s
+            let alpha = if span > 1.0e-6 { clamp01((t - a.time_s) / span) } else { 0.0 }
+            return .Some(math.Vec3.lerp(a.value, b.value, alpha))
+        }
+    }
+    .Some(keys[n - 1u64].value)
+}
+
+priv fn sample_quat_keys(keys: Vec<KeyframeQuat>, t: f32) -> Option<math.Quat> {
+    let n = keys.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n == 1u64 || t <= keys[0u64].time_s {
+        return .Some(keys[0u64].value.normalize_or_identity())
+    }
+    if t >= keys[n - 1u64].time_s {
+        return .Some(keys[n - 1u64].value.normalize_or_identity())
+    }
+    for i in 0..(n - 1u64) {
+        let a = keys[i]
+        let b = keys[i + 1u64]
+        if t >= a.time_s && t <= b.time_s {
+            let span = b.time_s - a.time_s
+            let alpha = if span > 1.0e-6 { clamp01((t - a.time_s) / span) } else { 0.0 }
+            return .Some(math.Quat.slerp(a.value, b.value, alpha))
+        }
+    }
+    .Some(keys[n - 1u64].value.normalize_or_identity())
+}
+
+/// Samples `clip` at `time_s` into pre-allocated `out_pose` with zero heap allocations.
+/// Only joints addressed by `clip.tracks` are overwritten, allowing callers to reset to rest pose
+/// first or layer partial-body clips cleanly.
+pub fn sample_clip(clip: AnimationClip, time_s: f32, looping: bool, mut out_pose: JointPose) {
+    let t = wrap_clip_time(time_s, clip.duration_s, looping)
+    let pose_len = min_u64(out_pose.pos.len(), min_u64(out_pose.rot.len(), out_pose.scale.len()))
+    for i in 0..clip.tracks.len() {
+        let tr = clip.tracks[i]
+        let j = tr.joint_index.to_u64()
+        if j >= pose_len {
+            continue
+        }
+        match sample_vec3_keys(tr.pos_keys, t) {
+            .Some(v) => {
+                if v.is_finite() {
+                    out_pose.pos[j] = v
+                }
+            },
+            .None => {},
+        }
+        match sample_quat_keys(tr.rot_keys, t) {
+            .Some(q) => {
+                out_pose.rot[j] = q.normalize_or_identity()
+            },
+            .None => {},
+        }
+        match sample_vec3_keys(tr.scale_keys, t) {
+            .Some(s) => {
+                if s.is_finite() {
+                    out_pose.scale[j] = s
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn make_empty_track(joint_index: u32) -> JointTrack {
+    JointTrack {
+        joint_index,
+        pos_keys: Vec.new(),
+        rot_keys: Vec.new(),
+        scale_keys: Vec.new(),
+    }
+}
+
+/// Builds a looping 2.0s subtle breathing idle animation targeting biped torso, head, and arms.
+pub fn clip_idle_breathe(skel: Skeleton) -> AnimationClip {
+    let tracks: Vec<JointTrack> = Vec.new()
+    match skel.find_joint("hips") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_pos
+            let tr = make_empty_track(idx.to_u32())
+            tr.pos_keys.push(KeyframeVec3 { time_s: 0.0, value: base })
+            tr.pos_keys.push(KeyframeVec3 { time_s: 1.0, value: base.add(math.Vec3.new(0.0, 0.018, 0.0)) })
+            tr.pos_keys.push(KeyframeVec3 { time_s: 2.0, value: base })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("spine") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.0, value: base.mul(math.Quat.from_rotation_x(-0.04)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 2.0, value: base })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("chest") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.0, value: base.mul(math.Quat.from_rotation_x(0.06)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 2.0, value: base })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("head") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.0, value: base.mul(math.Quat.from_rotation_x(-0.03)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 2.0, value: base })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("upper_arm_l") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(1.22)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.0, value: base.mul(math.Quat.from_rotation_z(1.16)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 2.0, value: base.mul(math.Quat.from_rotation_z(1.22)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("upper_arm_r") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(-1.22)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.0, value: base.mul(math.Quat.from_rotation_z(-1.16)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 2.0, value: base.mul(math.Quat.from_rotation_z(-1.22)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    AnimationClip { name: "idle_breathe", duration_s: 2.0, tracks }
+}
+
+/// Builds a looping 1.6s expressive wave clip raising the right arm and swinging forearm/hand.
+pub fn clip_hero_wave(skel: Skeleton) -> AnimationClip {
+    let tracks: Vec<JointTrack> = Vec.new()
+    match skel.find_joint("spine") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(-0.04)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.8, value: base.mul(math.Quat.from_rotation_z(0.05)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.6, value: base.mul(math.Quat.from_rotation_z(-0.04)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("head") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_y(-0.10)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.8, value: base.mul(math.Quat.from_rotation_y(0.10)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.6, value: base.mul(math.Quat.from_rotation_y(-0.10)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("upper_arm_l") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(1.20)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.8, value: base.mul(math.Quat.from_rotation_z(1.12)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.6, value: base.mul(math.Quat.from_rotation_z(1.20)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("upper_arm_r") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(0.55)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.4, value: base.mul(math.Quat.from_rotation_z(0.85)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.8, value: base.mul(math.Quat.from_rotation_z(0.68)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.2, value: base.mul(math.Quat.from_rotation_z(0.85)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.6, value: base.mul(math.Quat.from_rotation_z(0.55)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("lower_arm_r") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(0.35)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.4, value: base.mul(math.Quat.from_rotation_z(1.25)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.8, value: base.mul(math.Quat.from_rotation_z(0.45)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.2, value: base.mul(math.Quat.from_rotation_z(1.25)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.6, value: base.mul(math.Quat.from_rotation_z(0.35)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    match skel.find_joint("hand_r") {
+        .Some(idx) => {
+            let base = skel.joints[idx].rest_rot
+            let tr = make_empty_track(idx.to_u32())
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: base.mul(math.Quat.from_rotation_z(-0.28)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.4, value: base.mul(math.Quat.from_rotation_z(0.38)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 0.8, value: base.mul(math.Quat.from_rotation_z(-0.32)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.2, value: base.mul(math.Quat.from_rotation_z(0.38)) })
+            tr.rot_keys.push(KeyframeQuat { time_s: 1.6, value: base.mul(math.Quat.from_rotation_z(-0.28)) })
+            tracks.push(tr)
+        },
+        .None => {},
+    }
+    AnimationClip { name: "hero_wave", duration_s: 1.6, tracks }
+}

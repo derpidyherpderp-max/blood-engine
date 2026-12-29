@@ -1,9 +1,12 @@
-/// Blood Engine Studio executable entrypoint, native `Gfx` service binding, and CLI modes.
+/// Blood Engine Studio executable entrypoint, native `Gfx` service binding, and M2 CLI modes.
 namespace blood_editor
 
 priv struct CliConfig {
     priv screenshot_path: Option<str>,
     priv frames: i32,
+    priv mode_2d: u8,
+    priv render_path: u8,
+    priv shading_mode: u8,
     priv pick_test: bool,
     priv smoke_test: bool,
     priv show_help: bool,
@@ -34,10 +37,15 @@ priv fn EdgeInput.zero() -> EdgeInput {
 extern service Gfx {
     fn init(title: std.ffi.CStr, width: i32, height: i32) -> i32 = "gfx_init"
     fn upload_mesh(mesh_id: u32, verts: [blood_abi.MeshVertex], indices: [u32]) -> i32 = "gfx_upload_mesh"
+    fn upload_texture(tex_id: u32, width: u32, height: u32, clamp_edge: u32, rgba: [u8]) -> i32 = "gfx_upload_texture"
     fn poll_input(mut out: blood_abi.InputSnapshot) -> () = "gfx_poll_input"
     fn submit_frame(
         cam: blood_abi.CameraFrame,
+        post: blood_abi.PostProcessConfig,
+        lights: [blood_abi.GpuLight],
         instances: [blood_abi.RenderInstance],
+        sprites: [blood_abi.Sprite2DInstance],
+        lights2d: [blood_abi.Light2DInstance],
         hierarchy: [blood_abi.HierarchyItem],
         assets: [blood_abi.AssetEntry],
         logs: [blood_abi.ConsoleEntry],
@@ -78,6 +86,60 @@ priv fn upload_builtin_meshes(mut mesh_tris: [u32]) -> bool needs { Gfx, std.sys
         }
     }
     true
+}
+
+priv fn upload_one_texture(
+    tex_id: u32,
+    width: u32,
+    height: u32,
+    clamp_edge: u32,
+    rgba: [u8],
+) -> bool needs { Gfx, std.sys.Stdio } {
+    let rc = Gfx.upload_texture(tex_id, width, height, clamp_edge, rgba)
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: Gfx.upload_texture($tex_id) failed with code $rc")
+        return false
+    }
+    true
+}
+
+/// Uploads the 4 baked OpenPBR textures (`clamp_edge=0`) and 4 soft 2D textures (`clamp_edge=1`).
+priv fn upload_builtin_textures() -> bool needs { Gfx, std.sys.Stdio } {
+    let pbr_ids: [u32; 4] = [
+        blood_render.TEX_OPENPBR_MARBLE,
+        blood_render.TEX_OPENPBR_BRASS,
+        blood_render.TEX_OPENPBR_TERRAZZO,
+        blood_render.TEX_OPENPBR_OAK,
+    ]
+    for i in 0..4u64 {
+        let tid = pbr_ids[i]
+        let rgba = try {
+            blood_render.gen_openpbr_builtin(tid, 128u32, 101u32 + tid * 37u32)?
+        } catch {
+            blood_render.RenderError { kind: _, msg } => {
+                std.sys.Stdio.eprintln("blood-editor: failed to bake OpenPBR texture $tid: $msg")
+                return false
+            },
+        }
+        if !upload_one_texture(tid, 128u32, 128u32, 0u32, rgba.view_of()) {
+            return false
+        }
+    }
+
+    let hill = blood_render.gen_soft_hill(256u32, 128u32)
+    if !upload_one_texture(blood_render.TEX_SOFT_HILL, 256u32, 128u32, 1u32, hill.view_of()) {
+        return false
+    }
+    let cloud = blood_render.gen_soft_cloud(256u32, 128u32)
+    if !upload_one_texture(blood_render.TEX_SOFT_CLOUD, 256u32, 128u32, 1u32, cloud.view_of()) {
+        return false
+    }
+    let circle = blood_render.gen_soft_circle(128u32)
+    if !upload_one_texture(blood_render.TEX_SOFT_CIRCLE, 128u32, 128u32, 1u32, circle.view_of()) {
+        return false
+    }
+    let glow = blood_render.gen_soft_glow(128u32)
+    upload_one_texture(blood_render.TEX_SOFT_GLOW, 128u32, 128u32, 1u32, glow.view_of())
 }
 
 priv fn handle_hotkeys(
@@ -180,7 +242,7 @@ priv fn step_studio_frame(
 ) needs { Gfx, std.sys.Fs } {
     let allocs_before = std.perf.heap_allocs()
 
-    if interactive {
+    if interactive && bufs.mode_2d == 0u8 {
         update_camera(mut scene, input, raw_dt)
         handle_hotkeys(mut scene, input, mut prev, mut gizmo_mode)
     }
@@ -191,41 +253,70 @@ priv fn step_studio_frame(
             step_showcase_spin(mut scene, timestep.fixed_dt)
             scene.step_play(timestep.fixed_dt)
         }
+    } else if bufs.mode_2d == 0u8 && bufs.seq_playing != 0u8 {
+        bufs.seq_player.step(raw_dt)
+        apply_sequence_to_scene(mut scene, mut bufs)
     }
-
-    extract_render_instances(mut scene, mut bufs.instances)
-    extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
-    bufs.signal_drain.clear()
-    scene.signals.drain_into(mut bufs.signal_drain)
-
-    let draw_calls = bufs.instances.len().to_u32()
-    let tri_count = count_scene_triangles(bufs.instances.view_of(), mesh_tris)
-    let frame_allocs = std.perf.heap_allocs() - allocs_before
 
     let aspect = if input.viewport_w > 0i32 && input.viewport_h > 0i32 {
         input.viewport_w.to_f32() / input.viewport_h.to_f32()
     } else {
         16.0 / 9.0
     }
-    let cam = build_camera_frame(
-        scene.camera_pos,
-        scene.camera_yaw,
-        scene.camera_pitch,
-        aspect,
-        default_sun_dir(),
-    )
-    let ui = sync_scene_to_ui(scene, draw_calls, tri_count, frame_allocs, fps, frame_ms, gizmo_mode)
+
+    let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
+    let torch_pulse = if bufs.seq_values.len() > 2u64 { bufs.seq_values[2u64] } else { 1.0 }
+    populate_showcase_lights(orb_bob, torch_pulse, mut bufs.lights)
+
+    extract_render_instances(mut scene, mut bufs.instances)
+    extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    update_cluster_grid(mut bufs, scene, aspect)
+    bufs.signal_drain.clear()
+    scene.signals.drain_into(mut bufs.signal_drain)
+
+    let cam = if bufs.mode_2d != 0u8 {
+        build_platformer_2d_frame(mut bufs, aspect)
+    } else {
+        bufs.sprites.clear()
+        bufs.lights2d.clear()
+        bufs.camera_brain.step(raw_dt)
+        build_camera_frame(
+            scene.camera_pos,
+            scene.camera_yaw,
+            scene.camera_pitch,
+            aspect,
+            default_sun_dir(),
+        )
+    }
+
+    let post_cfg = build_active_post_config(bufs)
+    let draw_calls = if bufs.mode_2d != 0u8 {
+        bufs.sprites.len().to_u32()
+    } else {
+        bufs.instances.len().to_u32()
+    }
+    let tri_count = if bufs.mode_2d != 0u8 {
+        bufs.sprites.len().to_u32() * 2u32
+    } else {
+        count_scene_triangles(bufs.instances.view_of(), mesh_tris)
+    }
+    let frame_allocs = std.perf.heap_allocs() - allocs_before
+    let ui = sync_scene_to_ui(scene, bufs, draw_calls, tri_count, frame_allocs, fps, frame_ms, gizmo_mode)
 
     Gfx.submit_frame(
         cam,
+        post_cfg,
+        bufs.lights.view_of(),
         bufs.instances.view_of(),
+        bufs.sprites.view_of(),
+        bufs.lights2d.view_of(),
         bufs.hierarchy.view_of(),
         bufs.assets.view_of(),
         bufs.logs.view_of(),
         mut ui,
     )
 
-    let io_action = apply_ui_to_scene(mut scene, ui, mut gizmo_mode)
+    let io_action = apply_ui_to_scene(mut scene, mut bufs, ui, mut gizmo_mode)
     handle_io_action(io_action, mut scene, mut bufs.logs)
 }
 
@@ -272,10 +363,10 @@ priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_headless_screenshot(out_path: str, frames: i32) -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
+priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
     let width: i32 = 1280i32
     let height: i32 = 720i32
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M1", width, height)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M2", width, height)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -286,15 +377,23 @@ priv fn run_headless_screenshot(out_path: str, frames: i32) -> u8 needs { Gfx, s
     if !upload_builtin_meshes(mut mesh_tris) {
         return 1u8
     }
+    if !upload_builtin_textures() {
+        return 1u8
+    }
 
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
+    bufs.mode_2d = cfg.mode_2d
+    bufs.render_path = cfg.render_path
+    bufs.shading_mode = cfg.shading_mode
+    apply_sequence_to_scene(mut scene, mut bufs)
+
     let timestep = blood_scene.FixedTimestep.new()
     let input = default_input()
     let prev = EdgeInput.zero()
     let gizmo_mode = GIZMO_MOVE
 
-    let frame_count = if frames > 0i32 { frames.to_u64() } else { 3u64 }
+    let frame_count = if cfg.frames > 0i32 { cfg.frames.to_u64() } else { 3u64 }
     for _ in 0..frame_count {
         Gfx.poll_input(mut input)
         step_studio_frame(
@@ -324,9 +423,10 @@ priv fn run_headless_screenshot(out_path: str, frames: i32) -> u8 needs { Gfx, s
     if !write_png_screenshot(out_path, width, height, move pixels) {
         return 1u8
     }
-    let dc = bufs.instances.len()
+    let dc = if bufs.mode_2d != 0u8 { bufs.sprites.len() } else { bufs.instances.len() }
     let ent = scene.world.alive_count()
-    write_stdout_line("SCREENSHOT_OK path=$out_path entities=$ent instances=$dc frames=$frame_count")
+    let mode_lbl = if bufs.mode_2d != 0u8 { "2d" } else { "3d" }
+    write_stdout_line("SCREENSHOT_OK path=$out_path mode=$mode_lbl entities=$ent draws=$dc frames=$frame_count")
     0u8
 }
 
@@ -342,6 +442,9 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 
     let mesh_tris: [u32; 7] = [0u32; 7]
     if !upload_builtin_meshes(mut mesh_tris) {
+        return 1u8
+    }
+    if !upload_builtin_textures() {
         return 1u8
     }
 
@@ -383,8 +486,8 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-priv fn run_interactive() -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M1", 1280i32, 720i32)
+priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M2", 1280i32, 720i32)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -395,9 +498,16 @@ priv fn run_interactive() -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.
     if !upload_builtin_meshes(mut mesh_tris) {
         return 1u8
     }
+    if !upload_builtin_textures() {
+        return 1u8
+    }
 
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
+    bufs.mode_2d = cfg.mode_2d
+    bufs.render_path = cfg.render_path
+    bufs.shading_mode = cfg.shading_mode
+
     let assets_srv = blood_assets.AssetServer.new()
     try {
         let _scanned = assets_srv.scan(".")?
@@ -441,23 +551,109 @@ priv fn run_interactive() -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.
     0u8
 }
 
+priv fn verify_anim_smoke() -> bool {
+    let skel = blood_anim.Skeleton.stylized_biped()
+    if skel.joint_count() != 12u64 {
+        return false
+    }
+    let pose = blood_anim.rest_pose(skel)
+    let wave = blood_anim.clip_hero_wave(skel)
+    blood_anim.sample_clip(wave, 0.4, true, mut pose)
+    let palette = blood_anim.make_matrix_buffer(skel.joint_count())
+    blood_anim.compute_skinning_palette(skel, pose, mut palette)
+    for i in 0..skel.joint_count() {
+        if !palette[i].is_finite() {
+            return false
+        }
+    }
+
+    let ik = blood_anim.solve_two_bone_ik(
+        math.Vec3.new(0.0, 0.0, 0.0),
+        math.Vec3.new(1.0, 0.0, 0.0),
+        math.Vec3.new(2.0, 0.0, 0.0),
+        math.Vec3.new(1.2, 0.4, 0.3),
+        math.Vec3.new(0.5, 1.0, 0.0),
+        1.0,
+    )
+    if !ik.reachable || ik.end_pos.distance(math.Vec3.new(1.2, 0.4, 0.3)) > 0.005 {
+        return false
+    }
+
+    let fbx_src = "; FBX 7.4.0\nObjects: {\n\tGeometry: 1, \"Geometry::Quad\", \"Mesh\" {\n\t\tVertices: *12 {\n\t\t\ta: 0,0,0, 1,0,0, 1,1,0, 0,1,0\n\t\t}\n\t\tPolygonVertexIndex: *4 {\n\t\t\ta: 0,1,2,-4\n\t\t}\n\t}\n}\n"
+    try {
+        let fbx = blood_anim.load_ascii_fbx_str("smoke_quad", fbx_src)?
+        fbx.indices.len() == 6u64 && fbx.vertices.len() == 6u64
+    } catch {
+        blood_anim.FbxError { kind: _, msg: _ } => false,
+    }
+}
+
+priv fn verify_render_smoke() -> bool {
+    if blood_render.openpbr_preset_count() != 20u32 {
+        return false
+    }
+    let slug = match blood_render.openpbr_preset_name(0u32) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let spec_ok = match blood_render.openpbr_preset_spec(slug) {
+        .Some(sp) => sp.is_physical(),
+        .None => false,
+    }
+    if !spec_ok {
+        return false
+    }
+    let mg = blood_render.build_material_preset(.BrushedGold)
+    let mat_ok = try {
+        let hlsl = blood_render.compile_hlsl(mg)?
+        let wgsl = blood_render.compile_wgsl(mg)?
+        hlsl.contains("blood_mat_eval") && wgsl.contains("fn shade(")
+    } catch {
+        blood_render.RenderError { kind: _, msg: _ } => false,
+    }
+    if !mat_ok {
+        return false
+    }
+    try {
+        let rg = blood_render.build_deferred_pbr_graph(1280u32, 720u32)?
+        let order = rg.compile()?
+        order.len() > 0u64
+    } catch {
+        blood_render.RenderError { kind: _, msg: _ } => false,
+    }
+}
+
 priv fn run_smoke_test() -> bool {
     let scene = create_showcase_scene()
     if scene.world.alive_count() != 7u64 {
         return false
     }
     let bufs = EditorBuffers.new()
+    apply_sequence_to_scene(mut scene, mut bufs)
+    populate_showcase_lights(0.0, 1.0, mut bufs.lights)
     extract_render_instances(mut scene, mut bufs.instances)
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
     if bufs.instances.len() != 7u64 || bufs.hierarchy.len() != 7u64 {
+        return false
+    }
+    if bufs.lights.len() != SHOWCASE_LIGHT_COUNT || bufs.cluster_grid.total_assignments() == 0u64 {
         return false
     }
 
     let before_allocs = std.perf.heap_allocs()
+    populate_showcase_lights(0.1, 1.0, mut bufs.lights)
     extract_render_instances(mut scene, mut bufs.instances)
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
     let warm_allocs = std.perf.heap_allocs() - before_allocs
     if warm_allocs != 0u64 {
+        return false
+    }
+
+    let _cam2d = build_platformer_2d_frame(mut bufs, 16.0 / 9.0)
+    let colliders = bufs.tilemap.bake_collider_rects(PLATFORMER_ORIGIN_X, PLATFORMER_ORIGIN_Y)
+    if bufs.sprites.len() < 40u64 || bufs.lights2d.len() != 4u64 || colliders.len() == 0u64 {
         return false
     }
 
@@ -467,17 +663,24 @@ priv fn run_smoke_test() -> bool {
         scene.step_play(blood_scene.DEFAULT_FIXED_DT)
     }
     scene.exit_play()
-    scene.world.alive_count() == 7u64 && scene.world.hierarchy_is_valid()
+    if scene.world.alive_count() != 7u64 || !scene.world.hierarchy_is_valid() {
+        return false
+    }
+
+    verify_anim_smoke() && verify_render_smoke()
 }
 
-priv fn cli_error(msg: str) -> CliConfig {
+priv fn cli_error(move msg: str) -> CliConfig {
     CliConfig {
         screenshot_path: .None,
         frames: 3i32,
+        mode_2d: 0u8,
+        render_path: RENDER_PATH_FORWARD_PLUS,
+        shading_mode: SHADING_LIT,
         pick_test: false,
         smoke_test: false,
         show_help: false,
-        error_msg: .Some(msg.clone()),
+        error_msg: .Some(msg),
     }
 }
 
@@ -485,6 +688,9 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
     let cfg = CliConfig {
         screenshot_path: .None,
         frames: 3i32,
+        mode_2d: 0u8,
+        render_path: RENDER_PATH_FORWARD_PLUS,
+        shading_mode: SHADING_LIT,
         pick_test: false,
         smoke_test: false,
         show_help: false,
@@ -519,6 +725,49 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
                 return cli_error("--frames must be between 1 and 10000")
             }
             cfg.frames = parsed.to_i32()
+        } else if arg == "--mode" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing mode after --mode (expected 3d|2d)")
+            }
+            let raw = args[i]
+            if raw == "3d" {
+                cfg.mode_2d = 0u8
+            } else if raw == "2d" {
+                cfg.mode_2d = 1u8
+            } else {
+                return cli_error("invalid --mode value '$raw' (expected 3d|2d)")
+            }
+        } else if arg == "--render-path" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing value after --render-path (expected forward|deferred)")
+            }
+            let raw = args[i]
+            if raw == "forward" {
+                cfg.render_path = RENDER_PATH_FORWARD_PLUS
+            } else if raw == "deferred" {
+                cfg.render_path = RENDER_PATH_DEFERRED
+            } else {
+                return cli_error("invalid --render-path value '$raw' (expected forward|deferred)")
+            }
+        } else if arg == "--shading" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing value after --shading (expected lit|normals|wireframe|clusters)")
+            }
+            let raw = args[i]
+            if raw == "lit" {
+                cfg.shading_mode = SHADING_LIT
+            } else if raw == "normals" {
+                cfg.shading_mode = SHADING_NORMALS
+            } else if raw == "wireframe" {
+                cfg.shading_mode = SHADING_WIREFRAME
+            } else if raw == "clusters" {
+                cfg.shading_mode = SHADING_CLUSTERS
+            } else {
+                return cli_error("invalid --shading value '$raw' (expected lit|normals|wireframe|clusters)")
+            }
         } else if arg == "--pick-test" {
             cfg.pick_test = true
         } else if arg == "--smoke-test" {
@@ -541,7 +790,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {
@@ -556,9 +805,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         if cfg.pick_test {
             run_pick_test()
         } else if cfg.screenshot_path is .Some(out_path) {
-            run_headless_screenshot(out_path, cfg.frames)
+            run_headless_screenshot(cfg, out_path)
         } else {
-            run_interactive()
+            run_interactive(cfg)
         }
     }
 }

@@ -10,12 +10,16 @@
 #include <unordered_map>
 #include <vector>
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly.
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 12 M2 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
-static_assert(sizeof(RenderInstance) == 96 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
+static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
+static_assert(sizeof(GpuLight) == 48 && alignof(GpuLight) == 4, "GpuLight ABI mismatch");
+static_assert(sizeof(PostProcessConfig) == 48 && alignof(PostProcessConfig) == 4, "PostProcessConfig ABI mismatch");
+static_assert(sizeof(Sprite2DInstance) == 64 && alignof(Sprite2DInstance) == 4, "Sprite2DInstance ABI mismatch");
+static_assert(sizeof(Light2DInstance) == 36 && alignof(Light2DInstance) == 4, "Light2DInstance ABI mismatch");
 static_assert(sizeof(InputSnapshot) == 60 && alignof(InputSnapshot) == 4, "InputSnapshot ABI mismatch");
-static_assert(sizeof(EditorUiState) == 112 && alignof(EditorUiState) == 8, "EditorUiState ABI mismatch");
+static_assert(sizeof(EditorUiState) == 144 && alignof(EditorUiState) == 8, "EditorUiState ABI mismatch");
 static_assert(sizeof(HierarchyItem) == 48 && alignof(HierarchyItem) == 4, "HierarchyItem ABI mismatch");
 static_assert(sizeof(AssetEntry) == 80 && alignof(AssetEntry) == 4, "AssetEntry ABI mismatch");
 static_assert(sizeof(ConsoleEntry) == 132 && alignof(ConsoleEntry) == 1, "ConsoleEntry ABI mismatch");
@@ -23,8 +27,21 @@ static_assert(sizeof(ConsoleEntry) == 132 && alignof(ConsoleEntry) == 1, "Consol
 namespace {
 
 constexpr uint32_t kMaxInstances = 8192u;
+constexpr uint32_t kMaxLights = 64u;
+constexpr uint32_t kMaxSprites = 4096u;
+constexpr uint32_t kMaxLights2D = 64u;
 constexpr uint32_t kNoEntityId = 0xFFFFFFFFu;
 constexpr float kPi = 3.14159265358979323846f;
+
+constexpr uint32_t kPostFlagCsm = 1u;
+constexpr uint32_t kPostFlagIbl = 2u;
+constexpr uint32_t kPostFlagSsao = 4u;
+constexpr uint32_t kPostFlagBloom = 8u;
+constexpr uint32_t kPostFlagMode2D = 16u;
+
+constexpr uint32_t kClusterX = 16u;
+constexpr uint32_t kClusterY = 9u;
+constexpr uint32_t kClusterZ = 24u;
 
 struct Vec3 {
     float x;
@@ -73,6 +90,13 @@ inline float Clamp01(float v) {
     return std::clamp(v, 0.0f, 1.0f);
 }
 
+inline float Smoothstep(float edge0, float edge1, float x) {
+    const float denom = edge1 - edge0;
+    if (std::fabs(denom) <= 1e-8f) return (x >= edge1) ? 1.0f : 0.0f;
+    const float t = Clamp01((x - edge0) / denom);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 inline Vec3 Reflect(const Vec3& i, const Vec3& n) {
     const float d = 2.0f * Dot(n, i);
     return Vec3{i.x - n.x * d, i.y - n.y * d, i.z - n.z * d};
@@ -101,27 +125,74 @@ struct GpuMesh {
     std::vector<uint32_t> indices;
 };
 
+struct GpuTexture {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    bool clamp_edge = false;
+    std::vector<uint8_t> rgba;
+};
+
+struct GBufferPixel {
+    Vec3 albedo;
+    float metallic;
+    Vec3 world_n;
+    float roughness;
+    Vec3 world_pos;
+    float emissive;
+    float wire_alpha;
+    uint32_t entity_id;
+    uint8_t is_selected;
+    uint8_t pad0;
+    uint8_t pad1;
+    uint8_t pad2;
+};
+
 struct MaterialParams {
     Vec3 albedo;
     float metallic;
     float roughness;
     float emissive;
     uint32_t entity_id;
+    uint32_t tex_id;
     bool is_selected;
+    const GpuTexture* texture;
 };
 
-struct LightParams {
+struct LightEnv {
     Vec3 eye;
     Vec3 sun_dir;
     Vec3 sun_color;
+    float near_z;
+    bool enable_ibl;
+    bool enable_csm;
+    const GpuLight* lights;
+    size_t light_count;
 };
 
 int32_t g_width = 0;
 int32_t g_height = 0;
+int32_t g_bloom_w = 0;
+int32_t g_bloom_h = 0;
+
 std::vector<uint8_t> g_framebuffer;
 std::vector<float> g_depth_buf;
+std::vector<float> g_view_dist_buf;
 std::vector<uint32_t> g_pick_buf;
+std::vector<Vec3> g_hdr_buf;
+std::vector<Vec3> g_bloom_a;
+std::vector<Vec3> g_bloom_b;
+std::vector<GBufferPixel> g_gbuf;
+std::vector<uint8_t> g_gbuf_valid;
+std::vector<size_t> g_sprite_order;
+
 std::unordered_map<uint32_t, GpuMesh> g_meshes;
+std::unordered_map<uint32_t, GpuTexture> g_textures;
+
+float SrgbToLinear(float c) {
+    const float x = Clamp01(c);
+    if (x <= 0.04045f) return x / 12.92f;
+    return std::pow((x + 0.055f) / 1.055f, 2.4f);
+}
 
 uint8_t LinearToSrgbU8(float c) {
     const float clamped = Clamp01(c);
@@ -129,6 +200,10 @@ uint8_t LinearToSrgbU8(float c) {
         ? (clamped * 12.92f)
         : (1.055f * std::pow(clamped, 1.0f / 2.4f) - 0.055f);
     return static_cast<uint8_t>(Clamp01(srgb) * 255.0f + 0.5f);
+}
+
+uint8_t FloatToU8(float c) {
+    return static_cast<uint8_t>(Clamp01(c) * 255.0f + 0.5f);
 }
 
 Vec3 AcesFilmic(const Vec3& x) {
@@ -139,6 +214,60 @@ Vec3 AcesFilmic(const Vec3& x) {
         return Clamp01(num / std::max(den, 1e-6f));
     };
     return Vec3{tone(x.x), tone(x.y), tone(x.z)};
+}
+
+void SampleTextureBilinear(const GpuTexture& tex, float u, float v,
+                           float& out_r, float& out_g, float& out_b, float& out_a) {
+    const int32_t w = static_cast<int32_t>(tex.width);
+    const int32_t h = static_cast<int32_t>(tex.height);
+    if (w <= 0 || h <= 0 || tex.rgba.empty()) {
+        out_r = 1.0f; out_g = 1.0f; out_b = 1.0f; out_a = 1.0f;
+        return;
+    }
+
+    int32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    float tx = 0.0f, ty = 0.0f;
+
+    if (tex.clamp_edge) {
+        const float cu = Clamp01(u);
+        const float cv = Clamp01(v);
+        const float fx = cu * static_cast<float>(std::max(w - 1, 0));
+        const float fy = cv * static_cast<float>(std::max(h - 1, 0));
+        x0 = std::clamp(static_cast<int32_t>(std::floor(fx)), 0, w - 1);
+        y0 = std::clamp(static_cast<int32_t>(std::floor(fy)), 0, h - 1);
+        x1 = std::min(x0 + 1, w - 1);
+        y1 = std::min(y0 + 1, h - 1);
+        tx = fx - static_cast<float>(x0);
+        ty = fy - static_cast<float>(y0);
+    } else {
+        const float ru = u - std::floor(u);
+        const float rv = v - std::floor(v);
+        const float fx = ru * static_cast<float>(w) - 0.5f;
+        const float fy = rv * static_cast<float>(h) - 0.5f;
+        const int32_t ix0 = static_cast<int32_t>(std::floor(fx));
+        const int32_t iy0 = static_cast<int32_t>(std::floor(fy));
+        tx = fx - static_cast<float>(ix0);
+        ty = fy - static_cast<float>(iy0);
+        x0 = ((ix0 % w) + w) % w;
+        y0 = ((iy0 % h) + h) % h;
+        x1 = (x0 + 1) % w;
+        y1 = (y0 + 1) % h;
+    }
+
+    auto fetch = [&](int32_t px, int32_t py, int ch) -> float {
+        const size_t base = (static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px)) * 4u;
+        return static_cast<float>(tex.rgba[base + static_cast<size_t>(ch)]) * (1.0f / 255.0f);
+    };
+
+    const float w00 = (1.0f - tx) * (1.0f - ty);
+    const float w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty;
+    const float w11 = tx * ty;
+
+    out_r = fetch(x0, y0, 0) * w00 + fetch(x1, y0, 0) * w10 + fetch(x0, y1, 0) * w01 + fetch(x1, y1, 0) * w11;
+    out_g = fetch(x0, y0, 1) * w00 + fetch(x1, y0, 1) * w10 + fetch(x0, y1, 1) * w01 + fetch(x1, y1, 1) * w11;
+    out_b = fetch(x0, y0, 2) * w00 + fetch(x1, y0, 2) * w10 + fetch(x0, y1, 2) * w01 + fetch(x1, y1, 2) * w11;
+    out_a = fetch(x0, y0, 3) * w00 + fetch(x1, y0, 3) * w10 + fetch(x0, y1, 3) * w01 + fetch(x1, y1, 3) * w11;
 }
 
 Vec3 TransformPoint(const RenderInstance& inst, float px, float py, float pz) {
@@ -154,7 +283,6 @@ Mat3 ComputeNormalMatrix(const RenderInstance& inst) {
     const Vec3 c1{inst.model_c1[0], inst.model_c1[1], inst.model_c1[2]};
     const Vec3 c2{inst.model_c2[0], inst.model_c2[1], inst.model_c2[2]};
     // Cofactor matrix of upper 3x3 = det(M) * inverse-transpose(M).
-    // Works for rotations and positive non-uniform scales; normalize handles det scale.
     const Vec3 cof0 = Cross(c1, c2);
     const Vec3 cof1 = Cross(c2, c0);
     const Vec3 cof2 = Cross(c0, c1);
@@ -204,8 +332,8 @@ ClipVertex LerpClipVertex(const ClipVertex& a, const ClipVertex& b, float t) {
 }
 
 // Clips polygon against [0, 1] DX12/WebGPU clip-space depth planes:
-// mode 0: z >= 0 (far plane in reverse-Z, near plane in forward-Z)
-// mode 1: w - z >= 0 (near plane in reverse-Z, far plane in forward-Z)
+// mode 0: z >= 0 (far plane in reverse-Z)
+// mode 1: w - z >= 0 (near plane in reverse-Z)
 // mode 2: w >= 1e-4 (behind-camera guard)
 int ClipPolygonPlane(const ClipVertex* in_verts, int in_count, ClipVertex* out_verts, int mode) {
     if (in_count == 0) return 0;
@@ -250,10 +378,10 @@ float EdgeFunction(float ax, float ay, float bx, float by, float px, float py) {
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
-void ClearBuffers() {
-    const Vec3 zenith{0.022f, 0.028f, 0.048f};
-    const Vec3 horizon{0.088f, 0.108f, 0.158f};
-    const Vec3 nadir{0.030f, 0.034f, 0.050f};
+void ClearBuffers3D(uint32_t shading_mode) {
+    const Vec3 zenith{0.020f, 0.026f, 0.046f};
+    const Vec3 horizon{0.078f, 0.098f, 0.148f};
+    const Vec3 nadir{0.026f, 0.030f, 0.046f};
 
     const float inv_h = (g_height > 1) ? (1.0f / static_cast<float>(g_height - 1)) : 1.0f;
     for (int32_t y = 0; y < g_height; ++y) {
@@ -266,21 +394,56 @@ void ClearBuffers() {
             const float t = std::pow(Clamp01((v - 0.62f) / 0.38f), 0.90f);
             sky = Lerp(horizon, nadir, t);
         }
-        const uint8_t r = LinearToSrgbU8(sky.x);
-        const uint8_t g = LinearToSrgbU8(sky.y);
-        const uint8_t b = LinearToSrgbU8(sky.z);
-        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(g_width) * 4u;
+        const bool is_cluster_h = (shading_mode == 3u) &&
+            (((y * static_cast<int32_t>(kClusterY)) % std::max(g_height, 1)) < static_cast<int32_t>(kClusterY));
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(g_width);
         for (int32_t x = 0; x < g_width; ++x) {
-            const size_t base = row + static_cast<size_t>(x) * 4u;
-            g_framebuffer[base + 0] = r;
-            g_framebuffer[base + 1] = g;
-            g_framebuffer[base + 2] = b;
-            g_framebuffer[base + 3] = 255u;
+            Vec3 c = sky;
+            if (shading_mode == 3u) {
+                const bool is_cluster_v =
+                    (((x * static_cast<int32_t>(kClusterX)) % std::max(g_width, 1)) < static_cast<int32_t>(kClusterX));
+                if (is_cluster_h || is_cluster_v) {
+                    c = Lerp(c, Vec3{0.18f, 0.24f, 0.36f}, 0.45f);
+                }
+            }
+            g_hdr_buf[row + static_cast<size_t>(x)] = c;
         }
     }
 
     // Reverse-Z clears depth to 0.0 (far plane) and pick IDs to 0xFFFFFFFF (miss).
     std::fill(g_depth_buf.begin(), g_depth_buf.end(), 0.0f);
+    std::fill(g_view_dist_buf.begin(), g_view_dist_buf.end(), 1e6f);
+    std::fill(g_pick_buf.begin(), g_pick_buf.end(), kNoEntityId);
+    std::fill(g_gbuf_valid.begin(), g_gbuf_valid.end(), static_cast<uint8_t>(0u));
+}
+
+void ClearBuffers2D(float fog_r, float fog_g, float fog_b) {
+    Vec3 base_sky{fog_r, fog_g, fog_b};
+    const float sum = fog_r + fog_g + fog_b;
+    if (sum <= 0.05f || !std::isfinite(sum)) {
+        base_sky = Vec3{0.42f, 0.70f, 0.96f};
+    } else {
+        base_sky = Vec3{Clamp01(fog_r), Clamp01(fog_g), Clamp01(fog_b)};
+    }
+    const Vec3 top_sky{
+        Clamp01(base_sky.x * 0.78f),
+        Clamp01(base_sky.y * 0.88f),
+        Clamp01(base_sky.z * 1.02f),
+    };
+    const Vec3 bot_sky = Lerp(base_sky, Vec3{0.82f, 0.93f, 1.00f}, 0.38f);
+    const float inv_h = (g_height > 1) ? (1.0f / static_cast<float>(g_height - 1)) : 1.0f;
+
+    for (int32_t y = 0; y < g_height; ++y) {
+        const float t = static_cast<float>(y) * inv_h;
+        const Vec3 sky = Lerp(top_sky, bot_sky, std::pow(t, 0.95f));
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(g_width);
+        for (int32_t x = 0; x < g_width; ++x) {
+            g_hdr_buf[row + static_cast<size_t>(x)] = sky;
+        }
+    }
+
+    std::fill(g_depth_buf.begin(), g_depth_buf.end(), 0.0f);
+    std::fill(g_view_dist_buf.begin(), g_view_dist_buf.end(), 1e6f);
     std::fill(g_pick_buf.begin(), g_pick_buf.end(), kNoEntityId);
 }
 
@@ -353,7 +516,6 @@ Vec3 EvalStudioEnv(const Vec3& r, float roughness) {
         ? Lerp(horizon_col, zenith_col, Clamp01(r.y))
         : Lerp(horizon_col, ground_col, Clamp01(-r.y * 1.4f));
 
-    // Soft overhead studio softbox + opposite rim panel for convincing metallic highlights.
     const Vec3 box1_dir = Normalize(Vec3{0.42f, 0.84f, 0.34f});
     const Vec3 box2_dir = Normalize(Vec3{-0.70f, 0.45f, -0.55f});
     const float gloss = Clamp01(1.0f - roughness);
@@ -368,55 +530,187 @@ Vec3 EvalStudioEnv(const Vec3& r, float roughness) {
     return Lerp(env, blurry_avg, roughness * roughness * 0.85f);
 }
 
-Vec3 ShadePbr(const Vec3& world_pos, const Vec3& world_n, const MaterialParams& mat, const LightParams& light) {
-    const Vec3 v = Normalize(light.eye - world_pos, Vec3{0.0f, 0.0f, 1.0f});
+Vec3 ClusterHeatColor(uint32_t count) {
+    // Vivid pastel heat palette for crisp 16x9x24 cluster visualization.
+    static const std::array<Vec3, 7> kPalette = {{
+        Vec3{0.18f, 0.28f, 0.56f}, // 0 lights: slate indigo
+        Vec3{0.22f, 0.62f, 0.86f}, // 1 light: sky cyan
+        Vec3{0.28f, 0.82f, 0.62f}, // 2 lights: mint emerald
+        Vec3{0.76f, 0.90f, 0.36f}, // 3 lights: pastel lime
+        Vec3{0.98f, 0.78f, 0.30f}, // 4 lights: warm amber
+        Vec3{0.98f, 0.46f, 0.34f}, // 5 lights: coral
+        Vec3{0.92f, 0.30f, 0.74f}, // 6+ lights: bright magenta
+    }};
+    const size_t idx = std::min<size_t>(count, kPalette.size() - 1u);
+    return kPalette[idx];
+}
+
+Vec3 ShadePbrLinear(const Vec3& world_pos, const Vec3& world_n, const Vec3& albedo,
+                    float metallic_in, float roughness_in, float emissive,
+                    bool is_selected, const LightEnv& env,
+                    uint32_t shading_mode, int32_t px, int32_t py, float wire_alpha) {
+    const Vec3 v = Normalize(env.eye - world_pos, Vec3{0.0f, 0.0f, 1.0f});
     Vec3 n = Normalize(world_n);
     if (Dot(n, v) < 0.0f) {
         n = n * -1.0f;
     }
 
-    const float roughness = std::clamp(mat.roughness, 0.045f, 1.0f);
-    const float metallic = Clamp01(mat.metallic);
-    const Vec3 f0 = Lerp(Vec3{0.04f, 0.04f, 0.04f}, mat.albedo, metallic);
+    if (shading_mode == 1u) {
+        // Normals view: map world-space [-1, 1] -> [0, 1].
+        return Vec3{n.x * 0.5f + 0.5f, n.y * 0.5f + 0.5f, n.z * 0.5f + 0.5f};
+    }
 
-    Vec3 color = EvalDirectLight(n, v, light.sun_dir, light.sun_color, mat.albedo, metallic, roughness, f0);
+    if (shading_mode == 2u) {
+        // Wireframe view: dark-slate shaded fill + crisp edge highlight.
+        const float ndl = std::max(Dot(n, env.sun_dir), 0.15f);
+        const Vec3 base = albedo * (0.14f + 0.16f * ndl);
+        const Vec3 edge_col = is_selected ? Vec3{1.0f, 0.78f, 0.22f} : Vec3{0.24f, 0.90f, 1.0f};
+        return Lerp(base, edge_col, Clamp01(wire_alpha));
+    }
 
-    // Cool opposite studio fill light so shadowed curvature reads cleanly.
+    if (shading_mode == 3u) {
+        // 16x9x24 tile/depth cluster heat visualization modulated by nearby light count.
+        const uint32_t tile_x = std::min<uint32_t>(
+            static_cast<uint32_t>(std::max(px, 0) * static_cast<int32_t>(kClusterX) / std::max(g_width, 1)),
+            kClusterX - 1u);
+        const uint32_t tile_y = std::min<uint32_t>(
+            static_cast<uint32_t>(std::max(py, 0) * static_cast<int32_t>(kClusterY) / std::max(g_height, 1)),
+            kClusterY - 1u);
+        const float dist = std::max(std::sqrt(LengthSq(world_pos - env.eye)), 0.05f);
+        const float near_z = std::max(env.near_z, 0.05f);
+        const float far_z = 60.0f;
+        const float log_t = Clamp01(std::log(std::max(dist / near_z, 1.0f)) / std::log(far_z / near_z));
+        const uint32_t slice_z = std::min<uint32_t>(static_cast<uint32_t>(log_t * static_cast<float>(kClusterZ)), kClusterZ - 1u);
+
+        uint32_t local_lights = 0u;
+        if (env.lights) {
+            const size_t n_lights = std::min<size_t>(env.light_count, kMaxLights);
+            for (size_t i = 0; i < n_lights; ++i) {
+                const GpuLight& gl = env.lights[i];
+                if (gl.intensity <= 0.0f) continue;
+                if (gl.kind == 0u) {
+                    local_lights++;
+                } else {
+                    const Vec3 lp{gl.px, gl.py, gl.pz};
+                    const float ldist = std::sqrt(LengthSq(lp - world_pos));
+                    if (ldist <= std::max(gl.range, 0.1f) * 1.15f) {
+                        local_lights++;
+                    }
+                }
+            }
+        }
+
+        const Vec3 heat = ClusterHeatColor(local_lights);
+        const float checker = (((tile_x + tile_y + slice_z) & 1u) != 0u) ? 1.06f : 0.88f;
+        const float depth_tint = 0.72f + 0.36f * (1.0f - static_cast<float>(slice_z) / static_cast<float>(kClusterZ));
+        const float ndl = 0.55f + 0.45f * std::max(Dot(n, env.sun_dir), 0.0f);
+        Vec3 c = heat * (checker * depth_tint * ndl);
+
+        // Crisp 16x9 tile border lines so clusters read unmistakably.
+        const int32_t next_tx = (std::max(px, 0) + 1) * static_cast<int32_t>(kClusterX) / std::max(g_width, 1);
+        const int32_t next_ty = (std::max(py, 0) + 1) * static_cast<int32_t>(kClusterY) / std::max(g_height, 1);
+        if (static_cast<uint32_t>(next_tx) != tile_x || static_cast<uint32_t>(next_ty) != tile_y) {
+            c = Lerp(c, Vec3{0.96f, 0.98f, 1.0f}, 0.55f);
+        }
+        if (is_selected) {
+            const float ndotv = std::max(Dot(n, v), 1e-4f);
+            const float rim = std::pow(Clamp01(1.0f - ndotv), 2.2f);
+            c = c + Vec3{1.0f, 0.72f, 0.16f} * (rim * 0.65f);
+        }
+        return c;
+    }
+
+    // Lit Cook-Torrance GGX multi-light PBR (returns linear HDR).
+    const float roughness = std::clamp(roughness_in, 0.045f, 1.0f);
+    const float metallic = Clamp01(metallic_in);
+    const Vec3 f0 = Lerp(Vec3{0.04f, 0.04f, 0.04f}, albedo, metallic);
+
+    Vec3 color = EvalDirectLight(n, v, env.sun_dir, env.sun_color, albedo, metallic, roughness, f0);
+
+    // Subtle cool studio fill light so shadowed curvature stays readable.
     const Vec3 fill_dir = Normalize(Vec3{-0.65f, 0.38f, -0.58f});
-    const Vec3 fill_col = Vec3{0.42f, 0.56f, 0.88f};
-    color = color + EvalDirectLight(n, v, fill_dir, fill_col, mat.albedo, metallic, roughness, f0);
+    const Vec3 fill_col = Vec3{0.34f, 0.46f, 0.74f};
+    color = color + EvalDirectLight(n, v, fill_dir, fill_col, albedo, metallic, roughness, f0);
+
+    // Dynamic GpuLight[] loop (up to 64 lights: 0=Dir, 1=Point, 2=Spot).
+    if (env.lights) {
+        const size_t n_lights = std::min<size_t>(env.light_count, kMaxLights);
+        for (size_t i = 0; i < n_lights; ++i) {
+            const GpuLight& gl = env.lights[i];
+            if (gl.intensity <= 0.0f) continue;
+            const Vec3 lcol = Vec3{std::max(gl.r, 0.0f), std::max(gl.g, 0.0f), std::max(gl.b, 0.0f)} * gl.intensity;
+
+            if (gl.kind == 0u) {
+                const Vec3 ldir = Normalize(Vec3{gl.dx, gl.dy, gl.dz}, Vec3{0.0f, 1.0f, 0.0f});
+                color = color + EvalDirectLight(n, v, ldir, lcol, albedo, metallic, roughness, f0);
+            } else if (gl.kind == 1u) {
+                const Vec3 to_l = Vec3{gl.px, gl.py, gl.pz} - world_pos;
+                const float dist_sq = LengthSq(to_l);
+                const float range = std::max(gl.range, 0.05f);
+                if (dist_sq >= range * range) continue;
+                const float dist = std::sqrt(dist_sq);
+                const float ratio = dist / range;
+                const float r2 = ratio * ratio;
+                const float win = Clamp01(1.0f - r2 * r2);
+                const float att = (win * win) / (1.0f + dist_sq * 0.35f);
+                const Vec3 ldir = (dist > 1e-5f) ? (to_l / dist) : Vec3{0.0f, 1.0f, 0.0f};
+                color = color + EvalDirectLight(n, v, ldir, lcol * att, albedo, metallic, roughness, f0);
+            } else if (gl.kind == 2u) {
+                const Vec3 to_l = Vec3{gl.px, gl.py, gl.pz} - world_pos;
+                const float dist_sq = LengthSq(to_l);
+                const float range = std::max(gl.range, 0.05f);
+                if (dist_sq >= range * range) continue;
+                const float dist = std::sqrt(dist_sq);
+                const Vec3 ldir = (dist > 1e-5f) ? (to_l / dist) : Vec3{0.0f, 1.0f, 0.0f};
+                const Vec3 spot_fwd = Normalize(Vec3{gl.dx, gl.dy, gl.dz}, Vec3{0.0f, -1.0f, 0.0f});
+                const float cos_angle = Dot(ldir * -1.0f, spot_fwd);
+                const float cone = Smoothstep(0.65f, 0.90f, cos_angle);
+                if (cone <= 0.0f) continue;
+                const float ratio = dist / range;
+                const float r2 = ratio * ratio;
+                const float win = Clamp01(1.0f - r2 * r2);
+                const float att = (win * win * cone) / (1.0f + dist_sq * 0.30f);
+                color = color + EvalDirectLight(n, v, ldir, lcol * att, albedo, metallic, roughness, f0);
+            }
+        }
+    }
 
     // Hemisphere diffuse + studio environment specular reflection.
-    const float hemi = n.y * 0.5f + 0.5f;
-    const Vec3 hemi_col = Lerp(Vec3{0.05f, 0.055f, 0.075f}, Vec3{0.22f, 0.28f, 0.42f}, hemi);
     const float ndotv = std::max(Dot(n, v), 1e-4f);
-    const Vec3 f_env = FresnelSchlickRoughness(ndotv, f0, roughness);
-    const Vec3 kd_env{
-        (1.0f - f_env.x) * (1.0f - metallic),
-        (1.0f - f_env.y) * (1.0f - metallic),
-        (1.0f - f_env.z) * (1.0f - metallic),
-    };
-    const Vec3 refl = Reflect(v * -1.0f, n);
-    const Vec3 env_spec = EvalStudioEnv(refl, roughness) * f_env * (1.0f - roughness * 0.35f);
-    color = color + (kd_env * mat.albedo * hemi_col) * 0.85f + env_spec;
+    if (env.enable_ibl) {
+        const float hemi = n.y * 0.5f + 0.5f;
+        const Vec3 hemi_col = Lerp(Vec3{0.05f, 0.055f, 0.075f}, Vec3{0.22f, 0.28f, 0.42f}, hemi);
+        const Vec3 f_env = FresnelSchlickRoughness(ndotv, f0, roughness);
+        const Vec3 kd_env{
+            (1.0f - f_env.x) * (1.0f - metallic),
+            (1.0f - f_env.y) * (1.0f - metallic),
+            (1.0f - f_env.z) * (1.0f - metallic),
+        };
+        const Vec3 refl = Reflect(v * -1.0f, n);
+        const Vec3 env_spec = EvalStudioEnv(refl, roughness) * f_env * (1.0f - roughness * 0.35f);
+        color = color + (kd_env * albedo * hemi_col) * 0.85f + env_spec;
+    } else {
+        color = color + albedo * 0.08f;
+    }
 
-    // Emissive contribution.
-    if (mat.emissive > 0.0f) {
-        color = color + mat.albedo * mat.emissive;
+    // Emissive contribution (triggers HDR bloom when bright).
+    if (emissive > 0.0f) {
+        color = color + albedo * emissive;
     }
 
     // Selection highlight rim + warm subtle tint.
-    if (mat.is_selected) {
+    if (is_selected) {
         const float rim = std::pow(Clamp01(1.0f - ndotv), 2.2f);
         const Vec3 sel_tint{1.0f, 0.72f, 0.16f};
-        color = Lerp(color, color + sel_tint * 0.25f, 0.45f) + sel_tint * (rim * 1.15f);
+        color = Lerp(color, color + sel_tint * 0.22f, 0.35f) + sel_tint * (rim * 1.10f);
     }
 
-    return AcesFilmic(color);
+    return color;
 }
 
-void RasterizeTriangle(const ScreenVertex& v0_in, const ScreenVertex& v1_in, const ScreenVertex& v2_in,
-                       const MaterialParams& mat, const LightParams& light) {
+void RasterizeTriangle3D(const ScreenVertex& v0_in, const ScreenVertex& v1_in, const ScreenVertex& v2_in,
+                         const MaterialParams& mat, const LightEnv& env,
+                         bool deferred, uint32_t shading_mode) {
     ScreenVertex v0 = v0_in;
     ScreenVertex v1 = v1_in;
     ScreenVertex v2 = v2_in;
@@ -430,6 +724,11 @@ void RasterizeTriangle(const ScreenVertex& v0_in, const ScreenVertex& v1_in, con
         area = -area;
     }
     const float inv_area = 1.0f / area;
+
+    const float len0 = std::max(std::hypot(v2.sx - v1.sx, v2.sy - v1.sy), 1e-4f);
+    const float len1 = std::max(std::hypot(v0.sx - v2.sx, v0.sy - v2.sy), 1e-4f);
+    const float len2 = std::max(std::hypot(v1.sx - v0.sx, v1.sy - v0.sy), 1e-4f);
+    const bool want_wire = (shading_mode == 2u);
 
     const int min_x = std::max(0, static_cast<int>(std::floor(std::min({v0.sx, v1.sx, v2.sx}))));
     const int max_x = std::min(g_width - 1, static_cast<int>(std::ceil(std::max({v0.sx, v1.sx, v2.sx}))));
@@ -471,23 +770,245 @@ void RasterizeTriangle(const ScreenVertex& v0_in, const ScreenVertex& v1_in, con
                     (b0 * v0.nz_w + b1 * v1.nz_w + b2 * v2.nz_w) * w,
                 };
 
-                const Vec3 shaded = ShadePbr(world_pos, world_n, mat, light);
+                Vec3 albedo = mat.albedo;
+                if (mat.texture != nullptr) {
+                    const float u = (b0 * v0.u_w + b1 * v1.u_w + b2 * v2.u_w) * w;
+                    const float v = (b0 * v0.v_w + b1 * v1.v_w + b2 * v2.v_w) * w;
+                    float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
+                    SampleTextureBilinear(*mat.texture, u, v, tr, tg, tb, ta);
+                    albedo = Vec3{
+                        albedo.x * SrgbToLinear(tr),
+                        albedo.y * SrgbToLinear(tg),
+                        albedo.z * SrgbToLinear(tb),
+                    };
+                }
+
+                float wire_alpha = 0.0f;
+                if (want_wire) {
+                    const float d_px = std::min({w0 / len0, w1 / len1, w2 / len2});
+                    wire_alpha = 1.0f - Smoothstep(0.45f, 1.50f, d_px);
+                }
+
                 g_depth_buf[idx] = z;
+                g_view_dist_buf[idx] = std::sqrt(LengthSq(world_pos - env.eye));
                 g_pick_buf[idx] = mat.entity_id;
 
-                const size_t base = idx * 4u;
-                g_framebuffer[base + 0] = LinearToSrgbU8(shaded.x);
-                g_framebuffer[base + 1] = LinearToSrgbU8(shaded.y);
-                g_framebuffer[base + 2] = LinearToSrgbU8(shaded.z);
-                g_framebuffer[base + 3] = 255u;
+                if (deferred) {
+                    g_gbuf_valid[idx] = 1u;
+                    g_gbuf[idx] = GBufferPixel{
+                        albedo,
+                        mat.metallic,
+                        world_n,
+                        mat.roughness,
+                        world_pos,
+                        mat.emissive,
+                        wire_alpha,
+                        mat.entity_id,
+                        mat.is_selected ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u),
+                        0u, 0u, 0u,
+                    };
+                } else {
+                    g_hdr_buf[idx] = ShadePbrLinear(
+                        world_pos, world_n, albedo, mat.metallic, mat.roughness,
+                        mat.emissive, mat.is_selected, env, shading_mode, px, py, wire_alpha);
+                }
             }
         }
     }
 }
 
+void ResolveDeferredGBuffer(const LightEnv& env, uint32_t shading_mode) {
+    for (int32_t py = 0; py < g_height; ++py) {
+        const size_t row = static_cast<size_t>(py) * static_cast<size_t>(g_width);
+        for (int32_t px = 0; px < g_width; ++px) {
+            const size_t idx = row + static_cast<size_t>(px);
+            if (g_gbuf_valid[idx] == 0u) continue;
+            const GBufferPixel& gb = g_gbuf[idx];
+            g_hdr_buf[idx] = ShadePbrLinear(
+                gb.world_pos, gb.world_n, gb.albedo, gb.metallic, gb.roughness,
+                gb.emissive, gb.is_selected != 0u, env, shading_mode, px, py, gb.wire_alpha);
+        }
+    }
+}
+
+void ApplySsaoPass(float ssao_radius, float ssao_strength) {
+    const float radius = std::clamp(ssao_radius, 0.05f, 4.0f);
+    const float strength = std::clamp(ssao_strength, 0.0f, 3.0f);
+    if (strength <= 0.001f) return;
+
+    static const std::array<std::array<int32_t, 2>, 8> kOffsets = {{
+        {{1, 0}}, {{-1, 0}}, {{0, 1}}, {{0, -1}},
+        {{1, 1}}, {{-1, 1}}, {{1, -1}}, {{-1, -1}},
+    }};
+
+    const float max_delta = radius * 2.4f;
+    const float min_delta = 0.035f;
+
+    for (int32_t y = 0; y < g_height; ++y) {
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(g_width);
+        for (int32_t x = 0; x < g_width; ++x) {
+            const size_t idx = row + static_cast<size_t>(x);
+            if (g_depth_buf[idx] <= 0.0f) continue;
+
+            const float dc = g_view_dist_buf[idx];
+            const int32_t step = std::clamp(
+                static_cast<int32_t>(std::round(radius * 18.0f / std::max(dc * 0.30f, 1.0f))), 2, 10);
+
+            float occ = 0.0f;
+            for (const auto& off : kOffsets) {
+                const int32_t sx = std::clamp(x + off[0] * step, 0, g_width - 1);
+                const int32_t sy = std::clamp(y + off[1] * step, 0, g_height - 1);
+                const size_t sidx = static_cast<size_t>(sy) * static_cast<size_t>(g_width) + static_cast<size_t>(sx);
+                if (g_depth_buf[sidx] <= 0.0f) continue;
+                const float ds = g_view_dist_buf[sidx];
+                const float delta = dc - ds;
+                if (delta > min_delta && delta < max_delta) {
+                    const float w = 1.0f - (delta / max_delta);
+                    occ += w * w;
+                }
+            }
+            const float ao = std::clamp(1.0f - (occ * (1.0f / 8.0f)) * strength * 1.15f, 0.32f, 1.0f);
+            g_hdr_buf[idx] = g_hdr_buf[idx] * ao;
+        }
+    }
+}
+
+void ApplyBloomPass(float threshold, float intensity) {
+    const float inten = std::clamp(intensity, 0.0f, 4.0f);
+    if (inten <= 0.001f || g_bloom_w <= 0 || g_bloom_h <= 0) return;
+    const float thresh = std::max(threshold, 0.05f);
+
+    // 1. Half-resolution bright-pass downsample.
+    for (int32_t by = 0; by < g_bloom_h; ++by) {
+        const int32_t sy0 = std::min(by * 2, g_height - 1);
+        const int32_t sy1 = std::min(sy0 + 1, g_height - 1);
+        for (int32_t bx = 0; bx < g_bloom_w; ++bx) {
+            const int32_t sx0 = std::min(bx * 2, g_width - 1);
+            const int32_t sx1 = std::min(sx0 + 1, g_width - 1);
+            const Vec3 c = (
+                g_hdr_buf[static_cast<size_t>(sy0) * static_cast<size_t>(g_width) + static_cast<size_t>(sx0)] +
+                g_hdr_buf[static_cast<size_t>(sy0) * static_cast<size_t>(g_width) + static_cast<size_t>(sx1)] +
+                g_hdr_buf[static_cast<size_t>(sy1) * static_cast<size_t>(g_width) + static_cast<size_t>(sx0)] +
+                g_hdr_buf[static_cast<size_t>(sy1) * static_cast<size_t>(g_width) + static_cast<size_t>(sx1)]
+            ) * 0.25f;
+            const float lum = c.x * 0.2126f + c.y * 0.7152f + c.z * 0.0722f;
+            const float soft = std::max(lum - thresh, 0.0f);
+            const float scale = (lum > 1e-4f) ? std::min(soft / lum, 3.5f) : 0.0f;
+            g_bloom_a[static_cast<size_t>(by) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx)] = c * scale;
+        }
+    }
+
+    // 2. Two separable Gaussian-like blur passes.
+    static const std::array<float, 5> kWeights = {{0.2270f, 0.1946f, 0.1216f, 0.0540f, 0.0162f}};
+    for (int pass = 0; pass < 2; ++pass) {
+        // Horizontal: A -> B.
+        for (int32_t by = 0; by < g_bloom_h; ++by) {
+            const size_t row = static_cast<size_t>(by) * static_cast<size_t>(g_bloom_w);
+            for (int32_t bx = 0; bx < g_bloom_w; ++bx) {
+                Vec3 sum = g_bloom_a[row + static_cast<size_t>(bx)] * kWeights[0];
+                for (int32_t k = 1; k < 5; ++k) {
+                    const int32_t x_l = std::max(bx - k, 0);
+                    const int32_t x_r = std::min(bx + k, g_bloom_w - 1);
+                    sum = sum + (g_bloom_a[row + static_cast<size_t>(x_l)] +
+                                 g_bloom_a[row + static_cast<size_t>(x_r)]) * kWeights[static_cast<size_t>(k)];
+                }
+                g_bloom_b[row + static_cast<size_t>(bx)] = sum;
+            }
+        }
+        // Vertical: B -> A.
+        for (int32_t by = 0; by < g_bloom_h; ++by) {
+            const size_t row = static_cast<size_t>(by) * static_cast<size_t>(g_bloom_w);
+            for (int32_t bx = 0; bx < g_bloom_w; ++bx) {
+                Vec3 sum = g_bloom_b[row + static_cast<size_t>(bx)] * kWeights[0];
+                for (int32_t k = 1; k < 5; ++k) {
+                    const int32_t y_u = std::max(by - k, 0);
+                    const int32_t y_d = std::min(by + k, g_bloom_h - 1);
+                    sum = sum + (g_bloom_b[static_cast<size_t>(y_u) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx)] +
+                                 g_bloom_b[static_cast<size_t>(y_d) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx)]) *
+                                    kWeights[static_cast<size_t>(k)];
+                }
+                g_bloom_a[row + static_cast<size_t>(bx)] = sum;
+            }
+        }
+    }
+
+    // 3. Bilinear additive composite into HDR buffer.
+    for (int32_t y = 0; y < g_height; ++y) {
+        const float fy = (static_cast<float>(y) + 0.5f) * 0.5f - 0.5f;
+        const int32_t by0 = std::clamp(static_cast<int32_t>(std::floor(fy)), 0, g_bloom_h - 1);
+        const int32_t by1 = std::min(by0 + 1, g_bloom_h - 1);
+        const float ty = Clamp01(fy - static_cast<float>(by0));
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(g_width);
+
+        for (int32_t x = 0; x < g_width; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) * 0.5f - 0.5f;
+            const int32_t bx0 = std::clamp(static_cast<int32_t>(std::floor(fx)), 0, g_bloom_w - 1);
+            const int32_t bx1 = std::min(bx0 + 1, g_bloom_w - 1);
+            const float tx = Clamp01(fx - static_cast<float>(bx0));
+
+            const Vec3 c00 = g_bloom_a[static_cast<size_t>(by0) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx0)];
+            const Vec3 c10 = g_bloom_a[static_cast<size_t>(by0) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx1)];
+            const Vec3 c01 = g_bloom_a[static_cast<size_t>(by1) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx0)];
+            const Vec3 c11 = g_bloom_a[static_cast<size_t>(by1) * static_cast<size_t>(g_bloom_w) + static_cast<size_t>(bx1)];
+            const Vec3 b = Lerp(Lerp(c00, c10, tx), Lerp(c01, c11, tx), ty);
+
+            const size_t idx = row + static_cast<size_t>(x);
+            g_hdr_buf[idx] = g_hdr_buf[idx] + b * inten;
+        }
+    }
+}
+
+void Finalize3DFramebuffer(const PostProcessConfig& post) {
+    const float exposure = std::clamp(post.exposure, 0.05f, 16.0f);
+    const float fog_density = std::clamp(post.fog_density, 0.0f, 2.0f);
+    const Vec3 fog_col{
+        std::clamp(post.fog_r, 0.0f, 10.0f),
+        std::clamp(post.fog_g, 0.0f, 10.0f),
+        std::clamp(post.fog_b, 0.0f, 10.0f),
+    };
+    const bool is_lit = (post.shading_mode == 0u);
+    const bool is_normals = (post.shading_mode == 1u);
+
+    const size_t total = static_cast<size_t>(g_width) * static_cast<size_t>(g_height);
+    for (size_t i = 0; i < total; ++i) {
+        Vec3 c = g_hdr_buf[i];
+        const size_t base = i * 4u;
+
+        if (is_normals) {
+            if (g_depth_buf[i] > 0.0f) {
+                g_framebuffer[base + 0] = FloatToU8(c.x);
+                g_framebuffer[base + 1] = FloatToU8(c.y);
+                g_framebuffer[base + 2] = FloatToU8(c.z);
+            } else {
+                g_framebuffer[base + 0] = LinearToSrgbU8(c.x);
+                g_framebuffer[base + 1] = LinearToSrgbU8(c.y);
+                g_framebuffer[base + 2] = LinearToSrgbU8(c.z);
+            }
+            g_framebuffer[base + 3] = 255u;
+            continue;
+        }
+
+        if (is_lit) {
+            if (fog_density > 0.0f && g_depth_buf[i] > 0.0f) {
+                const float fog_t = std::clamp(1.0f - std::exp(-fog_density * g_view_dist_buf[i]), 0.0f, 0.85f);
+                c = Lerp(c, fog_col, fog_t);
+            }
+            const Vec3 mapped = AcesFilmic(c * exposure);
+            g_framebuffer[base + 0] = LinearToSrgbU8(mapped.x);
+            g_framebuffer[base + 1] = LinearToSrgbU8(mapped.y);
+            g_framebuffer[base + 2] = LinearToSrgbU8(mapped.z);
+        } else {
+            // Wireframe & Clusters keep vivid, readable pastel colors.
+            g_framebuffer[base + 0] = LinearToSrgbU8(Clamp01(c.x));
+            g_framebuffer[base + 1] = LinearToSrgbU8(Clamp01(c.y));
+            g_framebuffer[base + 2] = LinearToSrgbU8(Clamp01(c.z));
+        }
+        g_framebuffer[base + 3] = 255u;
+    }
+}
+
 void DrawGridSegment(const float view_proj[16], const Vec3& a, const Vec3& b,
                      const Vec3& eye, uint8_t cr, uint8_t cg, uint8_t cb, float base_alpha) {
-    // Subdivide lines so distance fade is smooth and clipping is accurate.
     constexpr int kSteps = 16;
     const float fw = static_cast<float>(g_width);
     const float fh = static_cast<float>(g_height);
@@ -503,7 +1024,6 @@ void DrawGridSegment(const float view_proj[16], const Vec3& a, const Vec3& b,
         MulColMajorMat4Vec4(view_proj, p0.x, p0.y, p0.z, 1.0f, c0x, c0y, c0z, c0w);
         MulColMajorMat4Vec4(view_proj, p1.x, p1.y, p1.z, 1.0f, c1x, c1y, c1z, c1w);
 
-        // Clip segment against w >= 1e-4, z >= 0, w - z >= 0.
         auto clip_seg = [](float& ax, float& ay, float& az, float& aw,
                            float& bx, float& by, float& bz, float& bw,
                            float da, float db) -> bool {
@@ -555,7 +1075,6 @@ void DrawGridSegment(const float view_proj[16], const Vec3& a, const Vec3& b,
 
             const float z = z0 + (z1 - z0) * u;
             const size_t idx = static_cast<size_t>(py) * static_cast<size_t>(g_width) + static_cast<size_t>(px);
-            // Slight depth lift on y=0.004 avoids z-fighting with ground plane while staying behind objects.
             if (z >= g_depth_buf[idx]) {
                 const size_t base = idx * 4u;
                 const float inv_a = 1.0f - alpha;
@@ -567,7 +1086,7 @@ void DrawGridSegment(const float view_proj[16], const Vec3& a, const Vec3& b,
     }
 }
 
-void DrawFloorGrid(const CameraFrame& cam) {
+void DrawFloorGrid(const CameraFrame& cam, float alpha_scale) {
     constexpr float kExtent = 16.0f;
     constexpr float kGridY = 0.004f;
     const Vec3 eye{cam.eye_x, cam.eye_y, cam.eye_z};
@@ -578,21 +1097,246 @@ void DrawFloorGrid(const CameraFrame& cam) {
         const bool is_major = (i % 4 == 0);
 
         if (is_origin) {
-            // Red X axis (z = 0) and Blue Z axis (x = 0).
             DrawGridSegment(cam.view_proj, Vec3{-kExtent, kGridY, 0.0f}, Vec3{kExtent, kGridY, 0.0f},
-                            eye, 232u, 72u, 82u, 0.85f);
+                            eye, 232u, 72u, 82u, 0.85f * alpha_scale);
             DrawGridSegment(cam.view_proj, Vec3{0.0f, kGridY, -kExtent}, Vec3{0.0f, kGridY, kExtent},
-                            eye, 72u, 132u, 240u, 0.85f);
+                            eye, 72u, 132u, 240u, 0.85f * alpha_scale);
         } else {
             const uint8_t cr = is_major ? 96u : 68u;
             const uint8_t cg = is_major ? 108u : 78u;
             const uint8_t cb = is_major ? 132u : 98u;
-            const float alpha = is_major ? 0.50f : 0.28f;
+            const float alpha = (is_major ? 0.50f : 0.28f) * alpha_scale;
             DrawGridSegment(cam.view_proj, Vec3{-kExtent, kGridY, f}, Vec3{kExtent, kGridY, f},
                             eye, cr, cg, cb, alpha);
             DrawGridSegment(cam.view_proj, Vec3{f, kGridY, -kExtent}, Vec3{f, kGridY, kExtent},
                             eye, cr, cg, cb, alpha);
         }
+    }
+}
+
+Vec3 EvalLights2D(float wx, float wy, const Light2DInstance* lights2d, size_t light2d_count) {
+    if (!lights2d || light2d_count == 0u) {
+        return Vec3{1.0f, 1.0f, 1.0f};
+    }
+
+    Vec3 amb{0.0f, 0.0f, 0.0f};
+    bool has_ambient = false;
+    Vec3 direct{0.0f, 0.0f, 0.0f};
+    const size_t n = std::min<size_t>(light2d_count, kMaxLights2D);
+
+    for (size_t i = 0; i < n; ++i) {
+        const Light2DInstance& l = lights2d[i];
+        if (l.intensity <= 0.0f) continue;
+        const Vec3 lcol{std::max(l.r, 0.0f), std::max(l.g, 0.0f), std::max(l.b, 0.0f)};
+
+        if (l.kind == 1u) {
+            amb = amb + lcol * l.intensity;
+            has_ambient = true;
+        } else {
+            const float dx = wx - l.x;
+            const float dy = wy - l.y;
+            const float radius = std::max(l.radius, 1e-4f);
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist >= radius) continue;
+
+            const float norm_d = Clamp01(1.0f - dist / radius);
+            const float edge_fade = Smoothstep(0.0f, 0.22f, norm_d);
+            const float falloff_exp = std::clamp(l.falloff, 0.5f, 4.0f);
+            float att = std::pow(norm_d, falloff_exp) * edge_fade;
+
+            if (l.kind == 2u && dist > 1e-4f) {
+                // Soft downward spot cone for 2D lantern spotlights.
+                const float dir_y = -dy / dist;
+                att *= Smoothstep(0.0f, 0.65f, dir_y);
+            }
+            direct = direct + lcol * (l.intensity * att * 0.65f);
+        }
+    }
+
+    if (!has_ambient) {
+        amb = Vec3{0.24f, 0.24f, 0.28f};
+    }
+    const Vec3 sum = amb + direct;
+    // Soft shoulder clamp so overlapping bright torches stay warm without flat white clipping.
+    auto shoulder = [](float v) -> float {
+        const float c = std::max(v, 0.0f);
+        return (c <= 1.0f) ? c : (1.0f + 0.35f * (1.0f - std::exp(-(c - 1.0f) * 2.0f)));
+    };
+    return Vec3{shoulder(sum.x), shoulder(sum.y), shoulder(sum.z)};
+}
+
+void Render2DScene(const CameraFrame& cam, const PostProcessConfig& post,
+                   const Sprite2DInstance* sprites, size_t sprite_count,
+                   const Light2DInstance* lights2d, size_t light2d_count) {
+    ClearBuffers2D(post.fog_r, post.fog_g, post.fog_b);
+
+    const float fw = static_cast<float>(g_width);
+    const float fh = static_cast<float>(g_height);
+
+    if (sprites && sprite_count > 0u) {
+        const size_t clamped = std::min<size_t>(sprite_count, kMaxSprites);
+        g_sprite_order.clear();
+        for (size_t i = 0; i < clamped; ++i) {
+            g_sprite_order.push_back(i);
+        }
+        std::stable_sort(g_sprite_order.begin(), g_sprite_order.end(),
+                         [sprites](size_t a, size_t b) {
+                             return sprites[a].z_order < sprites[b].z_order;
+                         });
+
+        for (size_t si : g_sprite_order) {
+            const Sprite2DInstance& s = sprites[si];
+            if (s.w <= 0.0f || s.h <= 0.0f || s.a <= 0.001f) continue;
+
+            float cx0 = 0.0f, cy0 = 0.0f, cz0 = 0.0f, cw0 = 0.0f;
+            float cx1 = 0.0f, cy1 = 0.0f, cz1 = 0.0f, cw1 = 0.0f;
+            MulColMajorMat4Vec4(cam.view_proj, s.x, s.y, 0.0f, 1.0f, cx0, cy0, cz0, cw0);
+            MulColMajorMat4Vec4(cam.view_proj, s.x + s.w, s.y + s.h, 0.0f, 1.0f, cx1, cy1, cz1, cw1);
+            if (std::fabs(cw0) <= 1e-6f || std::fabs(cw1) <= 1e-6f) continue;
+
+            const float sx0 = ((cx0 / cw0) * 0.5f + 0.5f) * fw;
+            const float sy0 = (0.5f - (cy0 / cw0) * 0.5f) * fh;
+            const float sx1 = ((cx1 / cw1) * 0.5f + 0.5f) * fw;
+            const float sy1 = (0.5f - (cy1 / cw1) * 0.5f) * fh;
+
+            const float left = std::min(sx0, sx1);
+            const float right = std::max(sx0, sx1);
+            const float top = std::min(sy0, sy1);
+            const float bottom = std::max(sy0, sy1);
+            const float span_x = std::max(right - left, 1e-5f);
+            const float span_y = std::max(bottom - top, 1e-5f);
+
+            const int32_t min_x = std::max(0, static_cast<int32_t>(std::floor(left)));
+            const int32_t max_x = std::min(g_width - 1, static_cast<int32_t>(std::ceil(right)));
+            const int32_t min_y = std::max(0, static_cast<int32_t>(std::floor(top)));
+            const int32_t max_y = std::min(g_height - 1, static_cast<int32_t>(std::ceil(bottom)));
+            if (min_x > max_x || min_y > max_y) continue;
+
+            const GpuTexture* tex = nullptr;
+            if (s.tex_id != 0u) {
+                const auto it = g_textures.find(s.tex_id);
+                if (it != g_textures.end()) tex = &it->second;
+            }
+
+            const bool is_beveled_tile = (s.tile_mask != 0u) || ((s.flags & 1u) != 0u);
+            const bool is_glow_sprite = (s.tex_id == 13u);
+            const bool is_cloud_sprite = (s.tex_id == 11u);
+            const bool flip_x = (sx1 < sx0);
+            const bool flip_y = (sy0 < sy1); // Normal +Y up has sy1 (y+h) < sy0 (y), so top is v0.
+
+            for (int32_t py = min_y; py <= max_y; ++py) {
+                const float fy = Clamp01((static_cast<float>(py) + 0.5f - top) / span_y);
+                const float ty = flip_y ? (1.0f - fy) : fy; // 0=top (y+h), 1=bottom (y)
+                const float wy = s.y + (1.0f - ty) * s.h;
+                const size_t row = static_cast<size_t>(py) * static_cast<size_t>(g_width);
+
+                for (int32_t px = min_x; px <= max_x; ++px) {
+                    const float fx = Clamp01((static_cast<float>(px) + 0.5f - left) / span_x);
+                    const float tx = flip_x ? (1.0f - fx) : fx; // 0=left (x), 1=right (x+w)
+                    const float wx = s.x + tx * s.w;
+
+                    float sr = s.r;
+                    float sg = s.g;
+                    float sb = s.b;
+                    float sa = s.a;
+
+                    if (tex != nullptr) {
+                        const float u = s.u0 + (s.u1 - s.u0) * tx;
+                        const float v = s.v0 + (s.v1 - s.v0) * ty;
+                        float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
+                        SampleTextureBilinear(*tex, u, v, tr, tg, tb, ta);
+                        sr *= tr;
+                        sg *= tg;
+                        sb *= tb;
+                        sa *= ta;
+                    }
+
+                    if (sa <= 0.002f) continue;
+
+                    // Auto-tiled beveled Tilemap2D shading (4-bit NESW +Y up: 1=N, 2=E, 4=S, 8=W).
+                    if (is_beveled_tile) {
+                        const bool has_n = (s.tile_mask & 1u) != 0u;
+                        const bool has_e = (s.tile_mask & 2u) != 0u;
+                        const bool has_s = (s.tile_mask & 4u) != 0u;
+                        const bool has_w = (s.tile_mask & 8u) != 0u;
+                        const float bevel = 0.14f;
+                        const float seam = 0.035f;
+
+                        // Subtle inner tile seam lines between neighboring tiles.
+                        if ((has_n && ty < seam) || (has_s && ty > 1.0f - seam) ||
+                            (has_w && tx < seam) || (has_e && tx > 1.0f - seam)) {
+                            sr *= 0.84f; sg *= 0.84f; sb *= 0.86f;
+                        }
+                        // Exposed top edge: lit highlight bevel (+ crisp turf rim if untextured).
+                        if (!has_n && ty < bevel) {
+                            const float k = 1.0f - ty / bevel;
+                            sr = Clamp01(sr + 0.18f * k);
+                            sg = Clamp01(sg + 0.22f * k);
+                            sb = Clamp01(sb + 0.16f * k);
+                        }
+                        // Exposed left edge: subtle lit bevel.
+                        if (!has_w && tx < bevel) {
+                            const float k = 1.0f - tx / bevel;
+                            sr = Clamp01(sr + 0.11f * k);
+                            sg = Clamp01(sg + 0.12f * k);
+                            sb = Clamp01(sb + 0.14f * k);
+                        }
+                        // Exposed bottom edge: shaded bevel.
+                        if (!has_s && ty > 1.0f - bevel) {
+                            const float k = (ty - (1.0f - bevel)) / bevel;
+                            const float m = 1.0f - 0.36f * k;
+                            sr *= m; sg *= m; sb *= m;
+                        }
+                        // Exposed right edge: shaded bevel.
+                        if (!has_e && tx > 1.0f - bevel) {
+                            const float k = (tx - (1.0f - bevel)) / bevel;
+                            const float m = 1.0f - 0.28f * k;
+                            sr *= m; sg *= m; sb *= m;
+                        }
+                    }
+
+                    // Dynamic Light2D evaluation (do not dim glow halos or wash clouds grey).
+                    Vec3 lit{sr, sg, sb};
+                    if (is_glow_sprite) {
+                        lit = Vec3{sr * 1.15f, sg * 1.10f, sb * 1.02f};
+                    } else if (is_cloud_sprite) {
+                        lit = Vec3{sr, sg, sb};
+                    } else if (lights2d && light2d_count > 0u) {
+                        const Vec3 lm = EvalLights2D(wx, wy, lights2d, light2d_count);
+                        lit = Vec3{sr * lm.x, sg * lm.y, sb * lm.z};
+                    }
+
+                    const size_t idx = row + static_cast<size_t>(px);
+                    const Vec3 dst = g_hdr_buf[idx];
+                    const float a = Clamp01(sa);
+                    if (is_glow_sprite) {
+                        // Soft additive glow for torch halos so edges dissolve cleanly with zero clipping.
+                        g_hdr_buf[idx] = Vec3{
+                            Clamp01(dst.x + lit.x * a * 0.85f),
+                            Clamp01(dst.y + lit.y * a * 0.85f),
+                            Clamp01(dst.z + lit.z * a * 0.85f),
+                        };
+                    } else {
+                        const float inv_a = 1.0f - a;
+                        g_hdr_buf[idx] = Vec3{
+                            Clamp01(dst.x * inv_a + lit.x * a),
+                            Clamp01(dst.y * inv_a + lit.y * a),
+                            Clamp01(dst.z * inv_a + lit.z * a),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    const size_t total = static_cast<size_t>(g_width) * static_cast<size_t>(g_height);
+    for (size_t i = 0; i < total; ++i) {
+        const Vec3 c = g_hdr_buf[i];
+        const size_t base = i * 4u;
+        g_framebuffer[base + 0] = FloatToU8(c.x);
+        g_framebuffer[base + 1] = FloatToU8(c.y);
+        g_framebuffer[base + 2] = FloatToU8(c.z);
+        g_framebuffer[base + 3] = 255u;
     }
 }
 
@@ -718,10 +1462,10 @@ void DrawText(int32_t x, int32_t y, const char* text, int32_t scale,
     }
 }
 
-void DrawStudioChrome(uint32_t entity_count, uint32_t draw_calls, uint32_t tri_count,
-                      uint64_t frame_heap_allocs, uint8_t gizmo_mode, uint8_t is_playing,
-                      uint8_t is_paused, float fps, float frame_ms) {
-    // Skip chrome on tiny synthetic unit-test framebuffers.
+void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t draw_calls,
+                        uint32_t tri_count, uint64_t frame_heap_allocs, uint32_t render_path,
+                        uint32_t shading_mode, uint8_t gizmo_mode, uint8_t is_playing,
+                        uint8_t is_paused, float fps, float frame_ms) {
     if (g_width < 320 || g_height < 120) return;
 
     const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
@@ -731,21 +1475,24 @@ void DrawStudioChrome(uint32_t entity_count, uint32_t draw_calls, uint32_t tri_c
     const int32_t top_text_y = (top_h - 7 * scale) / 2;
     const int32_t bot_text_y = g_height - bot_h + (bot_h - 7 * scale) / 2;
 
-    // Outer 1px bezel & subtle top/bottom dark-slate bars keeping viewport open.
     BlendRect(0, 0, g_width, top_h, 13u, 17u, 26u, 0.90f);
     BlendRect(0, top_h, g_width, top_h + 1, 52u, 66u, 90u, 0.95f);
-
     BlendRect(0, g_height - bot_h, g_width, g_height, 13u, 17u, 26u, 0.90f);
     BlendRect(0, g_height - bot_h - 1, g_width, g_height - bot_h, 52u, 66u, 90u, 0.95f);
-
     BlendRect(0, top_h, 1, g_height - bot_h, 40u, 52u, 72u, 0.85f);
     BlendRect(g_width - 1, top_h, g_width, g_height - bot_h, 40u, 52u, 72u, 0.85f);
 
-    // Subtle crimson accent pill on left of title.
+    const char* path_label = (render_path == 1u) ? "DEF" : "FWD+";
+    const char* shade_label = "LIT";
+    if (shading_mode == 1u) shade_label = "NORM";
+    else if (shading_mode == 2u) shade_label = "WIRE";
+    else if (shading_mode == 3u) shade_label = "CLUST";
+
+    char left_buf[96];
+    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.2 | M2 | %s | %s", path_label, shade_label);
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               214u, 56u, 82u, 1.0f);
-    DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
-             "BLOOD STUDIO v0.1 | M1 | REVERSE-Z PBR", scale, 224u, 232u, 245u);
+    DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y, left_buf, scale, 224u, 232u, 245u);
 
     const char* mode_label = "SELECT";
     if (gizmo_mode == 1u) mode_label = "MOVE";
@@ -758,7 +1505,7 @@ void DrawStudioChrome(uint32_t entity_count, uint32_t draw_calls, uint32_t tri_c
                       (is_paused != 0u) ? "PIE PAUSE" : "PIE LIVE",
                       static_cast<unsigned long long>(frame_heap_allocs));
     } else {
-        std::snprintf(right_buf, sizeof(right_buf), "GIZMO:%s | %llu ALLOC/F",
+        std::snprintf(right_buf, sizeof(right_buf), "%s | %llu ALLOC/F",
                       mode_label,
                       static_cast<unsigned long long>(frame_heap_allocs));
     }
@@ -770,18 +1517,69 @@ void DrawStudioChrome(uint32_t entity_count, uint32_t draw_calls, uint32_t tri_c
              zero_alloc ? 214u : 178u,
              zero_alloc ? 146u : 56u);
 
-    char status_buf[128];
+    char status_buf[160];
     if (fps > 0.0f) {
         std::snprintf(status_buf, sizeof(status_buf),
-                      "%u ENTITIES | %u DC | %u TRIS | %llu ALLOC/F | %.1f FPS (%.2f MS)",
-                      entity_count, draw_calls, tri_count,
+                      "%u ENT | %u LGT | %u DC | %u TRIS | %llu ALLOC/F | %.1f FPS (%.2f MS)",
+                      entity_count, light_count, draw_calls, tri_count,
                       static_cast<unsigned long long>(frame_heap_allocs),
                       static_cast<double>(fps),
                       static_cast<double>(frame_ms));
     } else {
         std::snprintf(status_buf, sizeof(status_buf),
-                      "%u ENTITIES | %u DC | %u TRIS | %llu ALLOC/F",
-                      entity_count, draw_calls, tri_count,
+                      "%u ENT | %u LGT | %u DC | %u TRIS | %llu ALLOC/F",
+                      entity_count, light_count, draw_calls, tri_count,
+                      static_cast<unsigned long long>(frame_heap_allocs));
+    }
+    DrawText(text_pad_x, bot_text_y, status_buf, scale, 168u, 182u, 206u);
+}
+
+void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
+                        uint64_t frame_heap_allocs, float fps, float frame_ms) {
+    if (g_width < 320 || g_height < 120) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+    const int32_t text_pad_x = (scale == 2) ? 14 : 6;
+    const int32_t top_text_y = (top_h - 7 * scale) / 2;
+    const int32_t bot_text_y = g_height - bot_h + (bot_h - 7 * scale) / 2;
+
+    BlendRect(0, 0, g_width, top_h, 13u, 17u, 26u, 0.90f);
+    BlendRect(0, top_h, g_width, top_h + 1, 52u, 66u, 90u, 0.95f);
+    BlendRect(0, g_height - bot_h, g_width, g_height, 13u, 17u, 26u, 0.90f);
+    BlendRect(0, g_height - bot_h - 1, g_width, g_height - bot_h, 52u, 66u, 90u, 0.95f);
+    BlendRect(0, top_h, 1, g_height - bot_h, 40u, 52u, 72u, 0.85f);
+    BlendRect(g_width - 1, top_h, g_width, g_height - bot_h, 40u, 52u, 72u, 0.85f);
+
+    BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
+              56u, 189u, 248u, 1.0f);
+    DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
+             "BLOOD STUDIO V0.2 | M2 | 2D MODE", scale, 224u, 232u, 245u);
+
+    char right_buf[48];
+    std::snprintf(right_buf, sizeof(right_buf), "%llu ALLOC/F",
+                  static_cast<unsigned long long>(frame_heap_allocs));
+    const int32_t right_px = static_cast<int32_t>(std::strlen(right_buf)) * 6 * scale;
+    const int32_t right_x = std::max(text_pad_x, g_width - text_pad_x - right_px);
+    const bool zero_alloc = (frame_heap_allocs == 0u);
+    DrawText(right_x, top_text_y, right_buf, scale,
+             zero_alloc ? 64u : 245u,
+             zero_alloc ? 214u : 178u,
+             zero_alloc ? 146u : 56u);
+
+    char status_buf[128];
+    if (fps > 0.0f) {
+        std::snprintf(status_buf, sizeof(status_buf),
+                      "%u SPRITES | %u L2D | %llu ALLOC/F | %.1f FPS (%.2f MS)",
+                      sprite_count, light2d_count,
+                      static_cast<unsigned long long>(frame_heap_allocs),
+                      static_cast<double>(fps),
+                      static_cast<double>(frame_ms));
+    } else {
+        std::snprintf(status_buf, sizeof(status_buf),
+                      "%u SPRITES | %u L2D | %llu ALLOC/F",
+                      sprite_count, light2d_count,
                       static_cast<unsigned long long>(frame_heap_allocs));
     }
     DrawText(text_pad_x, bot_text_y, status_buf, scale, 168u, 182u, 206u);
@@ -801,11 +1599,30 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
 
     g_width = width;
     g_height = height;
-    g_framebuffer.resize(w * h * 4u);
-    g_depth_buf.resize(w * h);
-    g_pick_buf.resize(w * h);
+    g_bloom_w = (width + 1) / 2;
+    g_bloom_h = (height + 1) / 2;
+
+    const size_t pixels = w * h;
+    const size_t bloom_pixels = static_cast<size_t>(g_bloom_w) * static_cast<size_t>(g_bloom_h);
+
+    g_framebuffer.resize(pixels * 4u);
+    g_depth_buf.resize(pixels);
+    g_view_dist_buf.resize(pixels);
+    g_pick_buf.resize(pixels);
+    g_hdr_buf.resize(pixels);
+    g_bloom_a.resize(bloom_pixels);
+    g_bloom_b.resize(bloom_pixels);
+    g_gbuf.resize(pixels);
+    g_gbuf_valid.resize(pixels);
+    g_sprite_order.reserve(kMaxSprites);
+
     g_meshes.clear();
-    ClearBuffers();
+    g_textures.clear();
+
+    ClearBuffers3D(0u);
+    PostProcessConfig def{};
+    def.exposure = 1.0f;
+    Finalize3DFramebuffer(def);
     return 0;
 }
 
@@ -829,6 +1646,29 @@ int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount
     return 0;
 }
 
+int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height,
+                           uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len) {
+    if (width == 0u && height == 0u && byte_len == 0u && !rgba) {
+        g_textures.erase(tex_id);
+        return 0;
+    }
+    if (width == 0u || height == 0u || !rgba) return -1;
+
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (w > std::numeric_limits<size_t>::max() / 4u / h) return -1;
+    const size_t required = w * h * 4u;
+    if (byte_len < required) return -1;
+
+    GpuTexture tex;
+    tex.width = width;
+    tex.height = height;
+    tex.clamp_edge = (clamp_edge != 0u);
+    tex.rgba.assign(rgba, rgba + required);
+    g_textures[tex_id] = std::move(tex);
+    return 0;
+}
+
 void gfx_poll_input(InputSnapshot* out) {
     if (!out) return;
     std::memset(out, 0, sizeof(InputSnapshot));
@@ -837,7 +1677,11 @@ void gfx_poll_input(InputSnapshot* out) {
     out->hovered_entity_id = kNoEntityId;
 }
 
-void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, size_t inst_count,
+void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
+                      const GpuLight* lights, size_t light_count,
+                      const RenderInstance* instances, size_t inst_count,
+                      const Sprite2DInstance* sprites, size_t sprite_count,
+                      const Light2DInstance* lights2d, size_t light2d_count,
                       const HierarchyItem* hierarchy, size_t hier_count,
                       const AssetEntry* assets, size_t asset_count,
                       const ConsoleEntry* logs, size_t log_count,
@@ -868,6 +1712,7 @@ void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, s
         fps = ui->fps;
         frame_ms = ui->frame_ms;
 
+        // Reset all one-shot action flags on *ui.
         ui->sel_changed = 0u;
         ui->act_spawn_mesh = 0u;
         ui->act_duplicate = 0u;
@@ -880,21 +1725,59 @@ void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, s
         ui->act_save = 0u;
         ui->act_load = 0u;
         ui->act_reparent_root = 0u;
+        ui->act_toggle_seq = 0u;
     }
 
     if (!cam || g_width <= 0 || g_height <= 0 || g_framebuffer.empty()) return;
 
-    ClearBuffers();
+    PostProcessConfig cfg{};
+    if (post) {
+        cfg = *post;
+    } else {
+        cfg.render_path = 0u;
+        cfg.shading_mode = 0u;
+        cfg.flags = kPostFlagCsm | kPostFlagIbl | kPostFlagSsao | kPostFlagBloom;
+        cfg.bloom_threshold = 1.05f;
+        cfg.bloom_intensity = 0.25f;
+        cfg.exposure = 1.0f;
+        cfg.ssao_radius = 0.45f;
+        cfg.ssao_strength = 0.65f;
+        cfg.fog_density = 0.0f;
+        cfg.fog_r = 0.08f;
+        cfg.fog_g = 0.10f;
+        cfg.fog_b = 0.15f;
+    }
+
+    // 2D Mode.
+    if ((cfg.flags & kPostFlagMode2D) != 0u) {
+        Render2DScene(*cam, cfg, sprites, sprite_count, lights2d, light2d_count);
+        const uint32_t disp_sprites = static_cast<uint32_t>(std::min<size_t>(sprite_count, kMaxSprites));
+        const uint32_t disp_l2d = static_cast<uint32_t>(std::min<size_t>(light2d_count, kMaxLights2D));
+        DrawStudioChrome2D(disp_sprites, disp_l2d, frame_heap_allocs, fps, frame_ms);
+        return;
+    }
+
+    // 3D Mode (Forward+ or Deferred PBR).
+    const bool deferred = (cfg.render_path == 1u);
+    const uint32_t shading_mode = (cfg.shading_mode <= 3u) ? cfg.shading_mode : 0u;
+    ClearBuffers3D(shading_mode);
 
     const float fw = static_cast<float>(g_width);
     const float fh = static_cast<float>(g_height);
     const Vec3 sun_dir = Normalize(Vec3{cam->sun_dx, cam->sun_dy, cam->sun_dz},
                                    Normalize(Vec3{0.52f, 0.80f, 0.42f}));
     const float sun_int = std::max(cam->sun_intensity, 0.0f);
-    const LightParams light{
+    const size_t clamped_lights = lights ? std::min<size_t>(light_count, kMaxLights) : 0u;
+
+    const LightEnv env{
         Vec3{cam->eye_x, cam->eye_y, cam->eye_z},
         sun_dir,
         Vec3{1.00f, 0.96f, 0.89f} * sun_int,
+        cam->near_z,
+        (cfg.flags & kPostFlagIbl) != 0u,
+        (cfg.flags & kPostFlagCsm) != 0u,
+        lights,
+        clamped_lights,
     };
 
     uint32_t draw_calls = 0u;
@@ -909,6 +1792,12 @@ void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, s
             const GpuMesh& mesh = it->second;
             if (mesh.indices.size() < 3u) continue;
 
+            const GpuTexture* tex = nullptr;
+            if (inst.tex_id != 0u) {
+                const auto tit = g_textures.find(inst.tex_id);
+                if (tit != g_textures.end()) tex = &tit->second;
+            }
+
             const Mat3 normal_mat = ComputeNormalMatrix(inst);
             const MaterialParams mat{
                 Vec3{Clamp01(inst.r), Clamp01(inst.g), Clamp01(inst.b)},
@@ -916,12 +1805,13 @@ void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, s
                 inst.roughness,
                 inst.emissive,
                 inst.entity_id,
+                inst.tex_id,
                 (inst.entity_id != kNoEntityId) && (inst.entity_id == selected_id),
+                tex,
             };
 
             draw_calls++;
-            const size_t mesh_tris = mesh.indices.size() / 3u;
-            tri_count += static_cast<uint32_t>(mesh_tris);
+            tri_count += static_cast<uint32_t>(mesh.indices.size() / 3u);
 
             for (size_t ti = 0; ti + 2u < mesh.indices.size(); ti += 3u) {
                 ClipVertex tri_in[3];
@@ -973,19 +1863,34 @@ void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, s
                 if (!valid) continue;
 
                 for (int v = 1; v + 1 < n2; ++v) {
-                    RasterizeTriangle(sv[0], sv[v], sv[v + 1], mat, light);
+                    RasterizeTriangle3D(sv[0], sv[v], sv[v + 1], mat, env, deferred, shading_mode);
                 }
             }
         }
     }
 
-    DrawFloorGrid(*cam);
+    if (deferred) {
+        ResolveDeferredGBuffer(env, shading_mode);
+    }
+
+    if (shading_mode == 0u) {
+        if ((cfg.flags & kPostFlagSsao) != 0u) {
+            ApplySsaoPass(cfg.ssao_radius, cfg.ssao_strength);
+        }
+        if ((cfg.flags & kPostFlagBloom) != 0u) {
+            ApplyBloomPass(cfg.bloom_threshold, cfg.bloom_intensity);
+        }
+    }
+
+    Finalize3DFramebuffer(cfg);
+    DrawFloorGrid(*cam, (shading_mode == 1u) ? 0.35f : 1.0f);
 
     const uint32_t display_entities = (ui_entity_count > 0u)
         ? ui_entity_count
         : static_cast<uint32_t>(std::min<size_t>(inst_count, kMaxInstances));
-    DrawStudioChrome(display_entities, draw_calls, tri_count, frame_heap_allocs,
-                     gizmo_mode, is_playing, is_paused, fps, frame_ms);
+    DrawStudioChrome3D(display_entities, static_cast<uint32_t>(clamped_lights), draw_calls, tri_count,
+                       frame_heap_allocs, deferred ? 1u : 0u, shading_mode,
+                       gizmo_mode, is_playing, is_paused, fps, frame_ms);
 }
 
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
@@ -1015,10 +1920,20 @@ int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int3
 void gfx_shutdown(void) {
     std::vector<uint8_t>().swap(g_framebuffer);
     std::vector<float>().swap(g_depth_buf);
+    std::vector<float>().swap(g_view_dist_buf);
     std::vector<uint32_t>().swap(g_pick_buf);
+    std::vector<Vec3>().swap(g_hdr_buf);
+    std::vector<Vec3>().swap(g_bloom_a);
+    std::vector<Vec3>().swap(g_bloom_b);
+    std::vector<GBufferPixel>().swap(g_gbuf);
+    std::vector<uint8_t>().swap(g_gbuf_valid);
+    std::vector<size_t>().swap(g_sprite_order);
     g_meshes.clear();
+    g_textures.clear();
     g_width = 0;
     g_height = 0;
+    g_bloom_w = 0;
+    g_bloom_h = 0;
 }
 
 } // extern "C"

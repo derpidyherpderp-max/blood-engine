@@ -1,0 +1,659 @@
+/// Clustered Forward+ & Deferred PBR frame render graph with topological ordering,
+/// cycle rejection, interval-graph transient resource aliasing, and `pkg/gpu` frame tracking.
+namespace blood_render
+
+/// Error categories returned by render graph construction, shader compilation, and material baking.
+@derive(Copy, Eq, Show)
+pub enum RenderErrorKind {
+    CycleDetected
+    InvalidPass
+    MissingResource
+    DuplicateResource
+    CapacityExceeded
+    ShaderError
+    MaterialError
+    InvalidSize
+}
+
+/// Structured error returned by fallible `blood_render` operations.
+@derive(Eq, Show)
+pub struct RenderError {
+    pub kind: RenderErrorKind
+    pub msg: str
+}
+
+/// Constructs a `RenderError` with explicit kind and diagnostic message.
+pub fn RenderError.new(kind: RenderErrorKind, move msg: str) -> RenderError {
+    RenderError { kind, msg }
+}
+
+/// Logical pass classification used by the frame render graph.
+@derive(Copy, Eq, Show)
+pub enum PassKind {
+    ShadowCsm
+    DepthPrepass
+    LightCull
+    GBuffer
+    DeferredLighting
+    ForwardOpaque
+    ForwardTransparent
+    SkyIbl
+    Ssao
+    Bloom
+    Tonemap
+    Pass2D
+    UiOverlay
+}
+
+/// Logical transient GPU resource tracked for lifetime analysis and physical slot aliasing.
+@derive(Eq, Show)
+pub struct TransientResource {
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub bytes_per_pixel: u32
+    pub is_depth: bool
+    pub lifetime_start: u32
+    pub lifetime_end: u32
+}
+
+/// Byte size of one logical transient resource (saturating on overflow).
+pub fn TransientResource.byte_size(r: TransientResource) -> u64 {
+    r.width.to_u64() * r.height.to_u64() * r.bytes_per_pixel.to_u64()
+}
+
+/// Description of one render-graph pass with resource read/write indices and explicit pass deps.
+pub struct PassDesc {
+    pub name: str
+    pub kind: PassKind
+    pub reads: Vec<u32>
+    pub writes: Vec<u32>
+    pub deps: Vec<u32>
+}
+
+/// Interval-graph transient aliasing assignment mapping logical resources to physical slots.
+pub struct AliasingPlan {
+    pub resource_slot: Vec<u32>
+    pub physical_slots: u32
+    pub logical_resources: u32
+    pub peak_bytes: u64
+    pub unaliased_bytes: u64
+}
+
+/// Bytes saved by aliasing non-overlapping transient resources onto shared physical slots.
+pub fn AliasingPlan.savings_bytes(p: AliasingPlan) -> u64 {
+    if p.unaliased_bytes >= p.peak_bytes {
+        p.unaliased_bytes - p.peak_bytes
+    } else {
+        0u64
+    }
+}
+
+/// Declarative frame render graph supporting Forward+ and Deferred PBR topologies.
+pub struct RenderGraph {
+    pub name: str
+    pub resources: Vec<TransientResource>
+    pub passes: Vec<PassDesc>
+    priv order: Vec<u32>
+}
+
+/// Creates an empty named `RenderGraph`.
+pub fn RenderGraph.new(move name: str) -> RenderGraph {
+    RenderGraph {
+        name,
+        resources: [],
+        passes: [],
+        order: [],
+    }
+}
+
+/// Declares a transient resource and returns its stable resource index.
+pub fn RenderGraph.add_resource(
+    mut g: RenderGraph,
+    move name: str,
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u32,
+    is_depth: bool,
+) -> u32 fails { RenderError } {
+    if width == 0u32 || height == 0u32 || bytes_per_pixel == 0u32 {
+        fail RenderError.new(.InvalidSize, "transient resource dimensions and bpp must be > 0")
+    }
+    for i in 0..g.resources.len() {
+        if g.resources[i].name == name {
+            fail RenderError.new(.DuplicateResource, "duplicate transient resource name")
+        }
+    }
+    let idx = g.resources.len().to_u32()
+    g.resources.push(TransientResource {
+        name,
+        width,
+        height,
+        bytes_per_pixel,
+        is_depth,
+        lifetime_start: std.u32.MAX,
+        lifetime_end: 0u32,
+    })
+    idx
+}
+
+/// Declares a pass reading and writing logical transient resource indices.
+pub fn RenderGraph.add_pass(
+    mut g: RenderGraph,
+    move name: str,
+    kind: PassKind,
+    move reads: Vec<u32>,
+    move writes: Vec<u32>,
+) -> u32 fails { RenderError } {
+    let rcount = g.resources.len().to_u32()
+    for i in 0..g.passes.len() {
+        if g.passes[i].name == name {
+            fail RenderError.new(.InvalidPass, "duplicate pass name")
+        }
+    }
+    for i in 0..reads.len() {
+        if reads[i] >= rcount {
+            fail RenderError.new(.MissingResource, "pass read references unknown resource")
+        }
+    }
+    for i in 0..writes.len() {
+        if writes[i] >= rcount {
+            fail RenderError.new(.MissingResource, "pass write references unknown resource")
+        }
+    }
+    let idx = g.passes.len().to_u32()
+    g.passes.push(PassDesc {
+        name,
+        kind,
+        reads,
+        writes,
+        deps: [],
+    })
+    idx
+}
+
+/// Adds an explicit ordering edge `from_pass -> to_pass` (both must be valid pass indices).
+pub fn RenderGraph.add_dependency(mut g: RenderGraph, from_pass: u32, to_pass: u32) fails { RenderError } {
+    let pcount = g.passes.len().to_u32()
+    if from_pass >= pcount || to_pass >= pcount {
+        fail RenderError.new(.InvalidPass, "dependency references unknown pass")
+    }
+    let to_idx = to_pass.to_u64()
+    for i in 0..g.passes[to_idx].deps.len() {
+        if g.passes[to_idx].deps[i] == from_pass {
+            return
+        }
+    }
+    g.passes[to_idx].deps.push(from_pass)
+}
+
+priv fn add_edge_unique(
+    n: u64,
+    u: u32,
+    v: u32,
+    mut adj: Vec<u8>,
+    mut indeg: Vec<u32>,
+) {
+    let cell = u.to_u64() * n + v.to_u64()
+    if adj[cell] == 0u8 {
+        adj[cell] = 1u8
+        indeg[v.to_u64()] = indeg[v.to_u64()] + 1u32
+    }
+}
+
+priv fn pass_writes_resource(p: PassDesc, res_idx: u32) -> bool {
+    for i in 0..p.writes.len() {
+        if p.writes[i] == res_idx { return true }
+    }
+    false
+}
+
+priv fn compute_topo_order(g: RenderGraph) -> Vec<u32> fails { RenderError } {
+    let n = g.passes.len()
+    let rcount = g.resources.len()
+    let adj: Vec<u8> = Vec.with_capacity(n * n)
+    let indeg: Vec<u32> = Vec.with_capacity(n)
+    let visited: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..(n * n) { adj.push(0u8) }
+    for _ in 0..n {
+        indeg.push(0u32)
+        visited.push(0u8)
+    }
+
+    // Explicit dependencies.
+    for v in 0..n {
+        for j in 0..g.passes[v].deps.len() {
+            let u = g.passes[v].deps[j]
+            add_edge_unique(n, u, v.to_u32(), mut adj, mut indeg)
+        }
+    }
+
+    // Resource producer-consumer and writer-chain edges.
+    for r in 0..rcount {
+        let rid = r.to_u32()
+        let writers: Vec<u32> = []
+        for p in 0..n {
+            if pass_writes_resource(g.passes[p], rid) {
+                writers.push(p.to_u32())
+            }
+        }
+        // Chain multiple writers in registration order to preserve in-place passes.
+        if writers.len() > 1 {
+            for wi in 1..writers.len() {
+                add_edge_unique(n, writers[wi - 1], writers[wi], mut adj, mut indeg)
+            }
+        }
+        if !writers.is_empty() {
+            for q in 0..n {
+                let reads_r = for ri in 0..g.passes[q].reads.len() {
+                    if g.passes[q].reads[ri] == rid {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !reads_r { continue }
+                let qid = q.to_u32()
+                if writers.len() == 1 {
+                    let w0 = writers[0]
+                    if w0 != qid {
+                        add_edge_unique(n, w0, qid, mut adj, mut indeg)
+                    }
+                } else {
+                    // Depend on the latest writer strictly before q, or earliest writer if none.
+                    let chosen: u32 = writers[0]
+                    let found_earlier = false
+                    for wi in 0..writers.len() {
+                        if writers[wi] < qid {
+                            chosen = writers[wi]
+                            found_earlier = true
+                        }
+                    }
+                    if found_earlier || chosen != qid {
+                        add_edge_unique(n, chosen, qid, mut adj, mut indeg)
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic Kahn topological sort picking lowest ready pass index each step.
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let pick: i32 = -1
+        for i in 0..n {
+            if visited[i] == 0u8 && indeg[i] == 0u32 {
+                pick = i.to_i32()
+                break
+            }
+        }
+        if pick < 0 {
+            fail RenderError.new(.CycleDetected, "render graph contains a dependency cycle")
+        }
+        let u = pick.to_u64()
+        visited[u] = 1u8
+        order.push(u.to_u32())
+        for v in 0..n {
+            if adj[u * n + v] != 0u8 {
+                indeg[v] = indeg[v] - 1u32
+            }
+        }
+    }
+    order
+}
+
+/// Validates acyclicity, computes deterministic topological order, and updates resource lifetimes.
+pub fn RenderGraph.compile(mut g: RenderGraph) -> Vec<u32> fails { RenderError } {
+    let order = compute_topo_order(g)?
+    for r in 0..g.resources.len() {
+        g.resources[r].lifetime_start = std.u32.MAX
+        g.resources[r].lifetime_end = 0u32
+    }
+    for step in 0..order.len() {
+        let s = step.to_u32()
+        let p = order[step].to_u64()
+        for i in 0..g.passes[p].reads.len() {
+            let rid = g.passes[p].reads[i].to_u64()
+            if s < g.resources[rid].lifetime_start { g.resources[rid].lifetime_start = s }
+            if s > g.resources[rid].lifetime_end { g.resources[rid].lifetime_end = s }
+        }
+        for i in 0..g.passes[p].writes.len() {
+            let rid = g.passes[p].writes[i].to_u64()
+            if s < g.resources[rid].lifetime_start { g.resources[rid].lifetime_start = s }
+            if s > g.resources[rid].lifetime_end { g.resources[rid].lifetime_end = s }
+        }
+    }
+    g.order = order
+    let out: Vec<u32> = Vec.with_capacity(g.order.len())
+    for i in 0..g.order.len() { out.push(g.order[i]) }
+    out
+}
+
+/// Computes an interval-graph transient memory aliasing plan over the compiled topological order.
+/// Disjoint-lifetime resources with matching depth class share physical slots to cut peak VRAM.
+pub fn RenderGraph.compute_aliasing_plan(g: RenderGraph) -> AliasingPlan fails { RenderError } {
+    let order = compute_topo_order(g)?
+    let rcount = g.resources.len()
+    let starts: Vec<u32> = Vec.with_capacity(rcount)
+    let ends: Vec<u32> = Vec.with_capacity(rcount)
+    let used: Vec<u8> = Vec.with_capacity(rcount)
+    let resource_slot: Vec<u32> = Vec.with_capacity(rcount)
+    let unaliased_bytes: u64 = 0u64
+
+    for r in 0..rcount {
+        starts.push(std.u32.MAX)
+        ends.push(0u32)
+        used.push(0u8)
+        resource_slot.push(std.u32.MAX)
+        unaliased_bytes += g.resources[r].byte_size()
+    }
+    for step in 0..order.len() {
+        let s = step.to_u32()
+        let p = order[step].to_u64()
+        for i in 0..g.passes[p].reads.len() {
+            let rid = g.passes[p].reads[i].to_u64()
+            used[rid] = 1u8
+            if s < starts[rid] { starts[rid] = s }
+            if s > ends[rid] { ends[rid] = s }
+        }
+        for i in 0..g.passes[p].writes.len() {
+            let rid = g.passes[p].writes[i].to_u64()
+            used[rid] = 1u8
+            if s < starts[rid] { starts[rid] = s }
+            if s > ends[rid] { ends[rid] = s }
+        }
+    }
+
+    // Order active resources by ascending lifetime start via insertion sort.
+    let sorted: Vec<u32> = []
+    for r in 0..rcount {
+        if used[r] == 0u8 { continue }
+        sorted.push(r.to_u32())
+    }
+    for i in 1..sorted.len() {
+        let key = sorted[i]
+        let key_start = starts[key.to_u64()]
+        let j = i
+        while j > 0 && starts[sorted[j - 1].to_u64()] > key_start {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+    }
+
+    let slot_end: Vec<u32> = []
+    let slot_is_depth: Vec<bool> = []
+    let slot_bytes: Vec<u64> = []
+    for idx in 0..sorted.len() {
+        let rid = sorted[idx].to_u64()
+        let r_start = starts[rid]
+        let r_end = ends[rid]
+        let r_depth = g.resources[rid].is_depth
+        let r_size = g.resources[rid].byte_size()
+        let found: i32 = -1
+        for s in 0..slot_end.len() {
+            if slot_is_depth[s] == r_depth && slot_end[s] < r_start {
+                found = s.to_i32()
+                break
+            }
+        }
+        if found >= 0 {
+            let s = found.to_u64()
+            resource_slot[rid] = s.to_u32()
+            slot_end[s] = r_end
+            if r_size > slot_bytes[s] { slot_bytes[s] = r_size }
+        } else {
+            let s = slot_end.len().to_u32()
+            resource_slot[rid] = s
+            slot_end.push(r_end)
+            slot_is_depth.push(r_depth)
+            slot_bytes.push(r_size)
+        }
+    }
+
+    let peak_bytes: u64 = 0u64
+    for s in 0..slot_bytes.len() { peak_bytes += slot_bytes[s] }
+    AliasingPlan {
+        resource_slot,
+        physical_slots: slot_end.len().to_u32(),
+        logical_resources: rcount.to_u32(),
+        peak_bytes,
+        unaliased_bytes,
+    }
+}
+
+/// Builds the default clustered Forward+ PBR render graph (`physical_slots < logical_resources`).
+pub fn build_forward_plus_graph(width: u32, height: u32) -> RenderGraph fails { RenderError } {
+    if width == 0u32 || height == 0u32 {
+        fail RenderError.new(.InvalidSize, "viewport dimensions must be > 0")
+    }
+    let hw = std.num.max(width / 2u32, 1u32)
+    let hh = std.num.max(height / 2u32, 1u32)
+    let g = RenderGraph.new("ForwardPlus")
+    let depth = g.add_resource("scene_depth", width, height, 4u32, true)?
+    let clusters = g.add_resource("cluster_grid", 3456u32, 18u32, 2u32, false)?
+    let csm = g.add_resource("csm_atlas", 2048u32, 2048u32, 4u32, true)?
+    let hdr = g.add_resource("hdr_color", width, height, 8u32, false)?
+    let ssao_raw = g.add_resource("ssao_raw", hw, hh, 4u32, false)?
+    let ssao_blur = g.add_resource("ssao_blur", hw, hh, 4u32, false)?
+    let bloom0 = g.add_resource("bloom_mip0", hw, hh, 8u32, false)?
+    let bloom1 = g.add_resource("bloom_mip1", std.num.max(hw / 2u32, 1u32), std.num.max(hh / 2u32, 1u32), 8u32, false)?
+    let ldr = g.add_resource("ldr_output", width, height, 4u32, false)?
+
+    let p_csm = g.add_pass("shadow_csm", .ShadowCsm, [], [csm])?
+    let p_depth = g.add_pass("depth_prepass", .DepthPrepass, [], [depth])?
+    let p_cull = g.add_pass("light_cull", .LightCull, [depth], [clusters])?
+    let p_fwd = g.add_pass("forward_opaque", .ForwardOpaque, [depth, clusters, csm], [hdr])?
+    let p_sky = g.add_pass("sky_ibl", .SkyIbl, [depth], [hdr])?
+    let p_trans = g.add_pass("forward_transparent", .ForwardTransparent, [depth, hdr], [hdr])?
+    let p_ssao = g.add_pass("ssao", .Ssao, [depth], [ssao_raw])?
+    let p_ssao_b = g.add_pass("ssao_blur", .Ssao, [ssao_raw], [ssao_blur])?
+    let p_bloom0 = g.add_pass("bloom_extract", .Bloom, [hdr], [bloom0])?
+    let p_bloom1 = g.add_pass("bloom_blur", .Bloom, [bloom0], [bloom1])?
+    let p_tone = g.add_pass("tonemap_aces", .Tonemap, [hdr, ssao_blur, bloom1], [ldr])?
+    let p_ui = g.add_pass("ui_overlay", .UiOverlay, [ldr], [ldr])?
+
+    g.add_dependency(p_csm, p_fwd)?
+    g.add_dependency(p_depth, p_cull)?
+    g.add_dependency(p_cull, p_fwd)?
+    g.add_dependency(p_fwd, p_sky)?
+    g.add_dependency(p_sky, p_trans)?
+    g.add_dependency(p_depth, p_ssao)?
+    g.add_dependency(p_ssao, p_ssao_b)?
+    g.add_dependency(p_trans, p_bloom0)?
+    g.add_dependency(p_bloom0, p_bloom1)?
+    g.add_dependency(p_ssao_b, p_tone)?
+    g.add_dependency(p_bloom1, p_tone)?
+    g.add_dependency(p_tone, p_ui)?
+    g.compile()?
+    g
+}
+
+/// Builds the default Deferred PBR render graph (`physical_slots < logical_resources`).
+pub fn build_deferred_pbr_graph(width: u32, height: u32) -> RenderGraph fails { RenderError } {
+    if width == 0u32 || height == 0u32 {
+        fail RenderError.new(.InvalidSize, "viewport dimensions must be > 0")
+    }
+    let hw = std.num.max(width / 2u32, 1u32)
+    let hh = std.num.max(height / 2u32, 1u32)
+    let g = RenderGraph.new("DeferredPBR")
+    let depth = g.add_resource("scene_depth", width, height, 4u32, true)?
+    let g_albedo = g.add_resource("gbuffer_albedo", width, height, 4u32, false)?
+    let g_normal = g.add_resource("gbuffer_normal", width, height, 8u32, false)?
+    let g_orm = g.add_resource("gbuffer_orm", width, height, 4u32, false)?
+    let csm = g.add_resource("csm_atlas", 2048u32, 2048u32, 4u32, true)?
+    let clusters = g.add_resource("cluster_grid", 3456u32, 18u32, 2u32, false)?
+    let hdr = g.add_resource("hdr_color", width, height, 8u32, false)?
+    let ssao_raw = g.add_resource("ssao_raw", hw, hh, 4u32, false)?
+    let ssao_blur = g.add_resource("ssao_blur", hw, hh, 4u32, false)?
+    let bloom0 = g.add_resource("bloom_mip0", hw, hh, 8u32, false)?
+    let ldr = g.add_resource("ldr_output", width, height, 4u32, false)?
+
+    let p_csm = g.add_pass("shadow_csm", .ShadowCsm, [], [csm])?
+    let p_gb = g.add_pass("gbuffer_pass", .GBuffer, [], [depth, g_albedo, g_normal, g_orm])?
+    let p_cull = g.add_pass("light_cull", .LightCull, [depth], [clusters])?
+    let p_lit = g.add_pass("deferred_lighting", .DeferredLighting, [depth, g_albedo, g_normal, g_orm, csm, clusters], [hdr])?
+    let p_sky = g.add_pass("sky_ibl", .SkyIbl, [depth], [hdr])?
+    let p_trans = g.add_pass("forward_transparent", .ForwardTransparent, [depth, hdr], [hdr])?
+    let p_ssao = g.add_pass("ssao", .Ssao, [depth, g_normal], [ssao_raw])?
+    let p_ssao_b = g.add_pass("ssao_blur", .Ssao, [ssao_raw], [ssao_blur])?
+    let p_bloom = g.add_pass("bloom", .Bloom, [hdr], [bloom0])?
+    let p_tone = g.add_pass("tonemap_aces", .Tonemap, [hdr, ssao_blur, bloom0], [ldr])?
+    let p_ui = g.add_pass("ui_overlay", .UiOverlay, [ldr], [ldr])?
+
+    g.add_dependency(p_csm, p_lit)?
+    g.add_dependency(p_gb, p_cull)?
+    g.add_dependency(p_cull, p_lit)?
+    g.add_dependency(p_gb, p_ssao)?
+    g.add_dependency(p_ssao, p_ssao_b)?
+    g.add_dependency(p_lit, p_sky)?
+    g.add_dependency(p_sky, p_trans)?
+    g.add_dependency(p_trans, p_bloom)?
+    g.add_dependency(p_ssao_b, p_tone)?
+    g.add_dependency(p_bloom, p_tone)?
+    g.add_dependency(p_tone, p_ui)?
+    g.compile()?
+    g
+}
+
+/// Frame-level GPU resource tracker wrapping `pkg/gpu` `FrameRing`, `LeaseTracker`, and `LruIndex`.
+pub struct FrameGpuTracker {
+    pub ring: gpu.FrameRing
+    pub leases: gpu.LeaseTracker
+    pub lru: gpu.LruIndex
+    pub device_gen: u64
+    pub frame_index: u64
+}
+
+/// Constructs a `FrameGpuTracker` with explicit ring slots, byte caps, lease bounds, and LRU budget.
+pub fn FrameGpuTracker.new(
+    slot_count: u32,
+    ring_bytes: u64,
+    resource_cap: u64,
+    lru_entries: u32,
+    lru_bytes: u64,
+) -> Option<FrameGpuTracker> {
+    let .Some(ring) = gpu.FrameRing.new(slot_count, ring_bytes) else { return .None }
+    let flights = std.num.max(slot_count.to_u64() * 2u64, 4u64)
+    let uses = std.num.max(resource_cap * 4u64, 16u64)
+    let leases = gpu.LeaseTracker.new(1u64, resource_cap, flights, uses)
+    let lru = gpu.LruIndex.new(lru_entries, lru_bytes)
+    .Some(FrameGpuTracker {
+        ring,
+        leases,
+        lru,
+        device_gen: 1u64,
+        frame_index: 0u64,
+    })
+}
+
+/// Sub-allocates aligned per-frame scratch bytes from the active `FrameRing` slot.
+pub fn FrameGpuTracker.alloc_scratch(mut t: FrameGpuTracker, size: u64, align: u64) -> Option<gpu.RingSlice> {
+    t.ring.alloc(size, align)
+}
+
+/// Binds a logical resource slot on the tracker's current `device_gen`.
+pub fn FrameGpuTracker.bind_resource(mut t: FrameGpuTracker, slot: u32) -> Option<gpu.ResourceId> {
+    t.leases.bind(slot, t.device_gen)
+}
+
+/// Immediately retires `id` from future submissions while keeping in-flight leases intact.
+pub fn FrameGpuTracker.retire_resource(mut t: FrameGpuTracker, id: gpu.ResourceId) -> bool {
+    t.leases.retire(id)
+}
+
+/// Looks up or inserts `key` into the frame cache LRU, evicting oldest entries when over budget.
+pub fn FrameGpuTracker.touch_cache(mut t: FrameGpuTracker, key: gpu.CacheKey, bytes: u64) -> Option<u32> {
+    let touched = t.lru.touch(key)
+    if touched is .Some(slot) {
+        return .Some(slot)
+    }
+    while true {
+        let .Some(evict_slot) = t.lru.next_evict(bytes) else { break }
+        let _ = t.lru.remove(evict_slot)
+    }
+    t.lru.insert(key, bytes)
+}
+
+/// Records all referenced resources under a fresh `(epoch, device_gen, serial)` `Fence`
+/// and seals the active ring slot.
+pub fn FrameGpuTracker.submit_frame(
+    mut t: FrameGpuTracker,
+    used: [gpu.ResourceId],
+) -> gpu.Fence fails { gpu.LeaseError } {
+    if t.ring.is_active_busy() {
+        fail .Capacity
+    }
+    let fence = t.leases.submit(t.device_gen, used)?
+    let ok = t.ring.finish_frame(fence)
+    if !ok {
+        let _ = t.leases.complete(fence)
+        fail .Capacity
+    }
+    t.frame_index += 1u64
+    fence
+}
+
+/// Completes an exact `(epoch, device_gen, serial)` fence across both `LeaseTracker` and `FrameRing`.
+pub fn FrameGpuTracker.complete_fence(mut t: FrameGpuTracker, fence: gpu.Fence) -> bool {
+    let l_ok = t.leases.complete(fence)
+    let r_ok = t.ring.complete(fence)
+    l_ok || r_ok
+}
+
+/// Pops one retired, unreferenced resource ready for physical destruction.
+pub fn FrameGpuTracker.reclaim_one(mut t: FrameGpuTracker) -> Option<gpu.ResourceId> {
+    t.leases.reclaim()
+}
+
+/// Retires every live binding on the lost device generation and advances to `new_device_gen`.
+pub fn FrameGpuTracker.recover_device(mut t: FrameGpuTracker, new_device_gen: u64) -> u64 {
+    let retired = t.leases.retire_device(t.device_gen)
+    t.device_gen = new_device_gen
+    retired
+}
+
+/// Exercises the capability-safe `gpu.Gpu` service pipeline with linear handle `defer` cleanup.
+pub fn run_gpu_sim_smoke() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    let vb_usage = gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    let rb_usage = gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)
+    let vb = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 32u64, usage: vb_usage, memory: .HostVisible })?
+    defer gpu.Gpu.destroy_buffer(move vb)
+    let rb = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 32u64, usage: rb_usage, memory: .Readback })?
+    defer gpu.Gpu.destroy_buffer(move rb)
+
+    let tex_usage = gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED)
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 16u32,
+        height: 16u32,
+        format: .Rgba8Unorm,
+        usage: tex_usage,
+    })?
+    defer gpu.Gpu.destroy_texture(move rt)
+
+    let payload: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    gpu.Gpu.write_buffer(mut vb, 0u64, payload)?
+
+    let enc0 = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move enc0, rt, .Clear, .Store, gpu.ClearColor { r: 0.1, g: 0.2, b: 0.3, a: 1.0 })?
+    let enc1 = gpu.Gpu.end_render(move pass)?
+    let copy_err: Option<gpu.Error> = try {
+        gpu.Gpu.copy_buffer(mut enc1, vb, 0u64, rb, 0u64, 8u64)?
+        .None
+    } catch { e => .Some(e) }
+    let cmd = gpu.Gpu.finish(move enc1)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    let done = gpu.Gpu.poll_fence(fence)
+    if copy_err is .Some(e) {
+        fail e
+    }
+    if !done {
+        return 1u32
+    }
+    let out: [u8; 8] = [0u8; 8]
+    let read = gpu.Gpu.read_buffer(rb, 0u64, mut out)?
+    if read != 8u64 || out[0] != 1u8 || out[7] != 8u8 {
+        return 2u32
+    }
+    0u32
+}

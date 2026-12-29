@@ -1,0 +1,153 @@
+/// Built-in texture IDs and pure-Blood antialiased RGBA8 generators with transparent
+/// top/side borders for seamless `ClampToEdge` 2D rendering.
+namespace blood_render
+
+pub const TEX_OPENPBR_MARBLE: u32 = 1u32
+pub const TEX_OPENPBR_BRASS: u32 = 2u32
+pub const TEX_OPENPBR_TERRAZZO: u32 = 3u32
+pub const TEX_OPENPBR_OAK: u32 = 4u32
+
+pub const TEX_SOFT_HILL: u32 = 10u32
+pub const TEX_SOFT_CLOUD: u32 = 11u32
+pub const TEX_SOFT_CIRCLE: u32 = 12u32
+pub const TEX_SOFT_GLOW: u32 = 13u32
+
+/// Bakes one of the 4 built-in OpenPBR texture IDs (`1..=4`) into an RGBA8 buffer.
+pub fn gen_openpbr_builtin(tex_id: u32, size: u32, seed: u32) -> Vec<u8> fails { RenderError } {
+    match tex_id {
+        1u32 => bake_openpbr_albedo_rgba("marble_carrara", size, seed)?
+        2u32 => bake_openpbr_albedo_rgba("brass_brushed", size, seed)?
+        3u32 => bake_openpbr_albedo_rgba("terrazzo_waxed", size, seed)?
+        4u32 => bake_openpbr_albedo_rgba("oak_quartersawn", size, seed)?
+        _ => fail RenderError.new(.MaterialError, "unknown built-in OpenPBR texture ID")
+    }
+}
+
+/// Generates an antialiased rolling hill silhouette RGBA8 texture with transparent top and side edges.
+pub fn gen_soft_hill(width: u32, height: u32) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let inv_w = if width > 1u32 { 1.0 / (width - 1u32).to_f32() } else { 1.0 }
+    let inv_h = if height > 1u32 { 1.0 / (height - 1u32).to_f32() } else { 1.0 }
+    let aa = std.f32.max(inv_h * 1.5, 0.01)
+
+    for y in 0u32..height {
+        let v = y.to_f32() * inv_h
+        for x in 0u32..width {
+            let u = x.to_f32() * inv_w
+            // Smooth arch profile touching 0 height at left/right edges for ClampToEdge safety.
+            let arch = std.f32.sin(u * std.f32.PI)
+            let n = noise.periodic_fbm2(u * 4.0, 0.5, 4, 4, 3u32, 0.5, 1337u32) * 0.06
+            let ridge_y = 0.88 - (0.64 * arch * arch + n * arch)
+            let side_fade = std.f32.smoothstep(0.0, 0.06, u) * std.f32.smoothstep(0.0, 0.06, 1.0 - u)
+            let top_alpha = std.f32.smoothstep(ridge_y - aa, ridge_y + aa, v)
+            let edge_zero = if y == 0u32 || x == 0u32 || x + 1u32 == width { 0.0 } else { 1.0 }
+            let alpha = std.f32.clamp(top_alpha * side_fade * edge_zero, 0.0, 1.0)
+            let shade = std.f32.clamp(1.0 - (v - ridge_y) * 0.65, 0.35, 1.0)
+            let lin_r = 0.10 * shade + 0.03 * arch
+            let lin_g = 0.34 * shade + 0.08 * arch
+            let lin_b = 0.16 * shade + 0.02 * arch
+            out.push(color.to_srgb_u8(lin_r))
+            out.push(color.to_srgb_u8(lin_g))
+            out.push(color.to_srgb_u8(lin_b))
+            out.push(std.f32.clamp(alpha * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}
+
+priv fn ellipse_sdf(u: f32, v: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let dx = (u - cx) / rx
+    let dy = (v - cy) / ry
+    std.f32.sqrt(dx * dx + dy * dy) - 1.0
+}
+
+/// Generates an antialiased soft puff cloud RGBA8 texture with all 4 outer border edges transparent.
+pub fn gen_soft_cloud(width: u32, height: u32) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let inv_w = if width > 1u32 { 1.0 / (width - 1u32).to_f32() } else { 1.0 }
+    let inv_h = if height > 1u32 { 1.0 / (height - 1u32).to_f32() } else { 1.0 }
+
+    for y in 0u32..height {
+        let v = y.to_f32() * inv_h
+        for x in 0u32..width {
+            let u = x.to_f32() * inv_w
+            let d0 = ellipse_sdf(u, v, 0.50, 0.54, 0.36, 0.24)
+            let d1 = ellipse_sdf(u, v, 0.30, 0.58, 0.19, 0.19)
+            let d2 = ellipse_sdf(u, v, 0.70, 0.58, 0.20, 0.19)
+            let d3 = ellipse_sdf(u, v, 0.43, 0.40, 0.20, 0.21)
+            let d4 = ellipse_sdf(u, v, 0.60, 0.43, 0.17, 0.18)
+            let d = std.f32.min(std.f32.min(d0, d1), std.f32.min(std.f32.min(d2, d3), d4))
+            let perturb = noise.periodic_fbm2(u * 6.0, v * 6.0, 6, 6, 2u32, 0.5, 4242u32) * 0.08
+            let cov = 1.0 - std.f32.smoothstep(-0.20, 0.06, d + perturb)
+            let border = if x == 0u32 || y == 0u32 || x + 1u32 == width || y + 1u32 == height { 0.0 } else { 1.0 }
+            let win_x = std.f32.smoothstep(0.0, 0.07, u) * std.f32.smoothstep(0.0, 0.07, 1.0 - u)
+            let win_y = std.f32.smoothstep(0.0, 0.07, v) * std.f32.smoothstep(0.0, 0.07, 1.0 - v)
+            let alpha = std.f32.clamp(cov * win_x * win_y * border, 0.0, 1.0)
+            let light = std.f32.clamp(1.0 - v * 0.32, 0.68, 1.0)
+            let r = color.to_srgb_u8(light * 0.96)
+            let g = color.to_srgb_u8(light * 0.97)
+            let b = color.to_srgb_u8(std.f32.clamp(light * 1.0 + 0.03, 0.0, 1.0))
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(std.f32.clamp(alpha * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Generates an antialiased white SDF circle RGBA8 texture with transparent border pixels.
+pub fn gen_soft_circle(size: u32) -> Vec<u8> {
+    if size == 0u32 { return [] }
+    let s = size.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(s * s * 4u64)
+    let inv = if size > 1u32 { 1.0 / (size - 1u32).to_f32() } else { 1.0 }
+    let radius = 0.43
+    let aa = std.f32.max(inv * 1.5, 0.015)
+
+    for y in 0u32..size {
+        let dy = y.to_f32() * inv - 0.5
+        for x in 0u32..size {
+            let dx = x.to_f32() * inv - 0.5
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let border = if x == 0u32 || y == 0u32 || x + 1u32 == size || y + 1u32 == size { 0.0 } else { 1.0 }
+            let alpha = (1.0 - std.f32.smoothstep(radius - aa, radius + aa, dist)) * border
+            out.push(255u8)
+            out.push(255u8)
+            out.push(255u8)
+            out.push(std.f32.clamp(alpha * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Generates a soft radial Gaussian glow RGBA8 texture decaying cleanly to zero at borders.
+pub fn gen_soft_glow(size: u32) -> Vec<u8> {
+    if size == 0u32 { return [] }
+    let s = size.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(s * s * 4u64)
+    let inv = if size > 1u32 { 1.0 / (size - 1u32).to_f32() } else { 1.0 }
+
+    for y in 0u32..size {
+        let dy = y.to_f32() * inv - 0.5
+        for x in 0u32..size {
+            let dx = x.to_f32() * inv - 0.5
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let border = if x == 0u32 || y == 0u32 || x + 1u32 == size || y + 1u32 == size { 0.0 } else { 1.0 }
+            let falloff = std.f32.exp(-dist * dist * 18.0)
+            let window = 1.0 - std.f32.smoothstep(0.32, 0.49, dist)
+            let alpha = std.f32.clamp(falloff * window * border, 0.0, 1.0)
+            out.push(255u8)
+            out.push(255u8)
+            out.push(255u8)
+            out.push(std.f32.clamp(alpha * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}

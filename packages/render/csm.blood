@@ -1,0 +1,245 @@
+/// Cascaded Shadow Maps (3 practical-split, texel-snapped orthographic cascades) and
+/// procedural hemisphere ambient / split-sum BRDF IBL estimator.
+namespace blood_render
+
+/// Tuning parameters for 3-cascade shadow map split and pullback placement.
+@derive(Copy, Eq, Show)
+pub struct CsmConfig {
+    pub cascade_count: u32
+    pub lambda: f32
+    pub depth_pullback: f32
+    pub min_split: f32
+}
+
+/// Default practical-split CSM configuration matching AAA exterior lighting.
+pub fn CsmConfig.default() -> CsmConfig {
+    CsmConfig {
+        cascade_count: 3u32,
+        lambda: 0.65,
+        depth_pullback: 40.0,
+        min_split: 0.1,
+    }
+}
+
+/// One computed orthographic shadow cascade slice.
+pub struct CsmCascade {
+    pub split_near: f32
+    pub split_far: f32
+    pub texel_world_size: f32
+    pub light_view_proj: math.Mat4
+}
+
+priv fn unproject_ndc(inv_vp: math.Mat4, nx: f32, ny: f32, nz: f32) -> math.Vec3 {
+    let h = inv_vp.mul_vec4(math.Vec4.new(nx, ny, nz, 1.0))
+    if !std.f32.is_finite(h.w) || h.w.abs() < 1.0e-6 {
+        return math.Vec3.new(nx, ny, nz)
+    }
+    let inv_w = 1.0 / h.w
+    math.Vec3.new(h.x * inv_w, h.y * inv_w, h.z * inv_w)
+}
+
+priv fn compute_ray_at_depth(
+    inv_vp: math.Mat4,
+    nx: f32,
+    ny: f32,
+    z_a: f32,
+    z_b: f32,
+    eye: math.Vec3,
+    cam_fwd: math.Vec3,
+    depth: f32,
+) -> math.Vec3 {
+    let pa = unproject_ndc(inv_vp, nx, ny, z_a)
+    let pb = unproject_ndc(inv_vp, nx, ny, z_b)
+    let dir = pb.sub(pa)
+    let denom = dir.dot(cam_fwd)
+    if denom.abs() < 1.0e-6 {
+        return eye.add(cam_fwd.scale(depth))
+    }
+    let ray_dir = dir.scale(1.0 / denom)
+    let t_eye = eye.sub(pa).dot(cam_fwd)
+    pa.add(ray_dir.scale(t_eye + depth))
+}
+
+/// Computes 3 practical-split, texel-snapped orthographic light view-projection matrices
+/// from `inv_view_proj` (works safely for both reverse-Z infinite and standard `[0,1]` depth).
+/// `sun_dir` is the world-space vector pointing toward the sun.
+pub fn compute_csm_cascades_cfg(
+    inv_view_proj: math.Mat4,
+    sun_dir: math.Vec3,
+    near_z: f32,
+    far_z: f32,
+    shadow_res: u32,
+    cfg: CsmConfig,
+) -> [CsmCascade; 3] {
+    let safe_near = if std.f32.is_finite(near_z) && near_z > 0.01 { near_z } else { cfg.min_split }
+    let safe_far = if std.f32.is_finite(far_z) && far_z > safe_near + 1.0 { far_z } else { safe_near + 120.0 }
+    let safe_res = if shadow_res >= 64u32 { shadow_res } else { 1024u32 }
+    let lam = if std.f32.is_finite(cfg.lambda) { std.f32.clamp(cfg.lambda, 0.0, 1.0) } else { 0.65 }
+    let pullback = if std.f32.is_finite(cfg.depth_pullback) && cfg.depth_pullback > 1.0 {
+        cfg.depth_pullback
+    } else {
+        40.0
+    }
+
+    let to_sun = sun_dir.try_normalize() ?? math.Vec3.new(0.45, 0.78, 0.42).normalize_or_zero()
+    let up_ref = if to_sun.y.abs() > 0.98 { math.Vec3.Z } else { math.Vec3.Y }
+
+    // Probe two interior NDC depths (0.9 and 0.4) to avoid w=0 at infinite reverse-Z far plane.
+    let c_a = unproject_ndc(inv_view_proj, 0.0, 0.0, 0.9)
+    let c_b = unproject_ndc(inv_view_proj, 0.0, 0.0, 0.4)
+    let cam_fwd = c_b.sub(c_a).try_normalize() ?? math.Vec3.NEG_Z
+
+    // Recover camera eye by intersecting top/bottom center rays along the optical axis.
+    let t_a = unproject_ndc(inv_view_proj, 0.0, 1.0, 0.9)
+    let t_b = unproject_ndc(inv_view_proj, 0.0, 1.0, 0.4)
+    let h_a = t_a.sub(c_a).dot(t_a.sub(c_a))
+    let h_b = t_b.sub(c_b).dot(t_b.sub(c_b))
+    let dist_ab = c_b.sub(c_a).dot(cam_fwd)
+    let sa = std.f32.sqrt(std.f32.max(h_a, 0.0))
+    let sb = std.f32.sqrt(std.f32.max(h_b, 0.0))
+    let eye = if (sb - sa).abs() > 1.0e-5 && dist_ab.abs() > 1.0e-5 {
+        let d_a = sa * dist_ab / (sb - sa)
+        c_a.sub(cam_fwd.scale(d_a))
+    } else {
+        c_a.sub(cam_fwd.scale(safe_near))
+    }
+
+    let splits: [f32; 4] = [safe_near, safe_near, safe_near, safe_far]
+    let ratio = safe_far / safe_near
+    for i in 1u32..3u32 {
+        let p = i.to_f32() / 3.0
+        let c_log = safe_near * std.f32.pow(ratio, p)
+        let c_lin = safe_near + (safe_far - safe_near) * p
+        splits[i.to_u64()] = lam * c_log + (1.0 - lam) * c_lin
+    }
+
+    let out: [CsmCascade; 3] = [
+        CsmCascade { split_near: safe_near, split_far: safe_far, texel_world_size: 1.0, light_view_proj: math.Mat4.IDENTITY },
+        CsmCascade { split_near: safe_near, split_far: safe_far, texel_world_size: 1.0, light_view_proj: math.Mat4.IDENTITY },
+        CsmCascade { split_near: safe_near, split_far: safe_far, texel_world_size: 1.0, light_view_proj: math.Mat4.IDENTITY },
+    ]
+    let ndc_xs: [f32; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let ndc_ys: [f32; 4] = [-1.0, -1.0, 1.0, 1.0]
+
+    for ci in 0..3 {
+        let sn = splits[ci]
+        let sf = splits[ci + 1]
+        let center = math.Vec3.ZERO
+        let corners: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+        for k in 0..4 {
+            let kn = compute_ray_at_depth(inv_view_proj, ndc_xs[k], ndc_ys[k], 0.9, 0.4, eye, cam_fwd, sn)
+            let kf = compute_ray_at_depth(inv_view_proj, ndc_xs[k], ndc_ys[k], 0.9, 0.4, eye, cam_fwd, sf)
+            corners[k] = kn
+            corners[k + 4] = kf
+            center = center.add(kn).add(kf)
+        }
+        center = center.scale(0.125)
+
+        let max_r: f32 = 1.0
+        for k in 0..8 {
+            let d = corners[k].distance(center)
+            if std.f32.is_finite(d) && d > max_r {
+                max_r = d
+            }
+        }
+        // Round bounding sphere radius up to 1/16m increments so rotation stays stable.
+        let radius = std.f32.ceil(max_r * 16.0) / 16.0
+        let texel_size = (radius * 2.0) / safe_res.to_f32()
+
+        // Snap cascade center in light view space to whole shadow texels to eliminate shimmering.
+        let base_view = math.Mat4.look_at_rh(to_sun.scale(radius + pullback), math.Vec3.ZERO, up_ref)
+        let center_ls = base_view.transform_point3(center)
+        let snap_x = std.f32.floor(center_ls.x / texel_size) * texel_size
+        let snap_y = std.f32.floor(center_ls.y / texel_size) * texel_size
+        let inv_base = base_view.try_inverse() ?? math.Mat4.IDENTITY
+        let snapped_center = inv_base.transform_point3(math.Vec3.new(snap_x, snap_y, center_ls.z))
+
+        let light_eye = snapped_center.add(to_sun.scale(radius + pullback))
+        let light_view = math.Mat4.look_at_rh(light_eye, snapped_center, up_ref)
+        let light_proj = math.Mat4.orthographic_rh_zo(
+            -radius,
+            radius,
+            -radius,
+            radius,
+            0.0,
+            radius * 2.0 + pullback * 2.0,
+        )
+        let vp = light_proj.mul(light_view)
+        out[ci] = CsmCascade {
+            split_near: sn,
+            split_far: sf,
+            texel_world_size: texel_size,
+            light_view_proj: if vp.is_finite() { vp } else { math.Mat4.IDENTITY },
+        }
+    }
+    out
+}
+
+/// Computes 3 practical-split, texel-snapped orthographic CSM cascades using `CsmConfig.default()`.
+pub fn compute_csm_cascades(
+    inv_view_proj: math.Mat4,
+    sun_dir: math.Vec3,
+    near_z: f32,
+    far_z: f32,
+    shadow_res: u32,
+) -> [CsmCascade; 3] {
+    compute_csm_cascades_cfg(inv_view_proj, sun_dir, near_z, far_z, shadow_res, CsmConfig.default())
+}
+
+/// Procedural hemisphere ambient / IBL irradiance approximation (sky zenith vs warm ground bounce).
+@derive(Copy, Eq, Show)
+pub struct HemisphereAmbient {
+    pub sky_r: f32
+    pub sky_g: f32
+    pub sky_b: f32
+    pub ground_r: f32
+    pub ground_g: f32
+    pub ground_b: f32
+    pub intensity: f32
+}
+
+/// Derives a physically plausible hemisphere ambient environment from sun elevation and intensity.
+pub fn HemisphereAmbient.from_sun(sun_dir: math.Vec3, sun_intensity: f32) -> HemisphereAmbient {
+    let dir = sun_dir.try_normalize() ?? math.Vec3.Y
+    let elev = std.f32.clamp(dir.y, 0.0, 1.0)
+    let safe_i = if std.f32.is_finite(sun_intensity) && sun_intensity > 0.0 { sun_intensity } else { 1.0 }
+    let sky_r = std.f32.lerp(0.32, 0.42, elev)
+    let sky_g = std.f32.lerp(0.26, 0.60, elev)
+    let sky_b = std.f32.lerp(0.28, 0.92, elev)
+    let ground_r = std.f32.lerp(0.08, 0.20, elev)
+    let ground_g = std.f32.lerp(0.07, 0.17, elev)
+    let ground_b = std.f32.lerp(0.08, 0.14, elev)
+    HemisphereAmbient {
+        sky_r,
+        sky_g,
+        sky_b,
+        ground_r,
+        ground_g,
+        ground_b,
+        intensity: safe_i * (0.22 + 0.18 * elev),
+    }
+}
+
+/// Evaluates diffuse hemisphere irradiance along world-space surface `normal`.
+pub fn HemisphereAmbient.evaluate(h: HemisphereAmbient, normal: math.Vec3) -> math.Vec3 {
+    let n = normal.try_normalize() ?? math.Vec3.Y
+    let k = std.f32.clamp(n.y * 0.5 + 0.5, 0.0, 1.0)
+    math.Vec3.new(
+        std.f32.lerp(h.ground_r, h.sky_r, k) * h.intensity,
+        std.f32.lerp(h.ground_g, h.sky_g, k) * h.intensity,
+        std.f32.lerp(h.ground_b, h.sky_b, k) * h.intensity,
+    )
+}
+
+/// Analytic Karis/UE4 split-sum environment BRDF `(scale, bias)` approximation.
+pub fn HemisphereAmbient.env_brdf_approx(roughness: f32, ndotv: f32) -> math.Vec2 {
+    let r = std.f32.clamp(roughness, 0.02, 1.0)
+    let nov = std.f32.clamp(ndotv, 0.0, 1.0)
+    let c0 = math.Vec4.new(-1.0, -0.0275, -0.572, 0.022)
+    let c1 = math.Vec4.new(1.0, 0.0425, 1.04, -0.04)
+    let v = c0.scale(r).add(c1)
+    let a004 = std.f32.min(v.x * v.x, std.f32.pow(2.0, -9.28 * nov)) * v.x + v.y
+    let bx = std.f32.clamp(-1.04 * a004 + v.z, 0.0, 1.0)
+    let by = std.f32.clamp(1.04 * a004 + v.w, 0.0, 1.0)
+    math.Vec2.new(bx, by)
+}

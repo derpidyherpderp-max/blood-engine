@@ -1,0 +1,335 @@
+/// Pose blending, 1D/2D blend trees, and named animation state machine with crossfading.
+namespace blood_anim
+
+/// Blends local pose `a` toward `b` by clamped `alpha` into pre-allocated `out_pose` (zero heap alloc).
+pub fn blend_poses(a: JointPose, b: JointPose, alpha: f32, mut out_pose: JointPose) {
+    let t = clamp01(alpha)
+    let na = min_u64(a.pos.len(), min_u64(a.rot.len(), a.scale.len()))
+    let nb = min_u64(b.pos.len(), min_u64(b.rot.len(), b.scale.len()))
+    let no = min_u64(out_pose.pos.len(), min_u64(out_pose.rot.len(), out_pose.scale.len()))
+    let n = min_u64(min_u64(na, nb), no)
+    for i in 0..n {
+        out_pose.pos[i] = math.Vec3.lerp(a.pos[i], b.pos[i], t)
+        out_pose.rot[i] = math.Quat.slerp(a.rot[i], b.rot[i], t)
+        out_pose.scale[i] = math.Vec3.lerp(a.scale[i], b.scale[i], t)
+    }
+}
+
+/// Single clip node placed on a 1D blend axis.
+pub struct BlendSample1D {
+    pub param: f32,
+    pub clip: AnimationClip,
+}
+
+/// Ordered 1D linear blend tree over a scalar parameter (e.g. speed).
+pub struct BlendTree1D {
+    pub samples: Vec<BlendSample1D>,
+}
+
+/// Creates an empty 1D blend tree.
+pub fn BlendTree1D.new() -> BlendTree1D {
+    BlendTree1D { samples: Vec.new() }
+}
+
+/// Inserts a clip sample into `tree`, keeping samples sorted by ascending `param`.
+pub fn BlendTree1D.add_sample(mut tree: BlendTree1D, param: f32, move clip: AnimationClip) {
+    let p = if std.f32.is_finite(param) { param } else { 0.0 }
+    let idx = tree.samples.len()
+    tree.samples.push(BlendSample1D { param: p, clip })
+    while idx > 0u64 && tree.samples[idx - 1u64].param > tree.samples[idx].param {
+        tree.samples.swap(idx - 1u64, idx)
+        idx -= 1u64
+    }
+}
+
+/// Evaluates `tree` at `param` and `time_s` using caller-owned scratch poses (zero heap alloc).
+pub fn BlendTree1D.evaluate(
+    tree: BlendTree1D,
+    skel: Skeleton,
+    param: f32,
+    time_s: f32,
+    looping: bool,
+    mut scratch_a: JointPose,
+    mut scratch_b: JointPose,
+    mut out_pose: JointPose,
+) {
+    let n = tree.samples.len()
+    if n == 0u64 {
+        reset_pose_to_rest(skel, mut out_pose)
+        return
+    }
+    let p = if std.f32.is_finite(param) { param } else { tree.samples[0u64].param }
+    if n == 1u64 || p <= tree.samples[0u64].param {
+        reset_pose_to_rest(skel, mut out_pose)
+        sample_clip(tree.samples[0u64].clip, time_s, looping, mut out_pose)
+        return
+    }
+    if p >= tree.samples[n - 1u64].param {
+        reset_pose_to_rest(skel, mut out_pose)
+        sample_clip(tree.samples[n - 1u64].clip, time_s, looping, mut out_pose)
+        return
+    }
+    for i in 0..(n - 1u64) {
+        let p0 = tree.samples[i].param
+        let p1 = tree.samples[i + 1u64].param
+        if p >= p0 && p <= p1 {
+            let span = p1 - p0
+            let alpha = if span > 1.0e-6 { clamp01((p - p0) / span) } else { 0.0 }
+            reset_pose_to_rest(skel, mut scratch_a)
+            reset_pose_to_rest(skel, mut scratch_b)
+            sample_clip(tree.samples[i].clip, time_s, looping, mut scratch_a)
+            sample_clip(tree.samples[i + 1u64].clip, time_s, looping, mut scratch_b)
+            blend_poses(scratch_a, scratch_b, alpha, mut out_pose)
+            return
+        }
+    }
+    reset_pose_to_rest(skel, mut out_pose)
+    sample_clip(tree.samples[n - 1u64].clip, time_s, looping, mut out_pose)
+}
+
+/// Single clip node placed on a 2D blend plane.
+pub struct BlendSample2D {
+    pub x: f32,
+    pub y: f32,
+    pub clip: AnimationClip,
+}
+
+/// 2D inverse-distance-weighted blend tree (e.g. directional locomotion).
+pub struct BlendTree2D {
+    pub samples: Vec<BlendSample2D>,
+}
+
+/// Creates an empty 2D blend tree.
+pub fn BlendTree2D.new() -> BlendTree2D {
+    BlendTree2D { samples: Vec.new() }
+}
+
+/// Appends a clip sample at `(x, y)` to `tree`.
+pub fn BlendTree2D.add_sample(mut tree: BlendTree2D, x: f32, y: f32, move clip: AnimationClip) {
+    let sx = if std.f32.is_finite(x) { x } else { 0.0 }
+    let sy = if std.f32.is_finite(y) { y } else { 0.0 }
+    tree.samples.push(BlendSample2D { x: sx, y: sy, clip })
+}
+
+/// Evaluates `tree` at `(x, y)` and `time_s` via inverse-distance-squared weighting (zero heap alloc).
+pub fn BlendTree2D.evaluate(
+    tree: BlendTree2D,
+    skel: Skeleton,
+    x: f32,
+    y: f32,
+    time_s: f32,
+    looping: bool,
+    mut scratch: JointPose,
+    mut out_pose: JointPose,
+) {
+    let n = tree.samples.len()
+    if n == 0u64 {
+        reset_pose_to_rest(skel, mut out_pose)
+        return
+    }
+    let qx = if std.f32.is_finite(x) { x } else { 0.0 }
+    let qy = if std.f32.is_finite(y) { y } else { 0.0 }
+    if n == 1u64 {
+        reset_pose_to_rest(skel, mut out_pose)
+        sample_clip(tree.samples[0u64].clip, time_s, looping, mut out_pose)
+        return
+    }
+    // Check for an exact hit first so evaluation reproduces exact sample poses.
+    for i in 0..n {
+        let dx = qx - tree.samples[i].x
+        let dy = qy - tree.samples[i].y
+        if dx * dx + dy * dy <= 1.0e-10 {
+            reset_pose_to_rest(skel, mut out_pose)
+            sample_clip(tree.samples[i].clip, time_s, looping, mut out_pose)
+            return
+        }
+    }
+    // Apply partial weights incrementally into `out_pose` without aliasing.
+    let weight_sum = 0.0
+    let initialized = false
+    for i in 0..n {
+        let dx = qx - tree.samples[i].x
+        let dy = qy - tree.samples[i].y
+        let d2 = dx * dx + dy * dy
+        let w = 1.0 / max_f32(d2, 1.0e-10)
+        if !std.f32.is_finite(w) || w <= 0.0 {
+            continue
+        }
+        reset_pose_to_rest(skel, mut scratch)
+        sample_clip(tree.samples[i].clip, time_s, looping, mut scratch)
+        if !initialized {
+            blend_poses(scratch, scratch, 0.0, mut out_pose)
+            weight_sum = w
+            initialized = true
+        } else {
+            let next_sum = weight_sum + w
+            let alpha = clamp01(w / next_sum)
+            blend_into_self(mut out_pose, scratch, alpha)
+            weight_sum = next_sum
+        }
+    }
+    if !initialized {
+        reset_pose_to_rest(skel, mut out_pose)
+    }
+}
+
+priv fn blend_into_self(mut acc: JointPose, b: JointPose, alpha: f32) {
+    let t = clamp01(alpha)
+    let na = min_u64(acc.pos.len(), min_u64(acc.rot.len(), acc.scale.len()))
+    let nb = min_u64(b.pos.len(), min_u64(b.rot.len(), b.scale.len()))
+    let n = min_u64(na, nb)
+    for i in 0..n {
+        acc.pos[i] = math.Vec3.lerp(acc.pos[i], b.pos[i], t)
+        acc.rot[i] = math.Quat.slerp(acc.rot[i], b.rot[i], t)
+        acc.scale[i] = math.Vec3.lerp(acc.scale[i], b.scale[i], t)
+    }
+}
+
+/// Named playback state registered inside an `AnimStateMachine`.
+pub struct AnimState {
+    pub name: str,
+    pub clip: AnimationClip,
+    pub looping: bool,
+    pub speed: f32,
+}
+
+/// Lightweight animation state machine with timed crossfade transitions.
+pub struct AnimStateMachine {
+    pub states: Vec<AnimState>,
+    pub current_index: u32,
+    pub current_time_s: f32,
+    pub prev_index: i32,
+    pub prev_time_s: f32,
+    pub fade_elapsed_s: f32,
+    pub fade_duration_s: f32,
+}
+
+/// Creates an empty animation state machine.
+pub fn AnimStateMachine.new() -> AnimStateMachine {
+    AnimStateMachine {
+        states: Vec.new(),
+        current_index: 0u32,
+        current_time_s: 0.0,
+        prev_index: -1,
+        prev_time_s: 0.0,
+        fade_elapsed_s: 0.0,
+        fade_duration_s: 0.0,
+    }
+}
+
+/// Registers a state and returns its numeric state index.
+pub fn AnimStateMachine.add_state(
+    mut sm: AnimStateMachine,
+    move name: str,
+    move clip: AnimationClip,
+    looping: bool,
+    speed: f32,
+) -> u32 {
+    let sp = if std.f32.is_finite(speed) && speed >= 0.0 { speed } else { 1.0 }
+    let idx = sm.states.len().to_u32()
+    sm.states.push(AnimState { name, clip, looping, speed: sp })
+    idx
+}
+
+/// Returns the active state's name, or `""` when no states are registered.
+pub fn AnimStateMachine.current_state_name(sm: AnimStateMachine) -> view str from { sm } {
+    let idx = sm.current_index.to_u64()
+    if idx < sm.states.len() {
+        sm.states[idx].name
+    } else {
+        ""
+    }
+}
+
+/// Reports whether a crossfade transition is currently active.
+pub fn AnimStateMachine.is_transitioning(sm: AnimStateMachine) -> bool {
+    sm.prev_index >= 0 && sm.fade_duration_s > 0.0 && sm.fade_elapsed_s < sm.fade_duration_s
+}
+
+/// Starts a crossfade transition to `target_name` over `crossfade_s` seconds.
+/// Returns `false` if the state does not exist.
+pub fn AnimStateMachine.trigger_transition(
+    mut sm: AnimStateMachine,
+    target_name: str,
+    crossfade_s: f32,
+) -> bool {
+    for i in 0..sm.states.len() {
+        if sm.states[i].name == target_name {
+            if i.to_u32() == sm.current_index && sm.prev_index < 0 {
+                return true
+            }
+            let fade = if std.f32.is_finite(crossfade_s) && crossfade_s > 0.0 {
+                crossfade_s
+            } else {
+                0.0
+            }
+            if fade > 0.0 {
+                sm.prev_index = sm.current_index.to_i32()
+                sm.prev_time_s = sm.current_time_s
+                sm.fade_elapsed_s = 0.0
+                sm.fade_duration_s = fade
+            } else {
+                sm.prev_index = -1
+                sm.fade_elapsed_s = 0.0
+                sm.fade_duration_s = 0.0
+            }
+            sm.current_index = i.to_u32()
+            sm.current_time_s = 0.0
+            return true
+        }
+    }
+    false
+}
+
+/// Advances state playback clocks and any active crossfade timer by `dt_s` seconds.
+pub fn AnimStateMachine.update(mut sm: AnimStateMachine, dt_s: f32) {
+    if !std.f32.is_finite(dt_s) || dt_s <= 0.0 || sm.states.len() == 0u64 {
+        return
+    }
+    let cur = sm.current_index.to_u64()
+    if cur < sm.states.len() {
+        sm.current_time_s = sm.current_time_s + dt_s * sm.states[cur].speed
+    }
+    if sm.prev_index >= 0 {
+        let pidx = sm.prev_index.to_u64()
+        if pidx < sm.states.len() {
+            sm.prev_time_s = sm.prev_time_s + dt_s * sm.states[pidx].speed
+        }
+        sm.fade_elapsed_s = sm.fade_elapsed_s + dt_s
+        if sm.fade_elapsed_s >= sm.fade_duration_s {
+            sm.prev_index = -1
+            sm.fade_elapsed_s = 0.0
+            sm.fade_duration_s = 0.0
+        }
+    }
+}
+
+/// Evaluates the current state (or crossfade blend) into pre-allocated `out_pose` (zero heap alloc).
+pub fn AnimStateMachine.evaluate(
+    sm: AnimStateMachine,
+    skel: Skeleton,
+    mut scratch_a: JointPose,
+    mut scratch_b: JointPose,
+    mut out_pose: JointPose,
+) {
+    let n = sm.states.len()
+    let cur = sm.current_index.to_u64()
+    if n == 0u64 || cur >= n {
+        reset_pose_to_rest(skel, mut out_pose)
+        return
+    }
+    if sm.prev_index >= 0 && sm.fade_duration_s > 0.0 {
+        let prev = sm.prev_index.to_u64()
+        if prev < n {
+            let alpha = clamp01(sm.fade_elapsed_s / sm.fade_duration_s)
+            reset_pose_to_rest(skel, mut scratch_a)
+            reset_pose_to_rest(skel, mut scratch_b)
+            sample_clip(sm.states[prev].clip, sm.prev_time_s, sm.states[prev].looping, mut scratch_a)
+            sample_clip(sm.states[cur].clip, sm.current_time_s, sm.states[cur].looping, mut scratch_b)
+            blend_poses(scratch_a, scratch_b, alpha, mut out_pose)
+            return
+        }
+    }
+    reset_pose_to_rest(skel, mut out_pose)
+    sample_clip(sm.states[cur].clip, sm.current_time_s, sm.states[cur].looping, mut out_pose)
+}

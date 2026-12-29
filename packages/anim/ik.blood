@@ -1,0 +1,483 @@
+/// Analytic 2-bone IK, iterative FABRIK chain solver, and humanoid bone retargeting.
+namespace blood_anim
+
+/// Output rotations and solved effector position from `solve_two_bone_ik`.
+@derive(Copy)
+pub struct TwoBoneIkResult {
+    pub root_rot: math.Quat,
+    pub mid_rot: math.Quat,
+    pub reachable: bool,
+    pub end_pos: math.Vec3,
+}
+
+priv fn orthogonal_unit(dir: math.Vec3) -> math.Vec3 {
+    let ref_axis = if abs_f32(dir.y) < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let cross = dir.cross(ref_axis)
+    match cross.try_normalize() {
+        .Some(v) => v,
+        .None => math.Vec3.Z,
+    }
+}
+
+priv fn project_perp_unit(v: math.Vec3, dir: math.Vec3) -> Option<math.Vec3> {
+    let proj = v.sub(dir.scale(v.dot(dir)))
+    if proj.length_sq() > 1.0e-10 {
+        proj.try_normalize()
+    } else {
+        .None
+    }
+}
+
+/// Solves analytic 2-bone IK via Law of Cosines with pole-vector alignment, reach clamping,
+/// and weight slerp. Allocates nothing on the heap.
+///
+/// Returned quaternions are world-space delta rotations:
+/// - `new_mid = root + root_rot.mul_vec3(mid - root)`
+/// - `new_end = new_mid + mid_rot.mul_vec3(root_rot.mul_vec3(end - mid))`
+pub fn solve_two_bone_ik(
+    root: math.Vec3,
+    mid: math.Vec3,
+    end: math.Vec3,
+    target: math.Vec3,
+    pole: math.Vec3,
+    weight: f32,
+) -> TwoBoneIkResult {
+    if !root.is_finite() || !mid.is_finite() || !end.is_finite() || !target.is_finite() || !pole.is_finite() {
+        let safe_end = if end.is_finite() { end } else { math.Vec3.ZERO }
+        return TwoBoneIkResult {
+            root_rot: math.Quat.IDENTITY,
+            mid_rot: math.Quat.IDENTITY,
+            reachable: false,
+            end_pos: safe_end,
+        }
+    }
+    let w = clamp01(weight)
+    let bone_a = mid.sub(root)
+    let bone_b = end.sub(mid)
+    let len1 = bone_a.length()
+    let len2 = bone_b.length()
+    if len1 < 1.0e-6 || len2 < 1.0e-6 || !std.f32.is_finite(len1) || !std.f32.is_finite(len2) {
+        return TwoBoneIkResult {
+            root_rot: math.Quat.IDENTITY,
+            mid_rot: math.Quat.IDENTITY,
+            reachable: false,
+            end_pos: end,
+        }
+    }
+    let max_reach = len1 + len2
+    let min_reach = abs_f32(len1 - len2)
+    let to_target = target.sub(root)
+    let dist_raw = to_target.length()
+    let bone_a_dir = bone_a.scale(1.0 / len1)
+    let target_dir = if dist_raw > 1.0e-6 && std.f32.is_finite(dist_raw) {
+        to_target.scale(1.0 / dist_raw)
+    } else {
+        bone_a_dir
+    }
+    let reachable = std.f32.is_finite(dist_raw)
+        && dist_raw >= min_reach
+        && dist_raw <= max_reach
+        && dist_raw > 1.0e-6
+
+    let clamped_dist = if !std.f32.is_finite(dist_raw) || dist_raw >= max_reach {
+        max_reach
+    } else if dist_raw <= min_reach {
+        min_reach
+    } else {
+        dist_raw
+    }
+
+    // Choose bend-plane side vector perpendicular to `target_dir`, aligned toward `pole`.
+    let pole_vec = pole.sub(root)
+    let side = match project_perp_unit(pole_vec, target_dir) {
+        .Some(v) => v,
+        .None => match project_perp_unit(bone_a, target_dir) {
+            .Some(v2) => v2,
+            .None => orthogonal_unit(target_dir),
+        },
+    }
+
+    // Law of Cosines in f64 avoids cancellation when target nears full extension or fold.
+    let l1 = len1.to_f64()
+    let l2 = len2.to_f64()
+    let d = clamped_dist.to_f64()
+    let cos_root_raw = if d <= 1.0e-9 {
+        1.0
+    } else {
+        (l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)
+    }
+    let cos_root = if cos_root_raw < -1.0 {
+        -1.0
+    } else if cos_root_raw > 1.0 {
+        1.0
+    } else {
+        cos_root_raw
+    }
+    let sin_root_sq = 1.0 - cos_root * cos_root
+    let sin_root = if sin_root_sq > 0.0 { std.f64.sqrt(sin_root_sq) } else { 0.0 }
+
+    let dir_a_new = target_dir.scale(cos_root.to_f32()).add(side.scale(sin_root.to_f32())).normalize_or_zero()
+    let desired_mid = root.add(dir_a_new.scale(len1))
+    let desired_end = root.add(target_dir.scale(clamped_dist))
+    let bone_b_new = desired_end.sub(desired_mid)
+    let dir_b_new = match bone_b_new.try_normalize() {
+        .Some(v) => v,
+        .None => target_dir,
+    }
+
+    let full_root_rot = math.Quat.from_rotation_arc(bone_a_dir, dir_a_new).normalize_or_identity()
+    let rotated_b = full_root_rot.mul_vec3(bone_b)
+    let rotated_b_dir = match rotated_b.try_normalize() {
+        .Some(v) => v,
+        .None => dir_b_new,
+    }
+    let full_mid_rot = math.Quat.from_rotation_arc(rotated_b_dir, dir_b_new).normalize_or_identity()
+
+    let out_root_rot = math.Quat.slerp(math.Quat.IDENTITY, full_root_rot, w).normalize_or_identity()
+    let out_mid_rot = math.Quat.slerp(math.Quat.IDENTITY, full_mid_rot, w).normalize_or_identity()
+
+    let solved_mid = root.add(out_root_rot.mul_vec3(bone_a))
+    let solved_end = solved_mid.add(out_mid_rot.mul_vec3(out_root_rot.mul_vec3(bone_b)))
+    let safe_end = if solved_end.is_finite() { solved_end } else { end }
+
+    TwoBoneIkResult {
+        root_rot: out_root_rot,
+        mid_rot: out_mid_rot,
+        reachable,
+        end_pos: safe_end,
+    }
+}
+
+/// Output chain positions and convergence diagnostics from `solve_fabrik_ik`.
+pub struct FabrikIkResult {
+    pub positions: Vec<math.Vec3>,
+    pub converged: bool,
+    pub iterations: u32,
+}
+
+priv fn step_toward_exact(anchor: math.Vec3, point: math.Vec3, length: f32, fallback_dir: math.Vec3) -> math.Vec3 {
+    let delta = point.sub(anchor)
+    let dir = match delta.try_normalize() {
+        .Some(v) => v,
+        .None => fallback_dir,
+    }
+    anchor.add(dir.scale(length))
+}
+
+/// Solves a multi-joint chain via Forward And Backward Reaching Inverse Kinematics (FABRIK),
+/// conserving exact original bone lengths between consecutive joints.
+pub fn solve_fabrik_ik(
+    joints: Vec<math.Vec3>,
+    target: math.Vec3,
+    max_iters: u32,
+    tol: f32,
+    weight: f32,
+) -> FabrikIkResult {
+    let n = joints.len()
+    let pos: Vec<math.Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = if joints[i].is_finite() { joints[i] } else { math.Vec3.ZERO }
+        pos.push(p)
+    }
+    if n < 2u64 || !target.is_finite() {
+        return FabrikIkResult { positions: pos, converged: false, iterations: 0u32 }
+    }
+    let lengths: Vec<f32> = Vec.with_capacity(n - 1u64)
+    let total_len = 0.0
+    for i in 0..(n - 1u64) {
+        let len = pos[i + 1u64].sub(pos[i]).length()
+        lengths.push(len)
+        total_len = total_len + len
+    }
+    let root = pos[0u64]
+    let w = clamp01(weight)
+    if w <= 0.0 {
+        return FabrikIkResult {
+            positions: pos,
+            converged: pos[n - 1u64].distance(target) <= max_f32(tol, 0.0),
+            iterations: 0u32,
+        }
+    }
+    let eff_tol = if std.f32.is_finite(tol) && tol > 0.0 { tol } else { 1.0e-4 }
+    let dist_root = target.sub(root).length()
+    let iters = 0u32
+    let converged = false
+
+    if dist_root >= total_len {
+        let dir = match target.sub(root).try_normalize() {
+            .Some(v) => v,
+            .None => math.Vec3.X,
+        }
+        for i in 0..(n - 1u64) {
+            pos[i + 1u64] = pos[i].add(dir.scale(lengths[i]))
+        }
+    } else {
+        while iters < max_iters {
+            if pos[n - 1u64].distance(target) <= eff_tol {
+                converged = true
+                break
+            }
+            // Forward reaching from end effector to root.
+            pos[n - 1u64] = target
+            let back = n - 1u64
+            while back > 0u64 {
+                let prev = back - 1u64
+                pos[prev] = step_toward_exact(pos[back], pos[prev], lengths[prev], math.Vec3.NEG_X)
+                back -= 1u64
+            }
+            // Backward reaching from pinned root to end effector.
+            pos[0u64] = root
+            for i in 0..(n - 1u64) {
+                pos[i + 1u64] = step_toward_exact(pos[i], pos[i + 1u64], lengths[i], math.Vec3.X)
+            }
+            iters += 1u32
+        }
+        if pos[n - 1u64].distance(target) <= eff_tol {
+            converged = true
+        }
+    }
+
+    // Apply partial weight by slerping segment directions from root, preserving exact lengths.
+    if w < 1.0 {
+        let blended: Vec<math.Vec3> = Vec.with_capacity(n)
+        blended.push(root)
+        for i in 0..(n - 1u64) {
+            let len = lengths[i]
+            let orig_dir = match joints[i + 1u64].sub(joints[i]).try_normalize() {
+                .Some(v) => v,
+                .None => math.Vec3.X,
+            }
+            let solved_dir = match pos[i + 1u64].sub(pos[i]).try_normalize() {
+                .Some(v) => v,
+                .None => orig_dir,
+            }
+            let rot = math.Quat.from_rotation_arc(orig_dir, solved_dir)
+            let wrot = math.Quat.slerp(math.Quat.IDENTITY, rot, w)
+            blended.push(blended[i].add(wrot.mul_vec3(orig_dir).normalize_or_zero().scale(len)))
+        }
+        return FabrikIkResult { positions: blended, converged, iterations: iters }
+    }
+
+    FabrikIkResult { positions: pos, converged, iterations: iters }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn normalize_bone_key(raw: str) -> str {
+    let start = 0u64
+    let n = raw.len()
+    // Strip namespace/rig prefix up to the last `:` or `|` separator.
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == 58u8 || b == 124u8 {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        let b = ascii_lower_byte(raw.byte(i))
+        // Strip spaces, underscores, dots, and hyphens for rig-agnostic alias matching.
+        if b == 32u8 || b == 95u8 || b == 46u8 || b == 45u8 {
+            continue
+        }
+        out.push_byte(b)
+    }
+    let len = out.len()
+    if len >= 6u64
+        && out.byte(0u64) == 98u8
+        && out.byte(1u64) == 105u8
+        && out.byte(2u64) == 112u8
+        && out.byte(3u64) == 48u8
+        && out.byte(4u64) == 49u8
+    {
+        out.consume(5u64)
+    } else if len >= 7u64
+        && out.byte(0u64) == 98u8
+        && out.byte(1u64) == 105u8
+        && out.byte(2u64) == 112u8
+        && out.byte(3u64) == 48u8
+        && out.byte(4u64) == 48u8
+        && out.byte(5u64) == 49u8
+    {
+        out.consume(6u64)
+    }
+    out.into_str_lossy()
+}
+
+/// Maps Mixamo, Unreal, Unity, Blender, and 3ds Max Biped joint names to canonical Blood Engine names.
+/// Unrecognized names return `raw` unchanged.
+pub fn canonical_bone_name(raw: str) -> str {
+    let k = normalize_bone_key(raw)
+    if k == "hips" || k == "pelvis" || k == "hip" || k == "rootpelvis" {
+        return "hips"
+    }
+    if k == "spine" || k == "spine01" || k == "spine1" {
+        return "spine"
+    }
+    if k == "chest" || k == "upperchest" || k == "spine02" || k == "spine03" || k == "spine2" || k == "spine3" {
+        return "chest"
+    }
+    if k == "head" {
+        return "head"
+    }
+    if k == "leftarm" || k == "leftupperarm" || k == "upperarml" || k == "lupperarm" || k == "arml" {
+        return "upper_arm_l"
+    }
+    if k == "leftforearm" || k == "leftlowerarm" || k == "lowerarml" || k == "lforearm" || k == "forearml" {
+        return "lower_arm_l"
+    }
+    if k == "lefthand" || k == "handl" || k == "lhand" {
+        return "hand_l"
+    }
+    if k == "rightarm" || k == "rightupperarm" || k == "upperarmr" || k == "rupperarm" || k == "armr" {
+        return "upper_arm_r"
+    }
+    if k == "rightforearm" || k == "rightlowerarm" || k == "lowerarmr" || k == "rforearm" || k == "forearmr" {
+        return "lower_arm_r"
+    }
+    if k == "righthand" || k == "handr" || k == "rhand" {
+        return "hand_r"
+    }
+    if k == "leftupleg" || k == "leftupperleg" || k == "thighl" || k == "lthigh" || k == "legl" || k == "upperlegl" {
+        return "leg_l"
+    }
+    if k == "rightupleg" || k == "rightupperleg" || k == "thighr" || k == "rthigh" || k == "legr" || k == "upperlegr" {
+        return "leg_r"
+    }
+    raw.clone()
+}
+
+/// Paired source-to-destination joint indices used by `retarget_clip`.
+@derive(Copy)
+pub struct BonePair {
+    pub src_joint: u32,
+    pub dst_joint: u32,
+}
+
+/// Bone correspondence table and root height scale for humanoid clip retargeting.
+pub struct RetargetMap {
+    pub pairs: Vec<BonePair>,
+    pub root_scale: f32,
+}
+
+priv fn world_hip_height(skel: Skeleton) -> f32 {
+    let n = skel.joints.len()
+    let pose = rest_pose(skel)
+    let worlds = make_matrix_buffer(n)
+    compute_global_transforms(skel, pose, mut worlds)
+    for i in 0..n {
+        if canonical_bone_name(skel.joints[i].name) == "hips" {
+            return abs_f32(worlds[i].w_axis.y)
+        }
+    }
+    if n > 0u64 { abs_f32(worlds[0u64].w_axis.y) } else { 1.0 }
+}
+
+/// Matches humanoid joints across differing rig naming conventions and computes root height scale.
+pub fn auto_match_humanoid(src: Skeleton, dst: Skeleton) -> RetargetMap {
+    let pairs: Vec<BonePair> = Vec.new()
+    for di in 0..dst.joints.len() {
+        let dst_canon = canonical_bone_name(dst.joints[di].name)
+        for si in 0..src.joints.len() {
+            let src_canon = canonical_bone_name(src.joints[si].name)
+            if src_canon == dst_canon {
+                pairs.push(BonePair {
+                    src_joint: si.to_u32(),
+                    dst_joint: di.to_u32(),
+                })
+                break
+            }
+        }
+    }
+    let src_h = world_hip_height(src)
+    let dst_h = world_hip_height(dst)
+    let root_scale = if src_h > 1.0e-4 && dst_h > 1.0e-4 && std.f32.is_finite(dst_h / src_h) {
+        dst_h / src_h
+    } else {
+        1.0
+    }
+    RetargetMap { pairs, root_scale }
+}
+
+priv fn map_find_dst(map: RetargetMap, src_joint: u32) -> Option<u32> {
+    for i in 0..map.pairs.len() {
+        if map.pairs[i].src_joint == src_joint {
+            return .Some(map.pairs[i].dst_joint)
+        }
+    }
+    .None
+}
+
+/// Retargets `src_clip` from `src_skel` onto `dst_skel` using `map`.
+pub fn retarget_clip(
+    src_clip: AnimationClip,
+    src_skel: Skeleton,
+    dst_skel: Skeleton,
+    map: RetargetMap,
+) -> AnimationClip {
+    let scale = if std.f32.is_finite(map.root_scale) && map.root_scale > 0.0 {
+        map.root_scale
+    } else {
+        1.0
+    }
+    let out_tracks: Vec<JointTrack> = Vec.new()
+    for i in 0..src_clip.tracks.len() {
+        let tr = src_clip.tracks[i]
+        let dst_idx = match map_find_dst(map, tr.joint_index) {
+            .Some(di) => di,
+            .None => continue,
+        }
+        let si = tr.joint_index.to_u64()
+        let di = dst_idx.to_u64()
+        if si >= src_skel.joints.len() || di >= dst_skel.joints.len() {
+            continue
+        }
+        let src_joint = src_skel.joints[si]
+        let dst_joint = dst_skel.joints[di]
+        let src_rest_inv = src_joint.rest_rot.normalize_or_identity().conjugate()
+        let dst_rest_rot = dst_joint.rest_rot.normalize_or_identity()
+
+        let out_pos: Vec<KeyframeVec3> = Vec.with_capacity(tr.pos_keys.len())
+        for k in 0..tr.pos_keys.len() {
+            let kf = tr.pos_keys[k]
+            let delta = kf.value.sub(src_joint.rest_pos)
+            out_pos.push(KeyframeVec3 {
+                time_s: kf.time_s,
+                value: dst_joint.rest_pos.add(delta.scale(scale)),
+            })
+        }
+
+        let out_rot: Vec<KeyframeQuat> = Vec.with_capacity(tr.rot_keys.len())
+        for k in 0..tr.rot_keys.len() {
+            let kf = tr.rot_keys[k]
+            let delta_rot = src_rest_inv.mul(kf.value.normalize_or_identity())
+            out_rot.push(KeyframeQuat {
+                time_s: kf.time_s,
+                value: dst_rest_rot.mul(delta_rot).normalize_or_identity(),
+            })
+        }
+
+        let out_scale: Vec<KeyframeVec3> = Vec.with_capacity(tr.scale_keys.len())
+        for k in 0..tr.scale_keys.len() {
+            out_scale.push(tr.scale_keys[k])
+        }
+
+        out_tracks.push(JointTrack {
+            joint_index: dst_idx,
+            pos_keys: out_pos,
+            rot_keys: out_rot,
+            scale_keys: out_scale,
+        })
+    }
+    AnimationClip {
+        name: src_clip.name.clone(),
+        duration_s: src_clip.duration_s,
+        tracks: out_tracks,
+    }
+}

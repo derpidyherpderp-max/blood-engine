@@ -52,8 +52,12 @@ typedef struct RenderInstance {
     float emissive;
     uint32_t mesh_id;
     uint32_t entity_id;
+    uint32_t tex_id;
+    uint32_t material_id;
+    uint32_t flags;
+    uint32_t pad0;
 } RenderInstance;
-_Static_assert(sizeof(RenderInstance) == 96, "RenderInstance: size");
+_Static_assert(sizeof(RenderInstance) == 112, "RenderInstance: size");
 _Static_assert(_Alignof(RenderInstance) == 4, "RenderInstance: align");
 _Static_assert(offsetof(RenderInstance, model_c0) == 0, "RenderInstance.model_c0: offset");
 _Static_assert(offsetof(RenderInstance, model_c1) == 16, "RenderInstance.model_c1: offset");
@@ -67,6 +71,10 @@ _Static_assert(offsetof(RenderInstance, roughness) == 80, "RenderInstance.roughn
 _Static_assert(offsetof(RenderInstance, emissive) == 84, "RenderInstance.emissive: offset");
 _Static_assert(offsetof(RenderInstance, mesh_id) == 88, "RenderInstance.mesh_id: offset");
 _Static_assert(offsetof(RenderInstance, entity_id) == 92, "RenderInstance.entity_id: offset");
+_Static_assert(offsetof(RenderInstance, tex_id) == 96, "RenderInstance.tex_id: offset");
+_Static_assert(offsetof(RenderInstance, material_id) == 100, "RenderInstance.material_id: offset");
+_Static_assert(offsetof(RenderInstance, flags) == 104, "RenderInstance.flags: offset");
+_Static_assert(offsetof(RenderInstance, pad0) == 108, "RenderInstance.pad0: offset");
 
 typedef struct CameraFrame {
     float view_proj[16];
@@ -92,6 +100,124 @@ _Static_assert(offsetof(CameraFrame, sun_dx) == 144, "CameraFrame.sun_dx: offset
 _Static_assert(offsetof(CameraFrame, sun_dy) == 148, "CameraFrame.sun_dy: offset");
 _Static_assert(offsetof(CameraFrame, sun_dz) == 152, "CameraFrame.sun_dz: offset");
 _Static_assert(offsetof(CameraFrame, sun_intensity) == 156, "CameraFrame.sun_intensity: offset");
+
+typedef struct GpuLight {
+    float px;
+    float py;
+    float pz;
+    float range;
+    float r;
+    float g;
+    float b;
+    float intensity;
+    float dx;
+    float dy;
+    float dz;
+    uint32_t kind;
+} GpuLight;
+_Static_assert(sizeof(GpuLight) == 48, "GpuLight: size");
+_Static_assert(_Alignof(GpuLight) == 4, "GpuLight: align");
+_Static_assert(offsetof(GpuLight, px) == 0, "GpuLight.px: offset");
+_Static_assert(offsetof(GpuLight, py) == 4, "GpuLight.py: offset");
+_Static_assert(offsetof(GpuLight, pz) == 8, "GpuLight.pz: offset");
+_Static_assert(offsetof(GpuLight, range) == 12, "GpuLight.range: offset");
+_Static_assert(offsetof(GpuLight, r) == 16, "GpuLight.r: offset");
+_Static_assert(offsetof(GpuLight, g) == 20, "GpuLight.g: offset");
+_Static_assert(offsetof(GpuLight, b) == 24, "GpuLight.b: offset");
+_Static_assert(offsetof(GpuLight, intensity) == 28, "GpuLight.intensity: offset");
+_Static_assert(offsetof(GpuLight, dx) == 32, "GpuLight.dx: offset");
+_Static_assert(offsetof(GpuLight, dy) == 36, "GpuLight.dy: offset");
+_Static_assert(offsetof(GpuLight, dz) == 40, "GpuLight.dz: offset");
+_Static_assert(offsetof(GpuLight, kind) == 44, "GpuLight.kind: offset");
+
+typedef struct PostProcessConfig {
+    uint32_t render_path;
+    uint32_t shading_mode;
+    uint32_t flags;
+    float bloom_threshold;
+    float bloom_intensity;
+    float exposure;
+    float ssao_radius;
+    float ssao_strength;
+    float fog_density;
+    float fog_r;
+    float fog_g;
+    float fog_b;
+} PostProcessConfig;
+_Static_assert(sizeof(PostProcessConfig) == 48, "PostProcessConfig: size");
+_Static_assert(_Alignof(PostProcessConfig) == 4, "PostProcessConfig: align");
+_Static_assert(offsetof(PostProcessConfig, render_path) == 0, "PostProcessConfig.render_path: offset");
+_Static_assert(offsetof(PostProcessConfig, shading_mode) == 4, "PostProcessConfig.shading_mode: offset");
+_Static_assert(offsetof(PostProcessConfig, flags) == 8, "PostProcessConfig.flags: offset");
+_Static_assert(offsetof(PostProcessConfig, bloom_threshold) == 12, "PostProcessConfig.bloom_threshold: offset");
+_Static_assert(offsetof(PostProcessConfig, bloom_intensity) == 16, "PostProcessConfig.bloom_intensity: offset");
+_Static_assert(offsetof(PostProcessConfig, exposure) == 20, "PostProcessConfig.exposure: offset");
+_Static_assert(offsetof(PostProcessConfig, ssao_radius) == 24, "PostProcessConfig.ssao_radius: offset");
+_Static_assert(offsetof(PostProcessConfig, ssao_strength) == 28, "PostProcessConfig.ssao_strength: offset");
+_Static_assert(offsetof(PostProcessConfig, fog_density) == 32, "PostProcessConfig.fog_density: offset");
+_Static_assert(offsetof(PostProcessConfig, fog_r) == 36, "PostProcessConfig.fog_r: offset");
+_Static_assert(offsetof(PostProcessConfig, fog_g) == 40, "PostProcessConfig.fog_g: offset");
+_Static_assert(offsetof(PostProcessConfig, fog_b) == 44, "PostProcessConfig.fog_b: offset");
+
+typedef struct Sprite2DInstance {
+    float x;
+    float y;
+    float w;
+    float h;
+    float r;
+    float g;
+    float b;
+    float a;
+    float u0;
+    float v0;
+    float u1;
+    float v1;
+    uint32_t tex_id;
+    uint32_t tile_mask;
+    int32_t z_order;
+    uint32_t flags;
+} Sprite2DInstance;
+_Static_assert(sizeof(Sprite2DInstance) == 64, "Sprite2DInstance: size");
+_Static_assert(_Alignof(Sprite2DInstance) == 4, "Sprite2DInstance: align");
+_Static_assert(offsetof(Sprite2DInstance, x) == 0, "Sprite2DInstance.x: offset");
+_Static_assert(offsetof(Sprite2DInstance, y) == 4, "Sprite2DInstance.y: offset");
+_Static_assert(offsetof(Sprite2DInstance, w) == 8, "Sprite2DInstance.w: offset");
+_Static_assert(offsetof(Sprite2DInstance, h) == 12, "Sprite2DInstance.h: offset");
+_Static_assert(offsetof(Sprite2DInstance, r) == 16, "Sprite2DInstance.r: offset");
+_Static_assert(offsetof(Sprite2DInstance, g) == 20, "Sprite2DInstance.g: offset");
+_Static_assert(offsetof(Sprite2DInstance, b) == 24, "Sprite2DInstance.b: offset");
+_Static_assert(offsetof(Sprite2DInstance, a) == 28, "Sprite2DInstance.a: offset");
+_Static_assert(offsetof(Sprite2DInstance, u0) == 32, "Sprite2DInstance.u0: offset");
+_Static_assert(offsetof(Sprite2DInstance, v0) == 36, "Sprite2DInstance.v0: offset");
+_Static_assert(offsetof(Sprite2DInstance, u1) == 40, "Sprite2DInstance.u1: offset");
+_Static_assert(offsetof(Sprite2DInstance, v1) == 44, "Sprite2DInstance.v1: offset");
+_Static_assert(offsetof(Sprite2DInstance, tex_id) == 48, "Sprite2DInstance.tex_id: offset");
+_Static_assert(offsetof(Sprite2DInstance, tile_mask) == 52, "Sprite2DInstance.tile_mask: offset");
+_Static_assert(offsetof(Sprite2DInstance, z_order) == 56, "Sprite2DInstance.z_order: offset");
+_Static_assert(offsetof(Sprite2DInstance, flags) == 60, "Sprite2DInstance.flags: offset");
+
+typedef struct Light2DInstance {
+    float x;
+    float y;
+    float radius;
+    float falloff;
+    float r;
+    float g;
+    float b;
+    float intensity;
+    uint32_t kind;
+} Light2DInstance;
+_Static_assert(sizeof(Light2DInstance) == 36, "Light2DInstance: size");
+_Static_assert(_Alignof(Light2DInstance) == 4, "Light2DInstance: align");
+_Static_assert(offsetof(Light2DInstance, x) == 0, "Light2DInstance.x: offset");
+_Static_assert(offsetof(Light2DInstance, y) == 4, "Light2DInstance.y: offset");
+_Static_assert(offsetof(Light2DInstance, radius) == 8, "Light2DInstance.radius: offset");
+_Static_assert(offsetof(Light2DInstance, falloff) == 12, "Light2DInstance.falloff: offset");
+_Static_assert(offsetof(Light2DInstance, r) == 16, "Light2DInstance.r: offset");
+_Static_assert(offsetof(Light2DInstance, g) == 20, "Light2DInstance.g: offset");
+_Static_assert(offsetof(Light2DInstance, b) == 24, "Light2DInstance.b: offset");
+_Static_assert(offsetof(Light2DInstance, intensity) == 28, "Light2DInstance.intensity: offset");
+_Static_assert(offsetof(Light2DInstance, kind) == 32, "Light2DInstance.kind: offset");
 
 typedef struct InputSnapshot {
     uint8_t should_close;
@@ -213,8 +339,25 @@ typedef struct EditorUiState {
     uint8_t pad0;
     uint8_t pad1;
     uint8_t pad2;
+    uint32_t active_light_count;
+    uint32_t active_sprite_count;
+    float seq_time;
+    float seq_duration;
+    uint8_t render_path;
+    uint8_t shading_mode;
+    uint8_t mode_2d;
+    uint8_t enable_shadows;
+    uint8_t enable_ssao;
+    uint8_t enable_bloom;
+    uint8_t active_material_preset;
+    uint8_t tilemap_brush;
+    uint8_t seq_playing;
+    uint8_t act_toggle_seq;
+    uint8_t pad3;
+    uint8_t pad4;
+    uint32_t pad5;
 } EditorUiState;
-_Static_assert(sizeof(EditorUiState) == 112, "EditorUiState: size");
+_Static_assert(sizeof(EditorUiState) == 144, "EditorUiState: size");
 _Static_assert(_Alignof(EditorUiState) == 8, "EditorUiState: align");
 _Static_assert(offsetof(EditorUiState, selected_entity_id) == 0, "EditorUiState.selected_entity_id: offset");
 _Static_assert(offsetof(EditorUiState, entity_count) == 4, "EditorUiState.entity_count: offset");
@@ -258,6 +401,23 @@ _Static_assert(offsetof(EditorUiState, act_reparent_root) == 108, "EditorUiState
 _Static_assert(offsetof(EditorUiState, pad0) == 109, "EditorUiState.pad0: offset");
 _Static_assert(offsetof(EditorUiState, pad1) == 110, "EditorUiState.pad1: offset");
 _Static_assert(offsetof(EditorUiState, pad2) == 111, "EditorUiState.pad2: offset");
+_Static_assert(offsetof(EditorUiState, active_light_count) == 112, "EditorUiState.active_light_count: offset");
+_Static_assert(offsetof(EditorUiState, active_sprite_count) == 116, "EditorUiState.active_sprite_count: offset");
+_Static_assert(offsetof(EditorUiState, seq_time) == 120, "EditorUiState.seq_time: offset");
+_Static_assert(offsetof(EditorUiState, seq_duration) == 124, "EditorUiState.seq_duration: offset");
+_Static_assert(offsetof(EditorUiState, render_path) == 128, "EditorUiState.render_path: offset");
+_Static_assert(offsetof(EditorUiState, shading_mode) == 129, "EditorUiState.shading_mode: offset");
+_Static_assert(offsetof(EditorUiState, mode_2d) == 130, "EditorUiState.mode_2d: offset");
+_Static_assert(offsetof(EditorUiState, enable_shadows) == 131, "EditorUiState.enable_shadows: offset");
+_Static_assert(offsetof(EditorUiState, enable_ssao) == 132, "EditorUiState.enable_ssao: offset");
+_Static_assert(offsetof(EditorUiState, enable_bloom) == 133, "EditorUiState.enable_bloom: offset");
+_Static_assert(offsetof(EditorUiState, active_material_preset) == 134, "EditorUiState.active_material_preset: offset");
+_Static_assert(offsetof(EditorUiState, tilemap_brush) == 135, "EditorUiState.tilemap_brush: offset");
+_Static_assert(offsetof(EditorUiState, seq_playing) == 136, "EditorUiState.seq_playing: offset");
+_Static_assert(offsetof(EditorUiState, act_toggle_seq) == 137, "EditorUiState.act_toggle_seq: offset");
+_Static_assert(offsetof(EditorUiState, pad3) == 138, "EditorUiState.pad3: offset");
+_Static_assert(offsetof(EditorUiState, pad4) == 139, "EditorUiState.pad4: offset");
+_Static_assert(offsetof(EditorUiState, pad5) == 140, "EditorUiState.pad5: offset");
 
 typedef struct HierarchyItem {
     uint32_t entity_id;
@@ -315,8 +475,9 @@ extern "C" {
 
 int32_t gfx_init(const char* title, int32_t width, int32_t height);
 int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);
+int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len);
 void gfx_poll_input(InputSnapshot* out);
-void gfx_submit_frame(const CameraFrame* cam, const RenderInstance* instances, size_t inst_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);
+void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post, const GpuLight* lights, size_t light_count, const RenderInstance* instances, size_t inst_count, const Sprite2DInstance* sprites, size_t sprite_count, const Light2DInstance* lights2d, size_t light2d_count, const HierarchyItem* hierarchy, size_t hier_count, const AssetEntry* assets, size_t asset_count, const ConsoleEntry* logs, size_t log_count, EditorUiState* ui);
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y);
 int32_t gfx_readback_rgba(uint8_t* out_rgba, size_t out_len, int32_t width, int32_t height);
 void gfx_shutdown(void);

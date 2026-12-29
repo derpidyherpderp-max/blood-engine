@@ -1,0 +1,20 @@
+/// Pure AAA rendering, OpenPBR material graph, clustered Forward+/Deferred frame graph,
+/// CSM shadows, post-processing, procedural textures, and 2D pipeline for Blood Engine (M2).
+Package {
+    name: "blood_render"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "blood_abi" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "gpu", source: .Blood }
+        Dep { name: "materials", source: .Blood }
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "noise", source: .Blood }
+        Dep { name: "color", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

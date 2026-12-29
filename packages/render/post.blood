@@ -1,0 +1,260 @@
+/// Post-processing volume blending and smooth cubic `VirtualCameraBrain` rig transitions.
+namespace blood_render
+
+pub const POST_FLAG_CSM: u32 = 1u32
+pub const POST_FLAG_IBL: u32 = 2u32
+pub const POST_FLAG_SSAO: u32 = 4u32
+pub const POST_FLAG_BLOOM: u32 = 8u32
+pub const POST_FLAG_MODE_2D: u32 = 16u32
+
+/// Axis-aligned spatial post-processing override volume blended by priority and distance falloff.
+pub struct PostProcessVolume {
+    pub center: math.Vec3
+    pub half_extents: math.Vec3
+    pub priority: i32
+    pub blend_distance: f32
+    pub bloom_threshold: f32
+    pub bloom_intensity: f32
+    pub exposure: f32
+    pub ssao_radius: f32
+    pub ssao_strength: f32
+    pub fog_density: f32
+    pub fog_color: math.Vec3
+}
+
+/// Returns a sensible default `blood_abi.PostProcessConfig` for Forward+ PBR rendering.
+pub fn default_post_config() -> blood_abi.PostProcessConfig {
+    blood_abi.PostProcessConfig {
+        render_path: 0u32,
+        shading_mode: 0u32,
+        flags: POST_FLAG_CSM | POST_FLAG_IBL | POST_FLAG_SSAO | POST_FLAG_BLOOM,
+        bloom_threshold: 1.05,
+        bloom_intensity: 0.25,
+        exposure: 1.0,
+        ssao_radius: 0.45,
+        ssao_strength: 0.65,
+        fog_density: 0.012,
+        fog_r: 0.14,
+        fog_g: 0.17,
+        fog_b: 0.24,
+    }
+}
+
+/// Computes smooth cubic blend weight in `[0, 1]` for `cam_pos` relative to `vol`.
+pub fn volume_weight(vol: PostProcessVolume, cam_pos: math.Vec3) -> f32 {
+    let hx = std.f32.max(vol.half_extents.x, 0.0)
+    let hy = std.f32.max(vol.half_extents.y, 0.0)
+    let hz = std.f32.max(vol.half_extents.z, 0.0)
+    let dx = std.f32.max((cam_pos.x - vol.center.x).abs() - hx, 0.0)
+    let dy = std.f32.max((cam_pos.y - vol.center.y).abs() - hy, 0.0)
+    let dz = std.f32.max((cam_pos.z - vol.center.z).abs() - hz, 0.0)
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist <= 0.0 { return 1.0 }
+    if !std.f32.is_finite(dist) || !std.f32.is_finite(vol.blend_distance) || vol.blend_distance <= 0.0 {
+        return 0.0
+    }
+    if dist >= vol.blend_distance { return 0.0 }
+    let t = 1.0 - dist / vol.blend_distance
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn safe_lerp_nonneg(a: f32, b: f32, w: f32, hi: f32) -> f32 {
+    let sa = if std.f32.is_finite(a) { std.f32.clamp(a, 0.0, hi) } else { 0.0 }
+    let sb = if std.f32.is_finite(b) { std.f32.clamp(b, 0.0, hi) } else { sa }
+    std.f32.clamp(std.f32.lerp(sa, sb, w), 0.0, hi)
+}
+
+/// Blends `volumes` over `base` ordered by ascending `priority` at `cam_pos`.
+/// All output parameters are clamped to finite, physically safe ranges.
+pub fn blend_post_volumes(
+    base: blood_abi.PostProcessConfig,
+    volumes: [PostProcessVolume],
+    cam_pos: math.Vec3,
+) -> blood_abi.PostProcessConfig {
+    let out = blood_abi.PostProcessConfig {
+        render_path: base.render_path,
+        shading_mode: base.shading_mode,
+        flags: base.flags,
+        bloom_threshold: if std.f32.is_finite(base.bloom_threshold) { std.f32.clamp(base.bloom_threshold, 0.0, 32.0) } else { 1.0 },
+        bloom_intensity: if std.f32.is_finite(base.bloom_intensity) { std.f32.clamp(base.bloom_intensity, 0.0, 8.0) } else { 0.25 },
+        exposure: if std.f32.is_finite(base.exposure) { std.f32.clamp(base.exposure, 0.05, 16.0) } else { 1.0 },
+        ssao_radius: if std.f32.is_finite(base.ssao_radius) { std.f32.clamp(base.ssao_radius, 0.0, 10.0) } else { 0.45 },
+        ssao_strength: if std.f32.is_finite(base.ssao_strength) { std.f32.clamp(base.ssao_strength, 0.0, 4.0) } else { 0.65 },
+        fog_density: if std.f32.is_finite(base.fog_density) { std.f32.clamp(base.fog_density, 0.0, 2.0) } else { 0.0 },
+        fog_r: if std.f32.is_finite(base.fog_r) { std.f32.clamp(base.fog_r, 0.0, 10.0) } else { 0.14 },
+        fog_g: if std.f32.is_finite(base.fog_g) { std.f32.clamp(base.fog_g, 0.0, 10.0) } else { 0.17 },
+        fog_b: if std.f32.is_finite(base.fog_b) { std.f32.clamp(base.fog_b, 0.0, 10.0) } else { 0.24 },
+    }
+    let n = volumes.len()
+    if n == 0 { return out }
+
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    for i in 1..n {
+        let key = order[i]
+        let key_p = volumes[key].priority
+        let j = i
+        while j > 0 && volumes[order[j - 1]].priority > key_p {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    for k in 0..n {
+        let v = volumes[order[k]]
+        let w = volume_weight(v, cam_pos)
+        if w <= 0.0 { continue }
+        out.bloom_threshold = safe_lerp_nonneg(out.bloom_threshold, v.bloom_threshold, w, 32.0)
+        out.bloom_intensity = safe_lerp_nonneg(out.bloom_intensity, v.bloom_intensity, w, 8.0)
+        out.exposure = std.f32.clamp(safe_lerp_nonneg(out.exposure, v.exposure, w, 16.0), 0.05, 16.0)
+        out.ssao_radius = safe_lerp_nonneg(out.ssao_radius, v.ssao_radius, w, 10.0)
+        out.ssao_strength = safe_lerp_nonneg(out.ssao_strength, v.ssao_strength, w, 4.0)
+        out.fog_density = safe_lerp_nonneg(out.fog_density, v.fog_density, w, 2.0)
+        out.fog_r = safe_lerp_nonneg(out.fog_r, v.fog_color.x, w, 10.0)
+        out.fog_g = safe_lerp_nonneg(out.fog_g, v.fog_color.y, w, 10.0)
+        out.fog_b = safe_lerp_nonneg(out.fog_b, v.fog_color.z, w, 10.0)
+    }
+    out
+}
+
+/// Cinemachine-style virtual camera rig preset.
+@derive(Copy, Eq)
+pub struct VirtualCameraRig {
+    pub id: u32
+    pub pos: math.Vec3
+    pub target: math.Vec3
+    pub fov_deg: f32
+    pub priority: i32
+    pub blend_time_s: f32
+}
+
+/// Constructs a `VirtualCameraRig` with clamped FOV and non-negative blend time.
+pub fn VirtualCameraRig.new(
+    id: u32,
+    pos: math.Vec3,
+    target: math.Vec3,
+    fov_deg: f32,
+    priority: i32,
+    blend_time_s: f32,
+) -> VirtualCameraRig {
+    VirtualCameraRig {
+        id,
+        pos,
+        target,
+        fov_deg: std.f32.clamp(fov_deg, 10.0, 140.0),
+        priority,
+        blend_time_s: std.f32.max(blend_time_s, 0.0),
+    }
+}
+
+/// Manages active virtual camera selection and smooth cubic ease blending.
+pub struct VirtualCameraBrain {
+    pub rigs: Vec<VirtualCameraRig>
+    pub active_id: u32
+    pub from_pos: math.Vec3
+    pub from_target: math.Vec3
+    pub from_fov_deg: f32
+    pub cur_pos: math.Vec3
+    pub cur_target: math.Vec3
+    pub cur_fov_deg: f32
+    pub blend_elapsed: f32
+    pub blend_duration: f32
+    pub blending: bool
+}
+
+/// Initializes a `VirtualCameraBrain` snapped to `initial`.
+pub fn VirtualCameraBrain.new(initial: VirtualCameraRig) -> VirtualCameraBrain {
+    VirtualCameraBrain {
+        rigs: [initial],
+        active_id: initial.id,
+        from_pos: initial.pos,
+        from_target: initial.target,
+        from_fov_deg: initial.fov_deg,
+        cur_pos: initial.pos,
+        cur_target: initial.target,
+        cur_fov_deg: initial.fov_deg,
+        blend_elapsed: 0.0,
+        blend_duration: 0.0,
+        blending: false,
+    }
+}
+
+/// Registers or replaces a camera rig sharing `rig.id`.
+pub fn VirtualCameraBrain.add_rig(mut b: VirtualCameraBrain, rig: VirtualCameraRig) {
+    for i in 0..b.rigs.len() {
+        if b.rigs[i].id == rig.id {
+            b.rigs[i] = rig
+            return
+        }
+    }
+    b.rigs.push(rig)
+}
+
+priv fn find_rig_index(b: VirtualCameraBrain, id: u32) -> i32 {
+    for i in 0..b.rigs.len() {
+        if b.rigs[i].id == id { return i.to_i32() }
+    }
+    -1
+}
+
+/// Begins a smooth cubic blend to rig `id`. Returns `false` if `id` is unknown.
+pub fn VirtualCameraBrain.set_active(mut b: VirtualCameraBrain, id: u32) -> bool {
+    let idx = find_rig_index(b, id)
+    if idx < 0 { return false }
+    let rig = b.rigs[idx.to_u64()]
+    b.active_id = id
+    b.from_pos = b.cur_pos
+    b.from_target = b.cur_target
+    b.from_fov_deg = b.cur_fov_deg
+    b.blend_elapsed = 0.0
+    b.blend_duration = rig.blend_time_s
+    if rig.blend_time_s <= 1.0e-5 {
+        b.cur_pos = rig.pos
+        b.cur_target = rig.target
+        b.cur_fov_deg = rig.fov_deg
+        b.blending = false
+    } else {
+        b.blending = true
+    }
+    true
+}
+
+/// Advances camera blending by `dt` seconds using smoothstep cubic easing.
+pub fn VirtualCameraBrain.step(mut b: VirtualCameraBrain, dt: f32) {
+    if !b.blending { return }
+    let idx = find_rig_index(b, b.active_id)
+    if idx < 0 {
+        b.blending = false
+        return
+    }
+    let rig = b.rigs[idx.to_u64()]
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 { dt } else { 0.0 }
+    b.blend_elapsed += safe_dt
+    let u = if b.blend_duration > 1.0e-5 {
+        std.f32.clamp(b.blend_elapsed / b.blend_duration, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    let eased = u * u * (3.0 - 2.0 * u)
+    b.cur_pos = b.from_pos.lerp(rig.pos, eased)
+    b.cur_target = b.from_target.lerp(rig.target, eased)
+    b.cur_fov_deg = std.f32.lerp(b.from_fov_deg, rig.fov_deg, eased)
+    if u >= 1.0 {
+        b.cur_pos = rig.pos
+        b.cur_target = rig.target
+        b.cur_fov_deg = rig.fov_deg
+        b.blending = false
+    }
+}
+
+/// Builds the current reverse-Z infinite perspective view-projection matrix.
+pub fn VirtualCameraBrain.view_proj(b: VirtualCameraBrain, aspect: f32, near_z: f32) -> math.Mat4 {
+    let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 { aspect } else { 1.7777778 }
+    let safe_near = if std.f32.is_finite(near_z) && near_z > 0.01 { near_z } else { 0.1 }
+    let fov_rad = b.cur_fov_deg * (std.f32.PI / 180.0)
+    let proj = math.Mat4.perspective_infinite_reverse_rh(fov_rad, safe_aspect, safe_near)
+    let view = math.Mat4.look_at_rh(b.cur_pos, b.cur_target, math.Vec3.Y)
+    proj.mul(view)
+}

@@ -1,0 +1,330 @@
+/// Pure 2D rendering pipeline: orthographic `[0,1]` camera, sprite conversion,
+/// auto-tiled `Tilemap2D` with collider run merging, and `Light2D` descriptors.
+namespace blood_render
+
+/// 2D orthographic camera centered at `(x, y)` in world units (`+Y` up, `[0,1]` depth).
+@derive(Copy, Eq)
+pub struct Camera2D {
+    pub x: f32
+    pub y: f32
+    pub zoom: f32
+    pub viewport_w: f32
+    pub viewport_h: f32
+}
+
+/// Constructs a `Camera2D` with guarded zoom and viewport dimensions.
+pub fn Camera2D.new(x: f32, y: f32, zoom: f32, viewport_w: f32, viewport_h: f32) -> Camera2D {
+    Camera2D {
+        x,
+        y,
+        zoom: if std.f32.is_finite(zoom) && zoom > 0.01 { zoom } else { 1.0 },
+        viewport_w: if std.f32.is_finite(viewport_w) && viewport_w > 1.0 { viewport_w } else { 1280.0 },
+        viewport_h: if std.f32.is_finite(viewport_h) && viewport_h > 1.0 { viewport_h } else { 720.0 },
+    }
+}
+
+/// Builds the right-handed `[0,1]` orthographic projection matrix for `c`.
+pub fn Camera2D.view_proj(c: Camera2D) -> math.Mat4 {
+    let inv_zoom = 1.0 / std.f32.max(c.zoom, 0.01)
+    let half_w = c.viewport_w * 0.5 * inv_zoom
+    let half_h = c.viewport_h * 0.5 * inv_zoom
+    math.Mat4.orthographic_rh_zo(
+        c.x - half_w,
+        c.x + half_w,
+        c.y - half_h,
+        c.y + half_h,
+        -100.0,
+        100.0,
+    )
+}
+
+/// Converts a screen-space pixel coordinate (`+Y` down) into 2D world space (`+Y` up).
+pub fn Camera2D.screen_to_world(c: Camera2D, sx: f32, sy: f32) -> math.Vec2 {
+    let inv_zoom = 1.0 / std.f32.max(c.zoom, 0.01)
+    let wx = c.x + (sx - c.viewport_w * 0.5) * inv_zoom
+    let wy = c.y + (c.viewport_h * 0.5 - sy) * inv_zoom
+    math.Vec2.new(wx, wy)
+}
+
+/// High-level 2D sprite instance mirroring `blood_abi.Sprite2DInstance` (64 bytes).
+@derive(Copy, Eq)
+pub struct Sprite2D {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+    pub tex_id: u32
+    pub tile_mask: u32
+    pub z_order: i32
+    pub flags: u32
+}
+
+/// Creates a full-UV opaque white `Sprite2D` at world position `(x, y)` with size `(w, h)`.
+pub fn Sprite2D.new(x: f32, y: f32, w: f32, h: f32, tex_id: u32) -> Sprite2D {
+    Sprite2D {
+        x,
+        y,
+        w,
+        h,
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+        u0: 0.0,
+        v0: 0.0,
+        u1: 1.0,
+        v1: 1.0,
+        tex_id,
+        tile_mask: 0u32,
+        z_order: 0,
+        flags: 0u32,
+    }
+}
+
+/// Converts `Sprite2D` into its `@repr(C)` `blood_abi.Sprite2DInstance` GPU record.
+pub fn Sprite2D.to_abi(s: Sprite2D) -> blood_abi.Sprite2DInstance {
+    blood_abi.Sprite2DInstance {
+        x: s.x,
+        y: s.y,
+        w: s.w,
+        h: s.h,
+        r: s.r,
+        g: s.g,
+        b: s.b,
+        a: s.a,
+        u0: s.u0,
+        v0: s.v0,
+        u1: s.u1,
+        v1: s.v1,
+        tex_id: s.tex_id,
+        tile_mask: s.tile_mask,
+        z_order: s.z_order,
+        flags: s.flags,
+    }
+}
+
+/// Merged axis-aligned 2D collision box emitted by `Tilemap2D.bake_collider_rects`.
+@derive(Copy, Eq, Show)
+pub struct ColliderRect2D {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// 4-bit NESW auto-tiled 2D grid (`+Y` up: bit0=N `y+1`, bit1=E `x+1`, bit2=S `y-1`, bit3=W `x-1`).
+pub struct Tilemap2D {
+    pub width: u32
+    pub height: u32
+    pub tile_size: f32
+    pub tiles: Vec<u16>
+    pub auto_masks: Vec<u8>
+}
+
+/// Allocates an empty `Tilemap2D` initialized to tile ID `0`.
+pub fn Tilemap2D.new(width: u32, height: u32, tile_size: f32) -> Tilemap2D {
+    let total = width.to_u64() * height.to_u64()
+    let tiles: Vec<u16> = Vec.with_capacity(total)
+    let auto_masks: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total {
+        tiles.push(0u16)
+        auto_masks.push(0u8)
+    }
+    Tilemap2D {
+        width,
+        height,
+        tile_size: if std.f32.is_finite(tile_size) && tile_size > 0.01 { tile_size } else { 1.0 },
+        tiles,
+        auto_masks,
+    }
+}
+
+/// Writes `tile_id` at `(x, y)` if inside bounds.
+pub fn Tilemap2D.set_tile(mut m: Tilemap2D, x: u32, y: u32, tile_id: u16) {
+    if x >= m.width || y >= m.height { return }
+    let idx = y.to_u64() * m.width.to_u64() + x.to_u64()
+    m.tiles[idx] = tile_id
+}
+
+/// Reads the tile ID at `(x, y)`, returning `0` when out of bounds.
+pub fn Tilemap2D.get_tile(m: Tilemap2D, x: u32, y: u32) -> u16 {
+    if x >= m.width || y >= m.height { return 0u16 }
+    m.tiles[y.to_u64() * m.width.to_u64() + x.to_u64()]
+}
+
+/// Computes the 4-bit NESW neighbor bitmask for every solid (`!= 0`) cell.
+/// Convention (`+Y` up): `1=North (y+1)`, `2=East (x+1)`, `4=South (y-1)`, `8=West (x-1)`.
+pub fn Tilemap2D.recompute_auto_tiles(mut m: Tilemap2D) {
+    let w = m.width
+    let h = m.height
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let idx = y.to_u64() * w.to_u64() + x.to_u64()
+            if m.tiles[idx] == 0u16 {
+                m.auto_masks[idx] = 0u8
+                continue
+            }
+            let mask: u8 = 0u8
+            if y + 1u32 < h && m.get_tile(x, y + 1u32) != 0u16 { mask = mask | 1u8 }
+            if x + 1u32 < w && m.get_tile(x + 1u32, y) != 0u16 { mask = mask | 2u8 }
+            if y > 0u32 && m.get_tile(x, y - 1u32) != 0u16 { mask = mask | 4u8 }
+            if x > 0u32 && m.get_tile(x - 1u32, y) != 0u16 { mask = mask | 8u8 }
+            m.auto_masks[idx] = mask
+        }
+    }
+}
+
+/// Appends GPU sprite instances for all solid tiles in `m`, carrying each cell's `tile_mask`.
+pub fn Tilemap2D.emit_sprites(
+    m: Tilemap2D,
+    origin_x: f32,
+    origin_y: f32,
+    tex_id: u32,
+    z_order: i32,
+    mut out: Vec<blood_abi.Sprite2DInstance>,
+) {
+    let w = m.width
+    let h = m.height
+    let ts = m.tile_size
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let idx = y.to_u64() * w.to_u64() + x.to_u64()
+            let tid = m.tiles[idx]
+            if tid == 0u16 { continue }
+            let mask = m.auto_masks[idx].to_u32()
+            // Subtle deterministic tint variation per tile ID for crisp visual readability.
+            let shade = if tid == 1u16 { 1.0 } else if tid == 2u16 { 0.85 } else { 0.72 }
+            out.push(blood_abi.Sprite2DInstance {
+                x: origin_x + x.to_f32() * ts,
+                y: origin_y + y.to_f32() * ts,
+                w: ts,
+                h: ts,
+                r: shade,
+                g: shade,
+                b: shade,
+                a: 1.0,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                tex_id,
+                tile_mask: mask,
+                z_order,
+                flags: 1u32,
+            })
+        }
+    }
+}
+
+/// Merges contiguous horizontal runs (and identical adjacent rows) of solid tiles into collider rects.
+pub fn Tilemap2D.bake_collider_rects(
+    m: Tilemap2D,
+    origin_x: f32,
+    origin_y: f32,
+) -> Vec<ColliderRect2D> {
+    let out: Vec<ColliderRect2D> = []
+    let w = m.width
+    let h = m.height
+    let ts = m.tile_size
+    let prev_starts: Vec<u32> = []
+    let prev_widths: Vec<u32> = []
+    let prev_rect_idx: Vec<u64> = []
+
+    for y in 0u32..h {
+        let cur_starts: Vec<u32> = []
+        let cur_widths: Vec<u32> = []
+        let cur_rect_idx: Vec<u64> = []
+        let x = 0u32
+        while x < w {
+            if m.get_tile(x, y) == 0u16 {
+                x += 1u32
+                continue
+            }
+            let start = x
+            while x < w && m.get_tile(x, y) != 0u16 {
+                x += 1u32
+            }
+            let run_w = x - start
+            // Extend matching vertical run from previous row if exact (start, run_w) match.
+            let merged_idx: i32 = -1
+            for pi in 0..prev_starts.len() {
+                if prev_starts[pi] == start && prev_widths[pi] == run_w {
+                    merged_idx = pi.to_i32()
+                    break
+                }
+            }
+            if merged_idx >= 0 {
+                let r_idx = prev_rect_idx[merged_idx.to_u64()]
+                out[r_idx].h += ts
+                cur_starts.push(start)
+                cur_widths.push(run_w)
+                cur_rect_idx.push(r_idx)
+            } else {
+                let r_idx = out.len()
+                out.push(ColliderRect2D {
+                    x: origin_x + start.to_f32() * ts,
+                    y: origin_y + y.to_f32() * ts,
+                    w: run_w.to_f32() * ts,
+                    h: ts,
+                })
+                cur_starts.push(start)
+                cur_widths.push(run_w)
+                cur_rect_idx.push(r_idx)
+            }
+        }
+        prev_starts = cur_starts
+        prev_widths = cur_widths
+        prev_rect_idx = cur_rect_idx
+    }
+    out
+}
+
+/// 2D light classification matching `blood_abi.Light2DInstance.kind`.
+@derive(Copy, Eq, Show)
+pub enum Light2DKind {
+    Point
+    Ambient
+    Spot
+}
+
+/// High-level 2D light descriptor converting cleanly to `blood_abi.Light2DInstance`.
+@derive(Copy, Eq)
+pub struct Light2D {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub falloff: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub intensity: f32
+    pub kind: Light2DKind
+}
+
+/// Converts `Light2D` into its `@repr(C)` `blood_abi.Light2DInstance` GPU record.
+pub fn Light2D.to_abi(l: Light2D) -> blood_abi.Light2DInstance {
+    let k: u32 = match l.kind {
+        .Point => 0u32
+        .Ambient => 1u32
+        .Spot => 2u32
+    }
+    blood_abi.Light2DInstance {
+        x: l.x,
+        y: l.y,
+        radius: l.radius,
+        falloff: l.falloff,
+        r: l.r,
+        g: l.g,
+        b: l.b,
+        intensity: l.intensity,
+        kind: k,
+    }
+}

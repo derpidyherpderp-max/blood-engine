@@ -16,7 +16,7 @@ struct MeshVertex {
     float v; // offset 28
 };
 
-// abi: size=96 align=4
+// abi: size=112 align=4
 struct RenderInstance {
     float model_c0[4]; // offset 0
     float model_c1[4]; // offset 16
@@ -30,6 +30,10 @@ struct RenderInstance {
     float emissive; // offset 84
     uint mesh_id; // offset 88
     uint entity_id; // offset 92
+    uint tex_id; // offset 96
+    uint material_id; // offset 100
+    uint flags; // offset 104
+    uint pad0; // offset 108
 };
 
 // abi: size=160 align=4
@@ -44,5 +48,70 @@ struct CameraFrame {
     float sun_dy; // offset 148
     float sun_dz; // offset 152
     float sun_intensity; // offset 156
+};
+
+// abi: size=48 align=4
+struct GpuLight {
+    float px; // offset 0
+    float py; // offset 4
+    float pz; // offset 8
+    float range; // offset 12
+    float r; // offset 16
+    float g; // offset 20
+    float b; // offset 24
+    float intensity; // offset 28
+    float dx; // offset 32
+    float dy; // offset 36
+    float dz; // offset 40
+    uint kind; // offset 44
+};
+
+// abi: size=48 align=4
+struct PostProcessConfig {
+    uint render_path; // offset 0
+    uint shading_mode; // offset 4
+    uint flags; // offset 8
+    float bloom_threshold; // offset 12
+    float bloom_intensity; // offset 16
+    float exposure; // offset 20
+    float ssao_radius; // offset 24
+    float ssao_strength; // offset 28
+    float fog_density; // offset 32
+    float fog_r; // offset 36
+    float fog_g; // offset 40
+    float fog_b; // offset 44
+};
+
+// abi: size=64 align=4
+struct Sprite2DInstance {
+    float x; // offset 0
+    float y; // offset 4
+    float w; // offset 8
+    float h; // offset 12
+    float r; // offset 16
+    float g; // offset 20
+    float b; // offset 24
+    float a; // offset 28
+    float u0; // offset 32
+    float v0; // offset 36
+    float u1; // offset 40
+    float v1; // offset 44
+    uint tex_id; // offset 48
+    uint tile_mask; // offset 52
+    int z_order; // offset 56
+    uint flags; // offset 60
+};
+
+// abi: size=36 align=4
+struct Light2DInstance {
+    float x; // offset 0
+    float y; // offset 4
+    float radius; // offset 8
+    float falloff; // offset 12
+    float r; // offset 16
+    float g; // offset 20
+    float b; // offset 24
+    float intensity; // offset 28
+    uint kind; // offset 32
 };
 

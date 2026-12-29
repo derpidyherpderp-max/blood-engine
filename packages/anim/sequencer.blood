@@ -1,0 +1,232 @@
+/// Deterministic curve sequencer built on `pkg/motion` (easing/springs) and `pkg/timeline` (exact ns/frame/time-ramp math).
+namespace blood_anim
+
+pub const EASE_LINEAR: u32 = 0u32
+pub const EASE_SMOOTHSTEP: u32 = 1u32
+pub const EASE_SNAP: u32 = 2u32
+pub const EASE_WHIP: u32 = 3u32
+pub const EASE_GLIDE: u32 = 4u32
+pub const EASE_CRISP: u32 = 5u32
+pub const EASE_EXIT: u32 = 6u32
+pub const EASE_SPRING_POP: u32 = 7u32
+
+/// Single scalar keyframe inside a sequencer track.
+@derive(Copy)
+pub struct SeqKeyframe {
+    pub time_s: f32,
+    pub value: f32,
+}
+
+/// Property animation track targeting an entity ID and named scalar channel.
+pub struct SeqTrack {
+    pub entity_id: u64,
+    pub property: str,
+    pub easing_id: u32,
+    pub keyframes: Vec<SeqKeyframe>,
+}
+
+/// Reusable sequence timeline asset containing tracks, duration, and nominal frame rate.
+pub struct SequenceAsset {
+    pub name: str,
+    pub duration_s: f32,
+    pub fps: u32,
+    pub tracks: Vec<SeqTrack>,
+}
+
+/// Deterministic playback cursor over a `SequenceAsset` tracked in exact nanoseconds via `pkg/timeline`.
+pub struct SequencePlayer {
+    pub asset: SequenceAsset,
+    pub time_ns: u64,
+    pub playing: bool,
+    pub looping: bool,
+    pub speed: f32,
+}
+
+priv fn safe_fps(raw_fps: u32) -> timeline.Fps {
+    if raw_fps < 1u32 {
+        60u32
+    } else if raw_fps > 240u32 {
+        240u32
+    } else {
+        raw_fps
+    }
+}
+
+priv fn secs_to_ns_clamped(t_s: f32, max_ns: u64) -> u64 {
+    if !std.f32.is_finite(t_s) || t_s <= 0.0 {
+        return 0u64
+    }
+    let ns = timeline.sec(t_s.to_f64())
+    if ns > max_ns { max_ns } else { ns }
+}
+
+/// Resolves a numeric easing ID into a `motion.Ease` preset.
+pub fn easing_from_id(id: u32) -> motion.Ease {
+    if id == EASE_SMOOTHSTEP {
+        motion.Ease.Smoothstep
+    } else if id == EASE_SNAP {
+        motion.Ease.snap()
+    } else if id == EASE_WHIP {
+        motion.Ease.whip()
+    } else if id == EASE_GLIDE {
+        motion.Ease.glide()
+    } else if id == EASE_CRISP {
+        motion.Ease.crisp()
+    } else if id == EASE_EXIT {
+        motion.Ease.exit()
+    } else {
+        motion.Ease.Linear
+    }
+}
+
+/// Evaluates an easing ID over normalized progress `u` in `[0, 1]` using `pkg/motion`.
+pub fn eval_easing(id: u32, u: f32) -> f32 {
+    let t = clamp01(u)
+    if id == EASE_SPRING_POP {
+        let dur = motion.POP.enter.duration * 2.5
+        let pose = motion.sample(motion.POP.enter, 0.0, 0.0, 1.0, t * dur)
+        return if std.f32.is_finite(pose.x) { pose.x } else { t }
+    }
+    let eased = motion.ease_at(easing_from_id(id), t)
+    if std.f32.is_finite(eased) { eased } else { t }
+}
+
+priv fn sample_seq_track_at_ns(tr: SeqTrack, t_ns: u64) -> f32 {
+    let n = tr.keyframes.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let t_s = timeline.to_secs_f32(t_ns)
+    if n == 1u64 || t_s <= tr.keyframes[0u64].time_s {
+        return tr.keyframes[0u64].value
+    }
+    if t_s >= tr.keyframes[n - 1u64].time_s {
+        return tr.keyframes[n - 1u64].value
+    }
+    for i in 0..(n - 1u64) {
+        let a = tr.keyframes[i]
+        let b = tr.keyframes[i + 1u64]
+        if t_s >= a.time_s && t_s <= b.time_s {
+            let start_ns = timeline.sec(max_f32(a.time_s, 0.0).to_f64())
+            let end_ns = timeline.sec(max_f32(b.time_s, 0.0).to_f64())
+            let dur_ns = if end_ns > start_ns { end_ns - start_ns } else { 0u64 }
+            let u = timeline.ramp(t_ns, start_ns, dur_ns)
+            let w = eval_easing(tr.easing_id, u)
+            return lerp_f32(a.value, b.value, w)
+        }
+    }
+    tr.keyframes[n - 1u64].value
+}
+
+/// Constructs a paused `SequencePlayer` positioned at time `0`.
+pub fn SequencePlayer.new(move asset: SequenceAsset, looping: bool) -> SequencePlayer {
+    SequencePlayer {
+        asset,
+        time_ns: 0u64,
+        playing: false,
+        looping,
+        speed: 1.0,
+    }
+}
+
+/// Starts playback on `p`.
+pub fn SequencePlayer.play(mut p: SequencePlayer) {
+    p.playing = true
+}
+
+/// Pauses playback on `p`.
+pub fn SequencePlayer.pause(mut p: SequencePlayer) {
+    p.playing = false
+}
+
+/// Returns the total sequence duration in nanoseconds.
+pub fn SequencePlayer.duration_ns(p: SequencePlayer) -> u64 {
+    if std.f32.is_finite(p.asset.duration_s) && p.asset.duration_s > 0.0 {
+        timeline.sec(p.asset.duration_s.to_f64())
+    } else {
+        0u64
+    }
+}
+
+/// Seeks deterministically to `time_s`, clamped into `[0, duration_s]`.
+pub fn SequencePlayer.scrub(mut p: SequencePlayer, time_s: f32) {
+    p.time_ns = secs_to_ns_clamped(time_s, p.duration_ns())
+}
+
+/// Seeks deterministically to integer `frame` using `timeline.frame_to_ns`.
+pub fn SequencePlayer.scrub_frame(mut p: SequencePlayer, frame: u64) {
+    let raw_ns = timeline.frame_to_ns(frame, safe_fps(p.asset.fps))
+    let dur = p.duration_ns()
+    p.time_ns = if raw_ns > dur { dur } else { raw_ns }
+}
+
+/// Returns the current playback time in seconds via `timeline.to_secs_f32`.
+pub fn SequencePlayer.current_time_s(p: SequencePlayer) -> f32 {
+    timeline.to_secs_f32(p.time_ns)
+}
+
+/// Returns the current integer frame index via `timeline.ns_to_frame`.
+pub fn SequencePlayer.current_frame(p: SequencePlayer) -> u64 {
+    timeline.ns_to_frame(p.time_ns, safe_fps(p.asset.fps))
+}
+
+/// Advances playback by `dt_s` seconds when playing (wrapping if `looping`, clamping otherwise).
+pub fn SequencePlayer.step(mut p: SequencePlayer, dt_s: f32) {
+    if !p.playing || !std.f32.is_finite(dt_s) || dt_s <= 0.0 {
+        return
+    }
+    let sp = if std.f32.is_finite(p.speed) && p.speed >= 0.0 { p.speed } else { 1.0 }
+    let delta_ns = timeline.sec((dt_s * sp).to_f64())
+    let dur = p.duration_ns()
+    if dur == 0u64 {
+        p.time_ns = 0u64
+        p.playing = false
+        return
+    }
+    let next = std.u64.saturating_add(p.time_ns, delta_ns)
+    if p.looping {
+        p.time_ns = next % dur
+    } else if next >= dur {
+        p.time_ns = dur
+        p.playing = false
+    } else {
+        p.time_ns = next
+    }
+}
+
+/// Evaluates track `track_index` deterministically at the player's current nanosecond cursor.
+pub fn SequencePlayer.sample_track(p: SequencePlayer, track_index: u64) -> f32 {
+    if track_index >= p.asset.tracks.len() {
+        return 0.0
+    }
+    sample_seq_track_at_ns(p.asset.tracks[track_index], p.time_ns)
+}
+
+/// Evaluates every track into pre-allocated `out_values` with zero heap allocations.
+pub fn SequencePlayer.sample_all(p: SequencePlayer, mut out_values: Vec<f32>) {
+    let n = min_u64(p.asset.tracks.len(), out_values.len())
+    for i in 0..n {
+        out_values[i] = sample_seq_track_at_ns(p.asset.tracks[i], p.time_ns)
+    }
+}
+
+/// Evaluates track `track_index` through a monotone `timeline.TimeRamp` retimed source clock.
+pub fn SequencePlayer.sample_with_time_ramp(
+    p: SequencePlayer,
+    ramp: timeline.TimeRamp,
+    track_index: u64,
+) -> f32 {
+    if track_index >= p.asset.tracks.len() {
+        return 0.0
+    }
+    let remapped_s = ramp.at(timeline.to_secs_f32(p.time_ns).to_f64())
+    let remapped_ns = timeline.sec(max_f32(remapped_s.to_f32(), 0.0).to_f64())
+    sample_seq_track_at_ns(p.asset.tracks[track_index], remapped_ns)
+}
+
+/// Evaluates a smooth timeline envelope over `[start_s, start_s + dur_s]` via `timeline.ease_window`.
+pub fn SequencePlayer.normalized_window(p: SequencePlayer, start_s: f32, dur_s: f32) -> f32 {
+    let start_ns = timeline.sec(max_f32(start_s, 0.0).to_f64())
+    let dur_ns = timeline.sec(max_f32(dur_s, 0.0).to_f64())
+    timeline.ease_window(p.time_ns, start_ns, dur_ns)
+}

@@ -6,7 +6,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 |---|---|---|
 | **M0** | **Complete** | Toolchain bootstrap (`v0.0.26`), multi-package workspace migration, `packages/abi` + `packages/abi_gen`, DX12 + Linux verification backends, Windows build scripts, 7-gate `scripts/audit.sh` |
 | **M1** | **Complete** | `@derive(std.SoA)` Archetype ECS, hierarchical Scene Tree, Assets, reverse-Z non-stalling DX12 upgrade, Core Studio |
-| **M2** | Planned | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
+| **M2** | **Complete** | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
 | **M3** | Planned | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
 | **M4** | Planned | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
 | **M5** | Planned | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
@@ -31,10 +31,10 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] Non-stalling DX12 & Linux PBR backends: 3-frame ring + per-slot fences, `WM_SIZE` resize, 4096-slot free-list SRV heap, reverse-Z Cook-Torrance GGX PBR, `R32_UINT` picking (`PICK_OK center=1 sky=miss`)
 - [x] Core dockable Studio UI (Toolbar w/ `Alloc/f` badge, Outliner, Inspector, Content Browser, Console) + 7/7 `scripts/audit.sh` green (51 Windows IR shards)
 
-### M2 — AAA Rendering, OpenPBR Material Graph, 2D Engine, Animation + IK & Sequencer *(Planned)*
-- [ ] `packages/render/`: clustered Forward+ & Deferred PBR, CSM shadows, IBL, SSAO, Bloom + ACES, OpenPBR (`pkg/materials` / `pkg/shader`), 2D pipeline
-- [ ] `packages/anim/`: glTF 2.0 & ASCII FBX skeletal import, GPU skinning, blend trees, 2-bone/FABRIK IK, retargeting, `Sequencer`
-- [ ] Studio dock tabs: Shader/Material Graph, Sequencer, Tilemap Painter
+### M2 — AAA Rendering, OpenPBR Material Graph, 2D Engine, Animation + IK & Sequencer *(Complete)*
+- [x] `packages/render/`: Forward+/Deferred Render Graph (`pkg/gpu` `FrameRing`/`LeaseTracker`/`LruIndex`/`Gpu.Sim`), `16×9×24` zero-alloc `ClusterGrid`, 3-cascade texel-snapped CSM + `HemisphereAmbient`, `PostProcessVolume` + `VirtualCameraBrain`, 20 OpenPBR (`pkg/materials`) presets, `MaterialGraph` → HLSL/WGSL + live `pkg/shader` CPU eval, 2D pipeline (`Camera2D`, `Sprite2D`, 4-bit NESW `Tilemap2D`, `Light2D`), procedural OpenPBR & 2D silhouette textures
+- [x] `packages/anim/`: 12-joint stylized biped, `idle_breathe`/`hero_wave` clips, 1D/2D blend trees & `AnimStateMachine`, `f64` 2-bone analytic IK + FABRIK IK, Mixamo/Unreal/Unity/Biped retargeting, pure-Blood ASCII FBX 7.x loader, `pkg/motion` + `pkg/timeline` `SequencePlayer`
+- [x] DX12 & Linux backends + Studio M2 integration (8 `gfx_*` ABI entry points, 12 C / 7 HLSL structs, 3D Forward+/Deferred/Clusters & 2D showcase rendering, 7/7 `scripts/audit.sh` green, 59 Windows IR shards; dedicated Shader/Sequencer/Tilemap dock panels + DX12 Deferred G-Buffer pass tracked as follow-up polish)
 
 ### M3 — Physics, Studio Audio DSP & Dual Scripting *(Planned)*
 - [ ] `packages/physics/`: SoA+SIMD 3D/2D rigid-body physics (`@budget(max_heap_allocs: 0)` + `pkg/verify` properties)

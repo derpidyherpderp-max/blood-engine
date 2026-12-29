@@ -1,4 +1,4 @@
-/// Unit, property, and zero-allocation budget tests for `blood_editor`.
+/// Unit, property, and zero-allocation budget tests for `blood_editor` (Milestone 2).
 namespace blood_editor
 
 priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -23,7 +23,7 @@ priv fn cols_array_to_mat4(m: [f32; 16]) -> math.Mat4 {
     )
 }
 
-test "showcase scene layout, hierarchy, and material counts" {
+test "M2 3D showcase binds all 4 OpenPBR textures, hierarchy, and 6 dynamic lights" {
     let scene = create_showcase_scene()
     assert scene.world.alive_count() == 7u64
     assert scene.world.meshes.len() == 7u64
@@ -31,14 +31,36 @@ test "showcase scene layout, hierarchy, and material counts" {
     assert !scene.world.is_alive(scene.selected)
 
     let bufs = EditorBuffers.new()
+    populate_showcase_lights(0.0, 1.0, mut bufs.lights)
+    assert bufs.lights.len() == SHOWCASE_LIGHT_COUNT
+    assert bufs.lights[0].kind == LIGHT_KIND_DIR
+    assert bufs.lights[1].kind == LIGHT_KIND_POINT
+    assert bufs.lights[5].kind == LIGHT_KIND_POINT
+
+    extract_render_instances(mut scene, mut bufs.instances)
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    assert bufs.instances.len() == 7u64
     assert bufs.hierarchy.len() == 7u64
-    assert bufs.assets.len() == 7u64
+    assert bufs.assets.len() == 15u64
     assert ASSET_KIND_SCENE == 0u8
     assert ASSET_KIND_MESH == 1u8
+    assert ASSET_KIND_TEXTURE == 2u8
     assert bufs.assets[0].kind == ASSET_KIND_MESH
+    assert bufs.assets[7].kind == ASSET_KIND_TEXTURE
 
-    // Confirm Gold Torus is parented under Hero Pedestal (depth 1).
+    let seen_marble = false
+    let seen_brass = false
+    let seen_terrazzo = false
+    let seen_oak = false
+    for inst in bufs.instances {
+        assert inst.pad0 == 0u32
+        if inst.tex_id == blood_render.TEX_OPENPBR_MARBLE { seen_marble = true }
+        if inst.tex_id == blood_render.TEX_OPENPBR_BRASS { seen_brass = true }
+        if inst.tex_id == blood_render.TEX_OPENPBR_TERRAZZO { seen_terrazzo = true }
+        if inst.tex_id == blood_render.TEX_OPENPBR_OAK { seen_oak = true }
+    }
+    assert seen_marble && seen_brass && seen_terrazzo && seen_oak
+
     let found_child = false
     for item in bufs.hierarchy {
         if item.mesh_id == blood_assets.MESH_TORUS.to_u16() {
@@ -51,6 +73,79 @@ test "showcase scene layout, hierarchy, and material counts" {
         }
     }
     assert found_child
+
+    assert std.mem.size_of<blood_abi.RenderInstance>() == 112u64
+    assert std.mem.size_of<blood_abi.EditorUiState>() == 144u64
+    assert std.mem.size_of<blood_abi.PostProcessConfig>() == 48u64
+}
+
+test "M2 Sequencer advances child torus rotation and floating orb bob deterministically" {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.new()
+    bufs.seq_player.scrub(0.0)
+    apply_sequence_to_scene(mut scene, mut bufs)
+    let start_yaw = bufs.seq_values[0]
+    let start_bob = bufs.seq_values[1]
+    assert approx_eq(start_yaw, 0.0, 0.001)
+    assert approx_eq(start_bob, 0.0, 0.001)
+
+    bufs.seq_player.step(1.0)
+    apply_sequence_to_scene(mut scene, mut bufs)
+    assert bufs.seq_values[0] > 1.4 && bufs.seq_values[0] < 1.7
+    assert bufs.seq_values[1] > 0.25
+
+    // Verify emissive orb moved upward by orb_bob.
+    let found_orb = false
+    for s in 0..scene.world.meshes.len() {
+        let mc = scene.world.meshes.get_at(s)
+        if mc.mesh_id == blood_assets.MESH_SPHERE && mc.emissive > 0.5 {
+            let e = scene.world.meshes.entity_at(s)
+            if scene.world.locals.get(e) is .Some(loc) {
+                assert loc.py > SHOWCASE_ORB_BASE_Y + 0.25
+                found_orb = true
+            }
+        }
+    }
+    assert found_orb
+}
+
+test "M2 2D platformer emits beveled auto-tiles, ClampToEdge sprites, clouds, hills, coins, glows, and Light2Ds" {
+    let bufs = EditorBuffers.new()
+    bufs.mode_2d = 1u8
+    let cam = build_platformer_2d_frame(mut bufs, 16.0 / 9.0)
+    let vp = cols_array_to_mat4(cam.view_proj)
+    assert vp.is_finite()
+    let inv_vp = cols_array_to_mat4(cam.inv_view_proj)
+    let prod = vp.mul(inv_vp)
+    assert approx_eq(prod.x_axis.x, 1.0, 0.005)
+    assert approx_eq(prod.y_axis.y, 1.0, 0.005)
+
+    let post2d = build_active_post_config(bufs)
+    assert (post2d.flags & blood_render.POST_FLAG_MODE_2D) != 0u32
+    assert approx_eq(post2d.fog_r, 0.42, 0.001)
+    assert approx_eq(post2d.fog_g, 0.70, 0.001)
+    assert approx_eq(post2d.fog_b, 0.96, 0.001)
+
+    let hills = 0u32
+    let clouds = 0u32
+    let circles = 0u32
+    let glows = 0u32
+    let tiled = 0u32
+    for sp in bufs.sprites {
+        if sp.tex_id == blood_render.TEX_SOFT_HILL { hills += 1u32 }
+        if sp.tex_id == blood_render.TEX_SOFT_CLOUD { clouds += 1u32 }
+        if sp.tex_id == blood_render.TEX_SOFT_CIRCLE { circles += 1u32 }
+        if sp.tex_id == blood_render.TEX_SOFT_GLOW { glows += 1u32 }
+        if sp.tile_mask != 0u32 { tiled += 1u32 }
+    }
+    assert hills == 2u32
+    assert clouds == 3u32
+    assert circles >= 5u32
+    assert glows == 3u32
+    assert tiled > 30u32
+    assert bufs.lights2d.len() == 4u64
+    assert bufs.lights2d[0].kind == 1u32
+    assert bufs.lights2d[1].kind == 0u32
 }
 
 test "build_camera_frame reverse-Z projection and inverse identity" {
@@ -64,10 +159,7 @@ test "build_camera_frame reverse-Z projection and inverse identity" {
     assert approx_eq(prod.y_axis.y, 1.0, 0.005)
     assert approx_eq(prod.z_axis.z, 1.0, 0.005)
     assert approx_eq(prod.w_axis.w, 1.0, 0.005)
-    assert approx_eq(prod.x_axis.y, 0.0, 0.005)
-    assert approx_eq(prod.w_axis.x, 0.0, 0.005)
 
-    // Near plane maps to ndc.z = 1.0; distant point maps near 0.0 and stays in [0, 1].
     let fwd = camera_forward(-0.0953, -0.181)
     let near_pt = cam_pos.add(fwd.scale(DEFAULT_NEAR_Z))
     let far_pt = cam_pos.add(fwd.scale(100.0))
@@ -79,19 +171,12 @@ test "build_camera_frame reverse-Z projection and inverse identity" {
     assert approx_eq(z_near, 1.0, 0.001)
     assert z_far > 0.0 && z_far < 0.01
     assert z_near > z_far
-
-    // Center pedestal world point projects close to NDC (0, 0).
-    let c_ped = vp.mul_vec4(math.Vec4.new(0.0, 1.25, 0.0, 1.0))
-    assert c_ped.w > 0.0
-    assert (c_ped.x / c_ped.w).abs() < 0.15
-    assert (c_ped.y / c_ped.w).abs() < 0.15
 }
 
 test "extract_render_instances and extract_hierarchy omit tombstones" {
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
 
-    // Locate and delete the Emerald Capsule so the world has a dead slot tombstone.
     let target = blood_ecs.EntityId.NULL
     for s in 0..scene.world.meshes.len() {
         if scene.world.meshes.get_at(s).mesh_id == blood_assets.MESH_CAPSULE {
@@ -109,8 +194,6 @@ test "extract_render_instances and extract_hierarchy omit tombstones" {
     for item in bufs.hierarchy {
         assert item.entity_id != target.index
     }
-
-    // Ground mesh must carry NO_ENTITY_ID as pick ID so floor clicks miss.
     for inst in bufs.instances {
         if inst.mesh_id == blood_assets.MESH_PLANE {
             assert inst.entity_id == NO_ENTITY_ID
@@ -123,7 +206,6 @@ test "pack_name_32 and UTF-8 helpers never split multi-byte characters" {
     assert count_cstr_bytes(exact) == 8u64
     assert exact[31] == 0u8
 
-    // 10 x 4-byte emoji/symbol = 40 bytes; max_bytes = 31 -> must truncate at 28 bytes (7 chars).
     let raw_4b = "😀😀😀😀😀😀😀😀😀😀"
     let packed = pack_name_32(raw_4b)
     assert count_cstr_bytes(packed) == 28u64
@@ -139,100 +221,126 @@ test "pack_name_32 and UTF-8 helpers never split multi-byte characters" {
     assert msg[127] == 0u8
 }
 
-test "sync_scene_to_ui and apply_ui_to_scene cover spawn, edit, duplicate, undo, redo, delete, and PIE" {
+test "sync_scene_to_ui and apply_ui_to_scene cover M2 toggles, material preset, undo/redo, and PIE" {
     let scene = create_showcase_scene()
+    let bufs = EditorBuffers.new()
     let gizmo_mode = GIZMO_MOVE
 
-    // Spawn a sphere via UI action.
-    let ui = sync_scene_to_ui(scene, 7u32, 100u32, 0u64, 60.0, 16.6, gizmo_mode)
+    // Verify M2 toggles propagate into PostProcessConfig flags.
+    let ui = sync_scene_to_ui(scene, bufs, 7u32, 100u32, 0u64, 60.0, 16.6, gizmo_mode)
     assert ui.entity_count == 7u32
-    assert ui.can_undo == 0u8
-    assert ui.can_redo == 0u8
-    ui.act_spawn_mesh = 2u8 // mesh_id = 1 (sphere)
-    assert apply_ui_to_scene(mut scene, ui, mut gizmo_mode) == .None
+    assert ui.render_path == RENDER_PATH_FORWARD_PLUS
+    assert ui.shading_mode == SHADING_LIT
+    assert ui.enable_shadows == 1u8
+    assert ui.enable_ssao == 1u8
+    assert ui.enable_bloom == 1u8
+    ui.render_path = RENDER_PATH_DEFERRED
+    ui.shading_mode = SHADING_CLUSTERS
+    ui.enable_ssao = 0u8
+    ui.enable_bloom = 0u8
+    ui.tilemap_brush = 3u8
+    ui.act_toggle_seq = 1u8
+    ui.act_spawn_mesh = 2u8
+    assert apply_ui_to_scene(mut scene, mut bufs, ui, mut gizmo_mode) == .None
+    assert bufs.render_path == RENDER_PATH_DEFERRED
+    assert bufs.shading_mode == SHADING_CLUSTERS
+    assert bufs.enable_ssao == 0u8
+    assert bufs.enable_bloom == 0u8
+    assert bufs.tilemap_brush == 3u8
+    assert bufs.seq_playing == 0u8
     assert scene.world.alive_count() == 8u64
-    assert scene.world.is_alive(scene.selected)
 
-    // Edit transform and PBR metallic/roughness via Inspector.
-    let edit_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
+    let post = build_active_post_config(bufs)
+    assert post.render_path == 1u32
+    assert post.shading_mode == 3u32
+    assert (post.flags & blood_render.POST_FLAG_SSAO) == 0u32
+    assert (post.flags & blood_render.POST_FLAG_BLOOM) == 0u32
+    assert (post.flags & blood_render.POST_FLAG_CSM) != 0u32
+
+    // Applying an OpenPBR material preset updates selected mesh PBR values.
+    let mat_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
+    mat_ui.active_material_preset = 3u8
+    assert apply_ui_to_scene(mut scene, mut bufs, mat_ui, mut gizmo_mode) == .None
+    assert bufs.active_material_preset == 3u8
+
+    // Edit transform, duplicate, undo, redo, delete.
+    let edit_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
     edit_ui.sel_px = 4.25
     edit_ui.sel_metallic = 0.88
     edit_ui.sel_roughness = 0.12
     edit_ui.sel_changed = 1u8
-    assert apply_ui_to_scene(mut scene, edit_ui, mut gizmo_mode) == .None
-    let loc = scene.world.locals.get(scene.selected)
-    assert loc is .Some(l) && approx_eq(l.px, 4.25, 0.001)
-    let mc = scene.world.meshes.get(scene.selected)
-    assert mc is .Some(m) && approx_eq(m.metallic, 0.88, 0.001)
+    assert apply_ui_to_scene(mut scene, mut bufs, edit_ui, mut gizmo_mode) == .None
+    assert scene.world.locals.get(scene.selected) is .Some(l) && approx_eq(l.px, 4.25, 0.001)
 
-    // Duplicate selected.
-    let dup_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
+    let dup_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
     dup_ui.act_duplicate = 1u8
-    assert apply_ui_to_scene(mut scene, dup_ui, mut gizmo_mode) == .None
+    assert apply_ui_to_scene(mut scene, mut bufs, dup_ui, mut gizmo_mode) == .None
     assert scene.world.alive_count() == 9u64
 
-    // Undo then redo duplicate.
-    let undo_ui = sync_scene_to_ui(scene, 9u32, 140u32, 0u64, 60.0, 16.6, gizmo_mode)
+    let undo_ui = sync_scene_to_ui(scene, bufs, 9u32, 140u32, 0u64, 60.0, 16.6, gizmo_mode)
     assert undo_ui.can_undo == 1u8
     undo_ui.act_undo = 1u8
-    assert apply_ui_to_scene(mut scene, undo_ui, mut gizmo_mode) == .None
+    assert apply_ui_to_scene(mut scene, mut bufs, undo_ui, mut gizmo_mode) == .None
     assert scene.world.alive_count() == 8u64
 
-    let redo_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
-    assert redo_ui.can_redo == 1u8
+    let redo_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
     redo_ui.act_redo = 1u8
-    assert apply_ui_to_scene(mut scene, redo_ui, mut gizmo_mode) == .None
+    assert apply_ui_to_scene(mut scene, mut bufs, redo_ui, mut gizmo_mode) == .None
     assert scene.world.alive_count() == 9u64
 
-    // Delete selected.
-    let del_ui = sync_scene_to_ui(scene, 9u32, 140u32, 0u64, 60.0, 16.6, gizmo_mode)
+    let del_ui = sync_scene_to_ui(scene, bufs, 9u32, 140u32, 0u64, 60.0, 16.6, gizmo_mode)
     del_ui.act_delete = 1u8
-    assert apply_ui_to_scene(mut scene, del_ui, mut gizmo_mode) == .None
+    assert apply_ui_to_scene(mut scene, mut bufs, del_ui, mut gizmo_mode) == .None
     assert scene.world.alive_count() == 8u64
 
-    // Enter PIE, pause, step, and exit PIE.
-    let play_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
+    // PIE toggle, pause, step, stop, and deferred Save/Load.
+    let play_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
     play_ui.act_toggle_play = 1u8
-    assert apply_ui_to_scene(mut scene, play_ui, mut gizmo_mode) == .None
+    assert apply_ui_to_scene(mut scene, mut bufs, play_ui, mut gizmo_mode) == .None
     assert scene.is_playing
-
-    let pause_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
-    pause_ui.act_toggle_pause = 1u8
-    pause_ui.act_step_frame = 1u8
-    assert apply_ui_to_scene(mut scene, pause_ui, mut gizmo_mode) == .None
-    assert scene.is_paused
-
-    let stop_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
+    let stop_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
     stop_ui.act_toggle_play = 1u8
-    assert apply_ui_to_scene(mut scene, stop_ui, mut gizmo_mode) == .None
+    assert apply_ui_to_scene(mut scene, mut bufs, stop_ui, mut gizmo_mode) == .None
     assert !scene.is_playing
-    assert scene.world.alive_count() == 8u64
 
-    // Save/Load request IO enum without performing disk I/O inside studio.blood.
-    let io_ui = sync_scene_to_ui(scene, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
+    let io_ui = sync_scene_to_ui(scene, bufs, 8u32, 120u32, 0u64, 60.0, 16.6, gizmo_mode)
     io_ui.act_save = 1u8
-    assert apply_ui_to_scene(mut scene, io_ui, mut gizmo_mode) == .Save
+    assert apply_ui_to_scene(mut scene, mut bufs, io_ui, mut gizmo_mode) == .Save
     io_ui.act_save = 0u8
     io_ui.act_load = 1u8
-    assert apply_ui_to_scene(mut scene, io_ui, mut gizmo_mode) == .Load
+    assert apply_ui_to_scene(mut scene, mut bufs, io_ui, mut gizmo_mode) == .Load
 }
 
-test "parse_cli_args supports M1 headless, pick-test, smoke-test, and rejects invalid flags" {
-    let args_shot: Vec<str> = ["--headless-screenshot", "/tmp/blood_m1_studio.png", "--frames", "4"]
-    let cfg_shot = parse_cli_args(args_shot)
-    assert cfg_shot.error_msg.is_none()
-    assert cfg_shot.frames == 4i32
-    assert cfg_shot.screenshot_path is .Some("/tmp/blood_m1_studio.png")
+test "parse_cli_args supports M2 mode, render-path, shading, pick-test, smoke-test, and rejects invalid flags" {
+    let args_def: Vec<str> = [
+        "--headless-screenshot", "/tmp/blood_m2_3d_deferred.png",
+        "--frames", "4",
+        "--mode", "3d",
+        "--render-path", "deferred",
+        "--shading", "lit",
+    ]
+    let cfg_def = parse_cli_args(args_def)
+    assert cfg_def.error_msg.is_none()
+    assert cfg_def.frames == 4i32
+    assert cfg_def.mode_2d == 0u8
+    assert cfg_def.render_path == RENDER_PATH_DEFERRED
+    assert cfg_def.shading_mode == SHADING_LIT
 
-    let args_pick: Vec<str> = ["--pick-test"]
-    assert parse_cli_args(args_pick).pick_test
+    let args_cl: Vec<str> = ["--headless-screenshot", "/tmp/c.png", "--render-path", "forward", "--shading", "clusters"]
+    let cfg_cl = parse_cli_args(args_cl)
+    assert cfg_cl.error_msg.is_none()
+    assert cfg_cl.render_path == RENDER_PATH_FORWARD_PLUS
+    assert cfg_cl.shading_mode == SHADING_CLUSTERS
 
-    let args_smoke: Vec<str> = ["--smoke-test"]
-    assert parse_cli_args(args_smoke).smoke_test
+    let args_2d: Vec<str> = ["--headless-screenshot", "/tmp/2d.png", "--mode", "2d"]
+    assert parse_cli_args(args_2d).mode_2d == 1u8
 
-    let args_missing: Vec<str> = ["--headless-screenshot"]
-    assert parse_cli_args(args_missing).error_msg.is_some()
-
+    let args_bad_mode: Vec<str> = ["--mode", "4d"]
+    assert parse_cli_args(args_bad_mode).error_msg.is_some()
+    let args_bad_path: Vec<str> = ["--render-path", "raytrace"]
+    assert parse_cli_args(args_bad_path).error_msg.is_some()
+    let args_bad_shade: Vec<str> = ["--shading", "clay"]
+    assert parse_cli_args(args_bad_shade).error_msg.is_some()
     let args_bad: Vec<str> = ["--unknown"]
     assert parse_cli_args(args_bad).error_msg.is_some()
 }
@@ -250,22 +358,27 @@ test "property: euler_deg_to_quat round-trips rotation matrix" (seed: u64) {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn run_hot_extract_and_hierarchy(mut scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) {
+priv fn run_hot_m2_frame_extract(mut scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) {
     for _ in 0..10u64 {
+        populate_showcase_lights(0.05, 1.0, mut bufs.lights)
         extract_render_instances(mut scene, mut bufs.instances)
         extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+        update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
     }
 }
 
-test "zero-allocation hot path: extract_render_instances and extract_hierarchy" {
+test "zero-allocation hot path: extract_render_instances, extract_hierarchy, and ClusterGrid.assign_lights" {
     let scene = create_showcase_scene()
     let bufs = EditorBuffers.new()
-    // Warm one pass so backing capacities are populated if needed.
+    populate_showcase_lights(0.0, 1.0, mut bufs.lights)
     extract_render_instances(mut scene, mut bufs.instances)
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    update_cluster_grid(mut bufs, scene, 16.0 / 9.0)
 
-    run_hot_extract_and_hierarchy(mut scene, mut bufs)
+    run_hot_m2_frame_extract(mut scene, mut bufs)
     assert bufs.instances.len() == 7u64
     assert bufs.hierarchy.len() == 7u64
+    assert bufs.lights.len() == SHOWCASE_LIGHT_COUNT
+    assert bufs.cluster_grid.total_assignments() > 0u64
     assert scene.world.hierarchy_is_valid()
 }

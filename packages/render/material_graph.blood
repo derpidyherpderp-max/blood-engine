@@ -1,0 +1,387 @@
+/// OpenPBR catalog bridge (`pkg/materials` + `pkg/color`), node-based `MaterialGraph` AST
+/// compiling to both HLSL SM 6.x and WGSL, and live `pkg/shader` CPU verification.
+namespace blood_render
+
+/// Returns the number of calibrated OpenPBR material presets in `pkg/materials` (20).
+pub fn openpbr_preset_count() -> u32 {
+    materials.all_slugs().len().to_u32()
+}
+
+/// Returns the canonical slug of the OpenPBR preset at `idx`, or `.None` if out of range.
+pub fn openpbr_preset_name(idx: u32) -> Option<str> {
+    let slugs = materials.all_slugs()
+    let i = idx.to_u64()
+    if i >= slugs.len() { return .None }
+    .Some(slugs[i].clone())
+}
+
+/// Looks up the calibrated OpenPBR `MatSpec` by canonical `slug`.
+pub fn openpbr_preset_spec(slug: str) -> Option<materials.MatSpec> {
+    materials.find(slug)
+}
+
+/// Bakes a seamless procedural RGBA8 sRGB albedo texture from `pkg/materials` using
+/// `color.to_srgb_u8` linear-to-sRGB encoding.
+pub fn bake_openpbr_albedo_rgba(slug: str, size: u32, seed: u32) -> Vec<u8> fails { RenderError } {
+    if size < 4u32 || size > 1024u32 {
+        fail RenderError.new(.InvalidSize, "material texture size must be in 4..=1024")
+    }
+    let .Some(spec) = materials.find(slug) else {
+        fail RenderError.new(.MaterialError, "unknown OpenPBR material slug")
+    }
+    let w = size.to_u64()
+    let total = w * w * 4u64
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let inv_s = 1.0 / size.to_f32()
+    let tx = if std.f32.is_finite(spec.tile_x_m) && spec.tile_x_m > 0.001 { spec.tile_x_m } else { 1.0 }
+    let ty = if std.f32.is_finite(spec.tile_y_m) && spec.tile_y_m > 0.001 { spec.tile_y_m } else { 1.0 }
+    let is_flat = spec.recipe is .Flat
+
+    for y in 0u32..size {
+        let v = (y.to_f32() + 0.5) * inv_s
+        let y_m = v * ty
+        for x in 0u32..size {
+            let u = (x.to_f32() + 0.5) * inv_s
+            let x_m = u * tx
+            let sample = materials.eval_recipe(spec.recipe, x_m, y_m, seed)
+            let lin_r = if is_flat { spec.albedo.r } else { sample.color.r }
+            let lin_g = if is_flat { spec.albedo.g } else { sample.color.g }
+            let lin_b = if is_flat { spec.albedo.b } else { sample.color.b }
+            out.push(color.to_srgb_u8(lin_r))
+            out.push(color.to_srgb_u8(lin_g))
+            out.push(color.to_srgb_u8(lin_b))
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// Node operation kind in a declarative `MaterialGraph`.
+@derive(Copy, Eq, Show)
+pub enum MatNodeKind {
+    Uv
+    WorldPos
+    Normal
+    Time
+    ConstFloat
+    ConstVec3
+    Noise
+    Mix
+    Mul
+    Add
+    Smoothstep
+    Fresnel
+    OpenPbrOut
+}
+
+/// One node in an acyclic SSA `MaterialGraph`. Unused input slots are `-1`.
+pub struct MatNode {
+    pub kind: MatNodeKind
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub f0: f32
+    pub f1: f32
+    pub f2: f32
+    pub f3: f32
+    pub label: str
+}
+
+/// Built-in showcase material graph presets.
+@derive(Copy, Eq, Show)
+pub enum MatGraphPreset {
+    BrushedGold
+    ProceduralMarble
+    EmissivePlasma
+}
+
+/// Node-based PBR shader graph compiling cleanly to both HLSL and WGSL.
+pub struct MaterialGraph {
+    pub name: str
+    pub nodes: Vec<MatNode>
+    pub output_node: i32
+}
+
+/// Creates an empty `MaterialGraph`.
+pub fn MaterialGraph.new(move name: str) -> MaterialGraph {
+    MaterialGraph {
+        name,
+        nodes: [],
+        output_node: -1,
+    }
+}
+
+/// Appends `node` to `g` and returns its node index.
+pub fn MaterialGraph.add_node(mut g: MaterialGraph, move node: MatNode) -> i32 {
+    let idx = g.nodes.len().to_i32()
+    g.nodes.push(move node)
+    idx
+}
+
+/// Builds one of the 3 built-in procedural OpenPBR material graphs.
+pub fn build_material_preset(preset: MatGraphPreset) -> MaterialGraph {
+    match preset {
+        .BrushedGold => {
+            let g = MaterialGraph.new("brushed_gold")
+            let n_uv = g.add_node(MatNode { kind: .Uv, a: -1, b: -1, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "uv" })
+            let n_noise = g.add_node(MatNode { kind: .Noise, a: n_uv, b: -1, c: -1, f0: 6.0, f1: 36.0, f2: 0.0, f3: 0.0, label: "brush_streaks" })
+            let n_lo = g.add_node(MatNode { kind: .ConstVec3, a: -1, b: -1, c: -1, f0: 0.86, f1: 0.62, f2: 0.18, f3: 1.0, label: "gold_shadow" })
+            let n_hi = g.add_node(MatNode { kind: .ConstVec3, a: -1, b: -1, c: -1, f0: 1.0, f1: 0.84, f2: 0.42, f3: 1.0, label: "gold_highlight" })
+            let n_mask = g.add_node(MatNode { kind: .Smoothstep, a: n_noise, b: -1, c: -1, f0: 0.25, f1: 0.78, f2: 0.0, f3: 0.0, label: "streak_contrast" })
+            let n_col = g.add_node(MatNode { kind: .Mix, a: n_lo, b: n_hi, c: n_mask, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "gold_albedo" })
+            let n_rough = g.add_node(MatNode { kind: .ConstFloat, a: -1, b: -1, c: -1, f0: 0.22, f1: 0.0, f2: 0.0, f3: 0.0, label: "rough_base" })
+            let n_norm = g.add_node(MatNode { kind: .Normal, a: -1, b: -1, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "normal" })
+            let n_fres = g.add_node(MatNode { kind: .Fresnel, a: n_norm, b: -1, c: -1, f0: 3.0, f1: 0.15, f2: 0.0, f3: 0.0, label: "rim" })
+            let n_out = g.add_node(MatNode { kind: .OpenPbrOut, a: n_col, b: n_rough, c: n_fres, f0: 1.0, f1: 0.22, f2: 0.0, f3: 1.5, label: "out" })
+            g.output_node = n_out
+            g
+        }
+        .ProceduralMarble => {
+            let g = MaterialGraph.new("procedural_marble")
+            let n_wp = g.add_node(MatNode { kind: .WorldPos, a: -1, b: -1, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "world_pos" })
+            let n_noise = g.add_node(MatNode { kind: .Noise, a: n_wp, b: -1, c: -1, f0: 3.2, f1: 3.2, f2: 0.0, f3: 0.0, label: "marble_fbm" })
+            let n_vein = g.add_node(MatNode { kind: .Smoothstep, a: n_noise, b: -1, c: -1, f0: 0.36, f1: 0.64, f2: 0.0, f3: 0.0, label: "vein_mask" })
+            let n_stone = g.add_node(MatNode { kind: .ConstVec3, a: -1, b: -1, c: -1, f0: 0.88, f1: 0.87, f2: 0.84, f3: 1.0, label: "carrara_base" })
+            let n_dark = g.add_node(MatNode { kind: .ConstVec3, a: -1, b: -1, c: -1, f0: 0.34, f1: 0.36, f2: 0.40, f3: 1.0, label: "carrara_vein" })
+            let n_col = g.add_node(MatNode { kind: .Mix, a: n_dark, b: n_stone, c: n_vein, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "marble_albedo" })
+            let n_rough = g.add_node(MatNode { kind: .ConstFloat, a: -1, b: -1, c: -1, f0: 0.18, f1: 0.0, f2: 0.0, f3: 0.0, label: "polished" })
+            let n_out = g.add_node(MatNode { kind: .OpenPbrOut, a: n_col, b: n_rough, c: -1, f0: 0.0, f1: 0.18, f2: 0.0, f3: 1.5, label: "out" })
+            g.output_node = n_out
+            g
+        }
+        .EmissivePlasma => {
+            let g = MaterialGraph.new("emissive_plasma")
+            let n_uv = g.add_node(MatNode { kind: .Uv, a: -1, b: -1, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "uv" })
+            let n_time = g.add_node(MatNode { kind: .Time, a: -1, b: -1, c: -1, f0: 0.35, f1: 0.0, f2: 0.0, f3: 0.0, label: "time" })
+            let n_flow = g.add_node(MatNode { kind: .Add, a: n_uv, b: n_time, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "scrolled_uv" })
+            let n_noise = g.add_node(MatNode { kind: .Noise, a: n_flow, b: -1, c: -1, f0: 5.0, f1: 5.0, f2: 0.0, f3: 0.0, label: "plasma_fbm" })
+            let n_hot = g.add_node(MatNode { kind: .Smoothstep, a: n_noise, b: -1, c: -1, f0: 0.2, f1: 0.85, f2: 0.0, f3: 0.0, label: "plasma_core" })
+            let n_cool = g.add_node(MatNode { kind: .ConstVec3, a: -1, b: -1, c: -1, f0: 0.12, f1: 0.28, f2: 0.95, f3: 1.0, label: "plasma_outer" })
+            let n_warm = g.add_node(MatNode { kind: .ConstVec3, a: -1, b: -1, c: -1, f0: 0.98, f1: 0.42, f2: 0.14, f3: 1.0, label: "plasma_inner" })
+            let n_mix = g.add_node(MatNode { kind: .Mix, a: n_cool, b: n_warm, c: n_hot, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "plasma_col" })
+            let n_norm = g.add_node(MatNode { kind: .Normal, a: -1, b: -1, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "normal" })
+            let n_fres = g.add_node(MatNode { kind: .Fresnel, a: n_norm, b: -1, c: -1, f0: 2.5, f1: 0.25, f2: 0.0, f3: 0.0, label: "fresnel_rim" })
+            let n_boost = g.add_node(MatNode { kind: .Mul, a: n_mix, b: n_fres, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "rim_glow" })
+            let n_final = g.add_node(MatNode { kind: .Add, a: n_mix, b: n_boost, c: -1, f0: 0.0, f1: 0.0, f2: 0.0, f3: 0.0, label: "emissive_mix" })
+            let n_out = g.add_node(MatNode { kind: .OpenPbrOut, a: n_final, b: -1, c: n_hot, f0: 0.0, f1: 0.15, f2: 2.4, f3: 1.3, label: "out" })
+            g.output_node = n_out
+            g
+        }
+    }
+}
+
+priv fn validate_graph(g: MaterialGraph) fails { RenderError } {
+    let n = g.nodes.len().to_i32()
+    if n <= 0 || g.output_node < 0 || g.output_node >= n {
+        fail RenderError.new(.ShaderError, "material graph has invalid output_node")
+    }
+    let out_node = g.nodes[g.output_node.to_u64()]
+    if !(out_node.kind is .OpenPbrOut) {
+        fail RenderError.new(.ShaderError, "material graph output_node must be OpenPbrOut")
+    }
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        let ii = i.to_i32()
+        if nd.a >= ii || nd.a < -1 { fail RenderError.new(.CycleDetected, "material node input a must reference an earlier node") }
+        if nd.b >= ii || nd.b < -1 { fail RenderError.new(.CycleDetected, "material node input b must reference an earlier node") }
+        if nd.c >= ii || nd.c < -1 { fail RenderError.new(.CycleDetected, "material node input c must reference an earlier node") }
+    }
+}
+
+priv fn fmt_f32(v: f32) -> str {
+    let safe = if std.f32.is_finite(v) { v } else { 0.0 }
+    let s = "${safe}"
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        s.push(".0")
+    }
+    s
+}
+
+priv fn node_ref(idx: i32) -> str {
+    if idx < 0 { "float3(0.5, 0.5, 0.5)" } else { "n${idx}" }
+}
+
+priv fn wgsl_ref(idx: i32) -> str {
+    if idx < 0 { "vec3f(0.5, 0.5, 0.5)" } else { "n${idx}" }
+}
+
+/// Compiles a validated `MaterialGraph` to an HLSL SM 6.x shader evaluation function.
+pub fn compile_hlsl(g: MaterialGraph) -> str fails { RenderError } {
+    validate_graph(g)?
+    let out: str = "// Generated by blood_render.compile_hlsl for ${g.name}\n"
+    out.push("float blood_hash21(float2 p) {\n")
+    out.push("    p = frac(p * float2(123.34, 456.21));\n")
+    out.push("    p += dot(p, p + 45.32);\n")
+    out.push("    return frac(p.x * p.y);\n")
+    out.push("}\n")
+    out.push("float blood_fbm2(float2 p) {\n")
+    out.push("    float sum = 0.0;\n")
+    out.push("    float amp = 0.5;\n")
+    out.push("    for (int i = 0; i < 4; i++) {\n")
+    out.push("        float2 i0 = floor(p);\n")
+    out.push("        float2 f0 = frac(p);\n")
+    out.push("        f0 = f0 * f0 * (3.0 - 2.0 * f0);\n")
+    out.push("        float a = blood_hash21(i0);\n")
+    out.push("        float b = blood_hash21(i0 + float2(1.0, 0.0));\n")
+    out.push("        float c = blood_hash21(i0 + float2(0.0, 1.0));\n")
+    out.push("        float d = blood_hash21(i0 + float2(1.0, 1.0));\n")
+    out.push("        sum += amp * lerp(lerp(a, b, f0.x), lerp(c, d, f0.x), f0.y);\n")
+    out.push("        p *= 2.0;\n")
+    out.push("        amp *= 0.5;\n")
+    out.push("    }\n")
+    out.push("    return sum;\n")
+    out.push("}\n")
+    out.push("float4 blood_mat_eval(float2 uv, float3 world_pos, float3 normal, float time) {\n")
+    out.push("    float3 view_dir = normalize(float3(0.0, 0.35, 1.0));\n")
+
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        match nd.kind {
+            .Uv => out.push("    float3 n${i} = float3(uv.x, uv.y, 0.0);\n")
+            .WorldPos => out.push("    float3 n${i} = world_pos;\n")
+            .Normal => out.push("    float3 n${i} = normalize(normal);\n")
+            .Time => {
+                let s = fmt_f32(if nd.f0 == 0.0 { 1.0 } else { nd.f0 })
+                out.push("    float3 n${i} = float3(time * ${s}, time * ${s}, 0.0);\n")
+            }
+            .ConstFloat => {
+                let v = fmt_f32(nd.f0)
+                out.push("    float3 n${i} = float3(${v}, ${v}, ${v});\n")
+            }
+            .ConstVec3 => {
+                out.push("    float3 n${i} = float3(${fmt_f32(nd.f0)}, ${fmt_f32(nd.f1)}, ${fmt_f32(nd.f2)});\n")
+            }
+            .Noise => {
+                let sx = fmt_f32(if nd.f0 == 0.0 { 4.0 } else { nd.f0 })
+                let sy = fmt_f32(if nd.f1 == 0.0 { 4.0 } else { nd.f1 })
+                let src = node_ref(nd.a)
+                out.push("    float nv${i} = blood_fbm2((${src}).xy * float2(${sx}, ${sy}));\n")
+                out.push("    float3 n${i} = float3(nv${i}, nv${i}, nv${i});\n")
+            }
+            .Mix => {
+                out.push("    float3 n${i} = lerp(${node_ref(nd.a)}, ${node_ref(nd.b)}, saturate((${node_ref(nd.c)}).x));\n")
+            }
+            .Mul => {
+                out.push("    float3 n${i} = (${node_ref(nd.a)}) * (${node_ref(nd.b)});\n")
+            }
+            .Add => {
+                out.push("    float3 n${i} = (${node_ref(nd.a)}) + (${node_ref(nd.b)});\n")
+            }
+            .Smoothstep => {
+                let e0 = fmt_f32(nd.f0)
+                let e1 = fmt_f32(if nd.f1 <= nd.f0 { nd.f0 + 0.01 } else { nd.f1 })
+                out.push("    float ss${i} = smoothstep(${e0}, ${e1}, (${node_ref(nd.a)}).x);\n")
+                out.push("    float3 n${i} = float3(ss${i}, ss${i}, ss${i});\n")
+            }
+            .Fresnel => {
+                let p = fmt_f32(if nd.f0 <= 0.0 { 3.0 } else { nd.f0 })
+                let b = fmt_f32(nd.f1)
+                out.push("    float fr${i} = saturate(${b} + pow(max(1.0 - saturate(dot(normalize(${node_ref(nd.a)}), view_dir)), 0.0), ${p}));\n")
+                out.push("    float3 n${i} = float3(fr${i}, fr${i}, fr${i});\n")
+            }
+            .OpenPbrOut => {
+                let col = node_ref(nd.a)
+                let r_expr = if nd.b >= 0 { "saturate((n${nd.b}).x)" } else { fmt_f32(nd.f1) }
+                let em = fmt_f32(nd.f2)
+                out.push("    float3 out_col${i} = saturate((${col}) + (${col}) * ${em});\n")
+                out.push("    float4 n${i} = float4(out_col${i}, ${r_expr});\n")
+            }
+        }
+    }
+    out.push("    return n${g.output_node};\n")
+    out.push("}\n")
+    out
+}
+
+/// Compiles a validated `MaterialGraph` to WGSL compatible with `pkg/shader` (`load_source` + `render_cpu`).
+pub fn compile_wgsl(g: MaterialGraph) -> str fails { RenderError } {
+    validate_graph(g)?
+    let out: str = "// Generated by blood_render.compile_wgsl for ${g.name}\n"
+    out.push("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+    out.push("  let world_pos = vec3f((uv.x - 0.5) * 4.0, (uv.y - 0.5) * 4.0, 0.0);\n")
+    out.push("  let dx = uv.x - 0.5;\n")
+    out.push("  let dy = uv.y - 0.5;\n")
+    out.push("  let dz = sqrt(max(0.25 - min(dx * dx + dy * dy, 0.249), 0.001));\n")
+    out.push("  let surf_n = normalize(vec3f(dx, dy, dz));\n")
+    out.push("  let view_dir = vec3f(0.0, 0.0, 1.0);\n")
+
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        match nd.kind {
+            .Uv => out.push("  let n${i} = vec3f(uv.x, uv.y, 0.0);\n")
+            .WorldPos => out.push("  let n${i} = world_pos;\n")
+            .Normal => out.push("  let n${i} = surf_n;\n")
+            .Time => {
+                let s = fmt_f32(if nd.f0 == 0.0 { 1.0 } else { nd.f0 })
+                out.push("  let n${i} = vec3f(frame.time * ${s}, frame.time * ${s}, 0.0);\n")
+            }
+            .ConstFloat => {
+                let v = fmt_f32(nd.f0)
+                out.push("  let n${i} = vec3f(${v}, ${v}, ${v});\n")
+            }
+            .ConstVec3 => {
+                out.push("  let n${i} = vec3f(${fmt_f32(nd.f0)}, ${fmt_f32(nd.f1)}, ${fmt_f32(nd.f2)});\n")
+            }
+            .Noise => {
+                let sx = fmt_f32(if nd.f0 == 0.0 { 4.0 } else { nd.f0 })
+                let sy = fmt_f32(if nd.f1 == 0.0 { 4.0 } else { nd.f1 })
+                let src = wgsl_ref(nd.a)
+                out.push("  let nv${i} = fbm((${src}).xy * vec2f(${sx}, ${sy}), 4);\n")
+                out.push("  let n${i} = vec3f(nv${i}, nv${i}, nv${i});\n")
+            }
+            .Mix => {
+                out.push("  let n${i} = mix(${wgsl_ref(nd.a)}, ${wgsl_ref(nd.b)}, clamp((${wgsl_ref(nd.c)}).x, 0.0, 1.0));\n")
+            }
+            .Mul => {
+                out.push("  let n${i} = (${wgsl_ref(nd.a)}) * (${wgsl_ref(nd.b)});\n")
+            }
+            .Add => {
+                out.push("  let n${i} = (${wgsl_ref(nd.a)}) + (${wgsl_ref(nd.b)});\n")
+            }
+            .Smoothstep => {
+                let e0 = fmt_f32(nd.f0)
+                let e1 = fmt_f32(if nd.f1 <= nd.f0 { nd.f0 + 0.01 } else { nd.f1 })
+                out.push("  let ss${i} = smoothstep(${e0}, ${e1}, (${wgsl_ref(nd.a)}).x);\n")
+                out.push("  let n${i} = vec3f(ss${i}, ss${i}, ss${i});\n")
+            }
+            .Fresnel => {
+                let p = fmt_f32(if nd.f0 <= 0.0 { 3.0 } else { nd.f0 })
+                let b = fmt_f32(nd.f1)
+                out.push("  let fr${i} = clamp(${b} + pow(max(1.0 - clamp(dot(normalize(${wgsl_ref(nd.a)}), view_dir), 0.0, 1.0), 0.0), ${p}), 0.0, 1.0);\n")
+                out.push("  let n${i} = vec3f(fr${i}, fr${i}, fr${i});\n")
+            }
+            .OpenPbrOut => {
+                let col = wgsl_ref(nd.a)
+                let em = fmt_f32(nd.f2 * 0.25)
+                out.push("  let lin${i} = clamp((${col}) + (${col}) * ${em}, vec3f(0.0), vec3f(1.0));\n")
+                out.push("  let n${i} = linear_to_srgb(lin${i});\n")
+            }
+        }
+    }
+    out.push("  return vec4f(n${g.output_node}, 1.0);\n")
+    out.push("}\n")
+    out
+}
+
+/// Compiles `g` to WGSL, loads it through `pkg/shader`, and evaluates a CPU RGBA8 preview frame.
+pub fn verify_material_shader_cpu(
+    g: MaterialGraph,
+    width: u64,
+    height: u64,
+    time_s: f32,
+) -> Vec<u8> fails { RenderError } {
+    let wgsl = compile_wgsl(g)?
+    let sh = try {
+        shader.load_source(g.name, wgsl)?
+    } catch {
+        e => fail RenderError.new(.ShaderError, e.text())
+    }
+    let out: Vec<u8> = []
+    let empty_vals: Vec<shader.V> = []
+    try {
+        sh.render_cpu(empty_vals, width, height, time_s, mut out)?
+    } catch {
+        e => fail RenderError.new(.ShaderError, e.text())
+    }
+    out
+}

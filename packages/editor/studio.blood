@@ -1,11 +1,12 @@
-/// Pure Blood Engine Studio orchestration, showcase scene construction,
-/// reverse-Z camera framing, and zero-allocation frame/UI extraction.
+/// Pure Blood Engine Studio orchestration, M2 3D PBR & 2D platformer showcases,
+/// reverse-Z/orthographic framing, clustered lights, sequencer playback, and zero-allocation extraction.
 namespace blood_editor
 
 pub const NO_ENTITY_ID: u32 = blood_ecs.INVALID_ENTITY_INDEX
 pub const DEFAULT_SCENE_PATH: str = "default_scene.bscene.json"
 pub const DEFAULT_FOV_DEG: f32 = 55.0
 pub const DEFAULT_NEAR_Z: f32 = 0.1
+pub const DEFAULT_CLUSTER_FAR_Z: f32 = 64.0
 pub const EDITOR_MAX_ENTITIES: u64 = 128u64
 
 pub const LOG_LEVEL_INFO: u8 = 0u8
@@ -25,7 +26,31 @@ pub const GIZMO_MOVE: u8 = 1u8
 pub const GIZMO_ROTATE: u8 = 2u8
 pub const GIZMO_SCALE: u8 = 3u8
 
+pub const RENDER_PATH_FORWARD_PLUS: u8 = 0u8
+pub const RENDER_PATH_DEFERRED: u8 = 1u8
+
+pub const SHADING_LIT: u8 = 0u8
+pub const SHADING_NORMALS: u8 = 1u8
+pub const SHADING_WIREFRAME: u8 = 2u8
+pub const SHADING_CLUSTERS: u8 = 3u8
+
+pub const LIGHT_KIND_DIR: u32 = 0u32
+pub const LIGHT_KIND_POINT: u32 = 1u32
+pub const LIGHT_KIND_SPOT: u32 = 2u32
+
 pub const MESH_COUNT: u32 = 7u32
+pub const SHOWCASE_LIGHT_COUNT: u64 = 6u64
+pub const BUILTIN_TEX_COUNT: u64 = 8u64
+pub const SHOWCASE_ORB_BASE_Y: f32 = 3.3
+pub const SHOWCASE_TORUS_BASE_YAW: f32 = 0.45
+pub const SHOWCASE_TORUS_BASE_PITCH: f32 = 1.15
+pub const SHOWCASE_SEQ_INITIAL_S: f32 = 0.65
+
+pub const PLATFORMER_TILE_W: u32 = 24u32
+pub const PLATFORMER_TILE_H: u32 = 10u32
+pub const PLATFORMER_ORIGIN_X: f32 = -12.0
+pub const PLATFORMER_ORIGIN_Y: f32 = -6.5
+pub const PLATFORMER_VIEW_H: f32 = 13.0
 
 /// Deferred filesystem action returned by `apply_ui_to_scene` so studio logic stays pure.
 @derive(Copy, Eq, Show)
@@ -35,28 +60,225 @@ pub enum UiIoAction {
     Load,
 }
 
-/// Pre-allocated scratch and output buffers reused across frames for zero-allocation extraction.
+/// Pre-allocated scratch buffers, M2 subsystem state, and render toggles reused across frames
+/// for strictly zero-allocation warm extraction.
 pub struct EditorBuffers {
     pub instances: Vec<blood_abi.RenderInstance>,
+    pub lights: Vec<blood_abi.GpuLight>,
+    pub sprites: Vec<blood_abi.Sprite2DInstance>,
+    pub lights2d: Vec<blood_abi.Light2DInstance>,
     pub hierarchy: Vec<blood_abi.HierarchyItem>,
     pub assets: Vec<blood_abi.AssetEntry>,
     pub logs: Vec<blood_abi.ConsoleEntry>,
     pub dfs_stack: Vec<u32>,
     pub signal_drain: Vec<blood_scene.EngineSignal>,
+    pub cluster_grid: blood_render.ClusterGrid,
+    pub camera_brain: blood_render.VirtualCameraBrain,
+    pub seq_player: blood_anim.SequencePlayer,
+    pub seq_values: Vec<f32>,
+    pub tilemap: blood_render.Tilemap2D,
+    pub post_cfg_3d: blood_abi.PostProcessConfig,
+    pub post_cfg_2d: blood_abi.PostProcessConfig,
+    pub render_path: u8,
+    pub shading_mode: u8,
+    pub mode_2d: u8,
+    pub enable_shadows: u8,
+    pub enable_ssao: u8,
+    pub enable_bloom: u8,
+    pub active_material_preset: u8,
+    pub tilemap_brush: u8,
+    pub seq_playing: u8,
 }
 
-/// Allocates and reserves reusable editor frame buffers and populates built-in mesh assets.
+/// Builds the deterministic 4-second showcase sequence animating torus spin, orb bob, and torch pulse.
+priv fn build_showcase_sequence() -> blood_anim.SequenceAsset {
+    let torus_keys: Vec<blood_anim.SeqKeyframe> = [
+        blood_anim.SeqKeyframe { time_s: 0.0, value: 0.0 },
+        blood_anim.SeqKeyframe { time_s: 4.0, value: 6.2831853 },
+    ]
+    let orb_keys: Vec<blood_anim.SeqKeyframe> = [
+        blood_anim.SeqKeyframe { time_s: 0.0, value: 0.0 },
+        blood_anim.SeqKeyframe { time_s: 1.0, value: 0.30 },
+        blood_anim.SeqKeyframe { time_s: 2.0, value: 0.0 },
+        blood_anim.SeqKeyframe { time_s: 3.0, value: -0.20 },
+        blood_anim.SeqKeyframe { time_s: 4.0, value: 0.0 },
+    ]
+    let pulse_keys: Vec<blood_anim.SeqKeyframe> = [
+        blood_anim.SeqKeyframe { time_s: 0.0, value: 0.92 },
+        blood_anim.SeqKeyframe { time_s: 1.2, value: 1.18 },
+        blood_anim.SeqKeyframe { time_s: 2.6, value: 0.86 },
+        blood_anim.SeqKeyframe { time_s: 4.0, value: 0.92 },
+    ]
+    let tracks: Vec<blood_anim.SeqTrack> = [
+        blood_anim.SeqTrack {
+            entity_id: 2u64,
+            property: "torus_yaw",
+            easing_id: blood_anim.EASE_LINEAR,
+            keyframes: torus_keys,
+        },
+        blood_anim.SeqTrack {
+            entity_id: 6u64,
+            property: "orb_bob",
+            easing_id: blood_anim.EASE_SMOOTHSTEP,
+            keyframes: orb_keys,
+        },
+        blood_anim.SeqTrack {
+            entity_id: 1u64,
+            property: "torch_pulse",
+            easing_id: blood_anim.EASE_GLIDE,
+            keyframes: pulse_keys,
+        },
+    ]
+    blood_anim.SequenceAsset {
+        name: "m2_showcase_loop",
+        duration_s: 4.0,
+        fps: 60u32,
+        tracks,
+    }
+}
+
+/// Constructs the showcase `VirtualCameraBrain` with hero and low-angle close-up rigs.
+priv fn build_showcase_camera_brain() -> blood_render.VirtualCameraBrain {
+    let hero_rig = blood_render.VirtualCameraRig.new(
+        0u32,
+        math.Vec3.new(0.65, 2.55, 6.8),
+        math.Vec3.new(0.0, 1.30, 0.0),
+        DEFAULT_FOV_DEG,
+        10,
+        0.75,
+    )
+    let closeup_rig = blood_render.VirtualCameraRig.new(
+        1u32,
+        math.Vec3.new(-3.2, 1.75, 5.2),
+        math.Vec3.new(0.15, 1.60, 0.0),
+        48.0,
+        5,
+        0.85,
+    )
+    let brain = blood_render.VirtualCameraBrain.new(hero_rig)
+    brain.add_rig(closeup_rig)
+    brain
+}
+
+/// Builds the multi-tier auto-tiled 2D platformer level (`1=grass`, `2=dirt`, `3=oak platform`).
+priv fn build_platformer_tilemap() -> blood_render.Tilemap2D {
+    let tm = blood_render.Tilemap2D.new(PLATFORMER_TILE_W, PLATFORMER_TILE_H, 1.0)
+    // Left grass/dirt island (x: 0..=7).
+    for x in 0u32..8u32 {
+        tm.set_tile(x, 0u32, 2u16)
+        tm.set_tile(x, 1u32, 2u16)
+        tm.set_tile(x, 2u32, 1u16)
+    }
+    // Pit gap at x: 8..=9.
+    // Middle grass/dirt island (x: 10..=15).
+    for x in 10u32..16u32 {
+        tm.set_tile(x, 0u32, 2u16)
+        tm.set_tile(x, 1u32, 2u16)
+        tm.set_tile(x, 2u32, 1u16)
+    }
+    // Floating wooden & stone platforms.
+    for x in 4u32..7u32 {
+        tm.set_tile(x, 5u32, 3u16)
+    }
+    for x in 8u32..11u32 {
+        tm.set_tile(x, 6u32, 3u16)
+    }
+    // Stepped goal terrace (x: 17..=23).
+    for x in 17u32..24u32 {
+        tm.set_tile(x, 0u32, 2u16)
+        tm.set_tile(x, 1u32, 2u16)
+        tm.set_tile(x, 2u32, 1u16)
+    }
+    for x in 19u32..24u32 {
+        tm.set_tile(x, 2u32, 2u16)
+        tm.set_tile(x, 3u32, 1u16)
+    }
+    for x in 21u32..24u32 {
+        tm.set_tile(x, 3u32, 2u16)
+        tm.set_tile(x, 4u32, 1u16)
+    }
+    tm.recompute_auto_tiles()
+    tm
+}
+
+/// Evaluates the blended 3D showcase `PostProcessConfig` once at startup (avoids per-frame sorting alloc).
+priv fn build_initial_3d_post_config() -> blood_abi.PostProcessConfig {
+    let base = blood_render.default_post_config()
+    let hero_vol = blood_render.PostProcessVolume {
+        center: math.Vec3.new(0.0, 1.5, 0.0),
+        half_extents: math.Vec3.new(10.0, 6.0, 10.0),
+        priority: 10,
+        blend_distance: 4.0,
+        bloom_threshold: 1.05,
+        bloom_intensity: 0.28,
+        exposure: 1.08,
+        ssao_radius: 0.48,
+        ssao_strength: 0.65,
+        fog_density: 0.014,
+        fog_color: math.Vec3.new(0.09, 0.12, 0.19),
+    }
+    let vols: [blood_render.PostProcessVolume; 1] = [hero_vol]
+    blood_render.blend_post_volumes(base, vols, math.Vec3.new(0.65, 2.55, 6.8))
+}
+
+/// Returns the default daylight 2D platformer `PostProcessConfig`.
+priv fn build_initial_2d_post_config() -> blood_abi.PostProcessConfig {
+    blood_abi.PostProcessConfig {
+        render_path: 0u32,
+        shading_mode: 0u32,
+        flags: blood_render.POST_FLAG_MODE_2D,
+        bloom_threshold: 1.5,
+        bloom_intensity: 0.0,
+        exposure: 1.0,
+        ssao_radius: 0.0,
+        ssao_strength: 0.0,
+        fog_density: 0.0,
+        fog_r: 0.42,
+        fog_g: 0.70,
+        fog_b: 0.96,
+    }
+}
+
+/// Allocates and reserves reusable editor frame buffers, M2 render/animation subsystems, and built-in assets.
 pub fn EditorBuffers.new() -> EditorBuffers {
+    let seq_player = blood_anim.SequencePlayer.new(build_showcase_sequence(), true)
+    seq_player.scrub(SHOWCASE_SEQ_INITIAL_S)
+    seq_player.play()
+    let seq_values: Vec<f32> = Vec.with_capacity(8u64)
+    seq_values.push(0.0)
+    seq_values.push(0.0)
+    seq_values.push(1.0)
+    seq_player.sample_all(mut seq_values)
+
     let buffers = EditorBuffers {
         instances: Vec.with_capacity(256u64),
+        lights: Vec.with_capacity(64u64),
+        sprites: Vec.with_capacity(256u64),
+        lights2d: Vec.with_capacity(16u64),
         hierarchy: Vec.with_capacity(EDITOR_MAX_ENTITIES),
         assets: Vec.with_capacity(64u64),
         logs: Vec.with_capacity(64u64),
         dfs_stack: Vec.with_capacity(EDITOR_MAX_ENTITIES),
         signal_drain: Vec.with_capacity(64u64),
+        cluster_grid: blood_render.ClusterGrid.new(),
+        camera_brain: build_showcase_camera_brain(),
+        seq_player,
+        seq_values,
+        tilemap: build_platformer_tilemap(),
+        post_cfg_3d: build_initial_3d_post_config(),
+        post_cfg_2d: build_initial_2d_post_config(),
+        render_path: RENDER_PATH_FORWARD_PLUS,
+        shading_mode: SHADING_LIT,
+        mode_2d: 0u8,
+        enable_shadows: 1u8,
+        enable_ssao: 1u8,
+        enable_bloom: 1u8,
+        active_material_preset: 0u8,
+        tilemap_brush: 1u8,
+        seq_playing: 1u8,
     }
     populate_builtin_assets(mut buffers.assets)
-    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M1 initialized (reverse-Z PBR)")
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M2 initialized (Fwd+/Deferred PBR + 2D + Anim)")
     buffers
 }
 
@@ -154,10 +376,10 @@ priv fn asset_kind_byte(kind: blood_assets.AssetKind) -> u8 {
     }
 }
 
-/// Seeds the asset browser panel with the 7 procedural built-in mesh entries.
+/// Seeds the asset browser panel with the 7 built-in meshes and 8 procedural textures.
 priv fn populate_builtin_assets(mut assets: Vec<blood_abi.AssetEntry>) {
     assets.clear()
-    let labels: [str; 7] = [
+    let mesh_labels: [str; 7] = [
         "builtin://mesh/cube",
         "builtin://mesh/sphere",
         "builtin://mesh/plane",
@@ -173,12 +395,42 @@ priv fn populate_builtin_assets(mut assets: Vec<blood_abi.AssetEntry>) {
             pad1: 0u8,
             pad2: 0u8,
             id: i.to_u32(),
-            label: pack_label_72(labels[i]),
+            label: pack_label_72(mesh_labels[i]),
+        })
+    }
+    let tex_ids: [u32; 8] = [
+        blood_render.TEX_OPENPBR_MARBLE,
+        blood_render.TEX_OPENPBR_BRASS,
+        blood_render.TEX_OPENPBR_TERRAZZO,
+        blood_render.TEX_OPENPBR_OAK,
+        blood_render.TEX_SOFT_HILL,
+        blood_render.TEX_SOFT_CLOUD,
+        blood_render.TEX_SOFT_CIRCLE,
+        blood_render.TEX_SOFT_GLOW,
+    ]
+    let tex_labels: [str; 8] = [
+        "builtin://tex/openpbr_marble",
+        "builtin://tex/openpbr_brass",
+        "builtin://tex/openpbr_terrazzo",
+        "builtin://tex/openpbr_oak",
+        "builtin://tex/soft_hill",
+        "builtin://tex/soft_cloud",
+        "builtin://tex/soft_circle",
+        "builtin://tex/soft_glow",
+    ]
+    for i in 0..BUILTIN_TEX_COUNT {
+        assets.push(blood_abi.AssetEntry {
+            kind: ASSET_KIND_TEXTURE,
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+            id: tex_ids[i],
+            label: pack_label_72(tex_labels[i]),
         })
     }
 }
 
-/// Refreshes `assets` with the 7 built-in meshes plus discovered records from `server`.
+/// Refreshes `assets` with built-in meshes/textures plus discovered records from `server`.
 pub fn sync_assets_from_server(server: blood_assets.AssetServer, mut assets: Vec<blood_abi.AssetEntry>) {
     populate_builtin_assets(mut assets)
     let recs = server.records()
@@ -189,7 +441,7 @@ pub fn sync_assets_from_server(server: blood_assets.AssetServer, mut assets: Vec
             pad0: 0u8,
             pad1: 0u8,
             pad2: 0u8,
-            id: (MESH_COUNT + i.to_u32()),
+            id: (100u32 + i.to_u32()),
             label: pack_label_72(rec.rel_path),
         })
     }
@@ -217,6 +469,18 @@ priv fn srgb_to_linear(r: f32, g: f32, b: f32) -> math.Vec3 {
 /// Converts an 8-bit sRGB hex triple (`0xRR`, `0xGG`, `0xBB`) into linear RGB.
 priv fn hex_srgb_to_linear(r: u8, g: u8, b: u8) -> math.Vec3 {
     srgb_to_linear(r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0)
+}
+
+/// Maps built-in showcase meshes to `(tex_id, material_id)` using the 4 baked OpenPBR textures.
+pub fn showcase_texture_for_mesh(mesh_id: u32) -> (u32, u32) {
+    match mesh_id {
+        0u32 => (blood_render.TEX_OPENPBR_MARBLE, 1u32),
+        5u32 => (blood_render.TEX_OPENPBR_BRASS, 2u32),
+        2u32 => (blood_render.TEX_OPENPBR_TERRAZZO, 3u32),
+        3u32 => (blood_render.TEX_OPENPBR_OAK, 4u32),
+        4u32 => (blood_render.TEX_OPENPBR_MARBLE, 5u32),
+        _ => (0u32, 0u32),
+    }
 }
 
 /// Converts a `math.Mat4` into a column-major `[f32; 16]` array matching `blood_abi.CameraFrame`.
@@ -282,7 +546,7 @@ pub fn build_camera_frame(
         sun_dx: sun.x,
         sun_dy: sun.y,
         sun_dz: sun.z,
-        sun_intensity: 2.9,
+        sun_intensity: 2.0,
     }
 }
 
@@ -290,7 +554,6 @@ pub fn build_camera_frame(
 pub fn quat_to_euler_deg(q: math.Quat) -> math.Vec3 {
     let u = q.normalize_or_identity()
     let m = u.to_mat3()
-    // For R = Ry(yaw) * Rx(pitch) * Rz(roll), column 2 row 1 is -sin(pitch).
     let sin_p = std.f32.clamp(-m.z_axis.y, -1.0, 1.0)
     let pitch = std.f32.asin(sin_p)
     let yaw = 0.0
@@ -317,15 +580,15 @@ pub fn euler_deg_to_quat(deg: math.Vec3) -> math.Quat {
     ).normalize_or_identity()
 }
 
-/// Creates the Milestone 1 PBR showcase starter scene demonstrating hierarchical transforms
-/// and physically-based dielectric/metal/emissive materials.
+/// Creates the Milestone 2 PBR showcase scene with 4 OpenPBR procedural textures and hierarchy.
 pub fn create_showcase_scene() -> blood_scene.SceneDoc {
-    let scene = blood_scene.SceneDoc.new("Blood Studio M1 Showcase")
+    let scene = blood_scene.SceneDoc.new("Blood Studio M2 Showcase")
     scene.world.reserve_entities(EDITOR_MAX_ENTITIES)
     scene.camera_pos = math.Vec3.new(0.65, 2.55, 6.8)
     scene.camera_yaw = -0.0953
     scene.camera_pitch = -0.181
 
+    // Ground uses terrazzo OpenPBR texture; subtle tint keeps speckles crisp under lighting.
     let ground = scene.spawn_mesh_entity(
         "Ground",
         blood_ecs.EntityId.NULL,
@@ -333,12 +596,11 @@ pub fn create_showcase_scene() -> blood_scene.SceneDoc {
         math.Vec3.new(0.0, 0.0, 0.0),
         math.Quat.IDENTITY,
         math.Vec3.new(3.0, 1.0, 3.0),
-        hex_srgb_to_linear(0x1Du8, 0x21u8, 0x2Bu8),
-        0.0,
-        0.85,
+        hex_srgb_to_linear(0x88u8, 0x90u8, 0x9Eu8),
+        0.04,
+        0.58,
         0.0,
     )
-    // Mark ground non-selectable so clicks on the floor do not hijack viewport selection.
     if scene.world.meshes.slot_of(ground) is .Some(gslot) {
         let gc = scene.world.meshes.get_at(gslot.to_u64())
         scene.world.meshes.set_at(gslot.to_u64(), blood_ecs.MeshComp {
@@ -353,7 +615,7 @@ pub fn create_showcase_scene() -> blood_scene.SceneDoc {
         })
     }
 
-    // Uniform scale keeps child rotation shear-free during hierarchy propagation.
+    // Hero Pedestal uses Carrara marble OpenPBR texture; centered for pick-test.
     let pedestal = scene.spawn_mesh_entity(
         "Hero Pedestal",
         blood_ecs.EntityId.NULL,
@@ -361,38 +623,41 @@ pub fn create_showcase_scene() -> blood_scene.SceneDoc {
         math.Vec3.new(0.0, 0.75, 0.0),
         math.Quat.IDENTITY,
         math.Vec3.new(1.5, 1.5, 1.5),
-        hex_srgb_to_linear(0x2Cu8, 0x32u8, 0x40u8),
-        0.2,
-        0.45,
+        hex_srgb_to_linear(0xECu8, 0xEAu8, 0xE6u8),
+        0.05,
+        0.28,
         0.0,
     )
 
+    // Child Gold Torus uses brushed brass OpenPBR texture.
     let _torus = scene.spawn_mesh_entity(
         "Gold Torus",
         pedestal,
         blood_assets.MESH_TORUS,
         math.Vec3.new(0.0, 1.20, 0.0),
-        math.Quat.from_euler(.Yxz, 0.45, 1.15, 0.0),
+        math.Quat.from_euler(.Yxz, SHOWCASE_TORUS_BASE_YAW, SHOWCASE_TORUS_BASE_PITCH, 0.0),
         math.Vec3.new(0.80, 0.80, 0.80),
-        hex_srgb_to_linear(0xE8u8, 0xA8u8, 0x38u8),
-        0.92,
-        0.22,
+        hex_srgb_to_linear(0xFFu8, 0xDCu8, 0x82u8),
+        0.94,
+        0.20,
         0.0,
     )
 
+    // Oak Pillar uses quartersawn oak OpenPBR texture.
     let _pillar = scene.spawn_mesh_entity(
-        "Crimson Pillar",
+        "Oak Pillar",
         blood_ecs.EntityId.NULL,
         blood_assets.MESH_CYLINDER,
         math.Vec3.new(-2.6, 1.0, 0.5),
         math.Quat.IDENTITY,
         math.Vec3.new(1.1, 2.0, 1.1),
-        hex_srgb_to_linear(0xCCu8, 0x3Bu8, 0x52u8),
-        0.05,
-        0.38,
+        hex_srgb_to_linear(0xEAu8, 0xC8u8, 0xA4u8),
+        0.02,
+        0.52,
         0.0,
     )
 
+    // Untextured mirror-chrome sphere contrasts with OpenPBR surfaces.
     let _sphere = scene.spawn_mesh_entity(
         "Silver Sphere",
         blood_ecs.EntityId.NULL,
@@ -400,12 +665,13 @@ pub fn create_showcase_scene() -> blood_scene.SceneDoc {
         math.Vec3.new(-2.6, 2.85, 0.5),
         math.Quat.IDENTITY,
         math.Vec3.new(1.25, 1.25, 1.25),
-        hex_srgb_to_linear(0x9Eu8, 0xC0u8, 0xE6u8),
-        0.95,
-        0.15,
+        hex_srgb_to_linear(0xB8u8, 0xD4u8, 0xF0u8),
+        0.96,
+        0.14,
         0.0,
     )
 
+    // Emerald marble-tinted accent capsule.
     let _capsule = scene.spawn_mesh_entity(
         "Emerald Capsule",
         blood_ecs.EntityId.NULL,
@@ -413,28 +679,341 @@ pub fn create_showcase_scene() -> blood_scene.SceneDoc {
         math.Vec3.new(2.6, 1.35, 0.35),
         math.Quat.IDENTITY,
         math.Vec3.new(1.35, 1.35, 1.35),
-        hex_srgb_to_linear(0x2Eu8, 0xC4u8, 0x86u8),
-        0.15,
-        0.30,
+        hex_srgb_to_linear(0x3Eu8, 0xDEu8, 0x9Cu8),
+        0.14,
+        0.26,
         0.0,
     )
 
+    // Untextured high-emissive warm orb driving soft HDR bloom.
     let _orb = scene.spawn_mesh_entity(
         "Emissive Orb",
         blood_ecs.EntityId.NULL,
         blood_assets.MESH_SPHERE,
-        math.Vec3.new(1.4, 3.3, -3.2),
+        math.Vec3.new(1.4, SHOWCASE_ORB_BASE_Y, -3.2),
         math.Quat.IDENTITY,
         math.Vec3.new(1.1, 1.1, 1.1),
-        hex_srgb_to_linear(0xFFu8, 0xAAu8, 0x44u8),
+        hex_srgb_to_linear(0xFFu8, 0xB8u8, 0x52u8),
         0.0,
         0.20,
-        2.2,
+        2.6,
     )
 
     scene.signals.clear()
     blood_ecs.propagate_transforms(mut scene.world)
     scene
+}
+
+/// Refills `out` with the 6 dynamic showcase `GpuLight`s (zero heap allocation on pre-reserved `out`).
+pub fn populate_showcase_lights(
+    orb_bob: f32,
+    torch_pulse: f32,
+    mut out: Vec<blood_abi.GpuLight>,
+) {
+    out.clear()
+    let sun = default_sun_dir()
+    // 0: Warm key directional sun light.
+    out.push(blood_abi.GpuLight {
+        px: 0.0, py: 12.0, pz: 0.0, range: 0.0,
+        r: 1.0, g: 0.95, b: 0.88, intensity: 1.15,
+        dx: sun.x, dy: sun.y, dz: sun.z, kind: LIGHT_KIND_DIR,
+    })
+    // 1: Warm amber torch point light hovering with the emissive orb.
+    out.push(blood_abi.GpuLight {
+        px: 1.4, py: SHOWCASE_ORB_BASE_Y + orb_bob, pz: -2.5, range: 11.5,
+        r: 1.0, g: 0.62, b: 0.22, intensity: 4.4 * std.f32.clamp(torch_pulse, 0.5, 1.6),
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 2: Cool cyan rim point light behind the left pillar/sphere.
+    out.push(blood_abi.GpuLight {
+        px: -3.8, py: 3.2, pz: -1.8, range: 12.5,
+        r: 0.20, g: 0.78, b: 1.0, intensity: 3.9,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 3: Magenta accent point light front-right.
+    out.push(blood_abi.GpuLight {
+        px: 3.8, py: 2.5, pz: 2.6, range: 10.5,
+        r: 0.96, g: 0.26, b: 0.72, intensity: 3.1,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 4: Emerald glow point light illuminating the capsule side.
+    out.push(blood_abi.GpuLight {
+        px: 2.5, py: 1.85, pz: 1.8, range: 8.5,
+        r: 0.20, g: 0.95, b: 0.62, intensity: 2.6,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+    // 5: Subtle violet fill point light front-left.
+    out.push(blood_abi.GpuLight {
+        px: -2.2, py: 1.8, pz: 4.4, range: 11.0,
+        r: 0.58, g: 0.42, b: 0.98, intensity: 2.2,
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT,
+    })
+}
+
+/// Refreshes the `16x9x24` `ClusterGrid` against the active camera view matrix with zero heap allocation.
+pub fn update_cluster_grid(
+    mut bufs: EditorBuffers,
+    scene: blood_scene.SceneDoc,
+    aspect: f32,
+) {
+    let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 {
+        aspect
+    } else {
+        16.0 / 9.0
+    }
+    let forward = camera_forward(scene.camera_yaw, scene.camera_pitch)
+    let dir = if forward.length_sq() > 1.0e-6 {
+        forward
+    } else {
+        math.Vec3.new(0.0, 0.0, -1.0)
+    }
+    let view_mat = math.Mat4.look_at_rh(scene.camera_pos, scene.camera_pos.add(dir), math.Vec3.Y)
+    let fov_rad = DEFAULT_FOV_DEG * (std.f32.PI / 180.0)
+    blood_render.assign_lights(
+        mut bufs.cluster_grid,
+        view_mat,
+        DEFAULT_NEAR_Z,
+        DEFAULT_CLUSTER_FAR_Z,
+        fov_rad,
+        safe_aspect,
+        bufs.lights.view_of(),
+    )
+}
+
+/// Applies the current sampled `SequencePlayer` tracks to the showcase child torus and emissive orb.
+pub fn apply_sequence_to_scene(mut scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) {
+    bufs.seq_player.sample_all(mut bufs.seq_values)
+    let torus_yaw = if bufs.seq_values.len() > 0u64 { bufs.seq_values[0u64] } else { 0.0 }
+    let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
+
+    let mcount = scene.world.meshes.len()
+    for s in 0..mcount {
+        let e = scene.world.meshes.entity_at(s)
+        if !scene.world.is_alive(e) {
+            continue
+        }
+        let mc = scene.world.meshes.get_at(s)
+        if mc.mesh_id == blood_assets.MESH_TORUS {
+            if scene.world.hierarchy.slot_of(e) is .Some(hslot) {
+                if scene.world.hierarchy.get_at(hslot.to_u64()).parent_index != blood_ecs.NO_PARENT {
+                    if scene.world.locals.slot_of(e) is .Some(lslot) {
+                        let loc = scene.world.locals.get_at(lslot.to_u64())
+                        let q = math.Quat.from_euler(
+                            .Yxz,
+                            SHOWCASE_TORUS_BASE_YAW + torus_yaw,
+                            SHOWCASE_TORUS_BASE_PITCH,
+                            0.0,
+                        ).normalize_or_identity()
+                        let _sl = scene.world.set_local(e, blood_ecs.TransformLocal {
+                            px: loc.px, py: loc.py, pz: loc.pz,
+                            rx: q.x, ry: q.y, rz: q.z, rw: q.w,
+                            sx: loc.sx, sy: loc.sy, sz: loc.sz,
+                        })
+                    }
+                }
+            }
+        } else if mc.mesh_id == blood_assets.MESH_SPHERE && mc.emissive > 0.5 {
+            if scene.world.locals.slot_of(e) is .Some(lslot) {
+                let loc = scene.world.locals.get_at(lslot.to_u64())
+                let _sl = scene.world.set_local(e, blood_ecs.TransformLocal {
+                    px: loc.px, py: SHOWCASE_ORB_BASE_Y + orb_bob, pz: loc.pz,
+                    rx: loc.rx, ry: loc.ry, rz: loc.rz, rw: loc.rw,
+                    sx: loc.sx, sy: loc.sy, sz: loc.sz,
+                })
+            }
+        }
+    }
+}
+
+/// Builds the active frame's `blood_abi.PostProcessConfig` from `bufs` with zero heap allocation.
+pub fn build_active_post_config(bufs: EditorBuffers) -> blood_abi.PostProcessConfig {
+    if bufs.mode_2d != 0u8 {
+        return blood_abi.PostProcessConfig {
+            render_path: 0u32,
+            shading_mode: 0u32,
+            flags: blood_render.POST_FLAG_MODE_2D,
+            bloom_threshold: bufs.post_cfg_2d.bloom_threshold,
+            bloom_intensity: bufs.post_cfg_2d.bloom_intensity,
+            exposure: bufs.post_cfg_2d.exposure,
+            ssao_radius: bufs.post_cfg_2d.ssao_radius,
+            ssao_strength: bufs.post_cfg_2d.ssao_strength,
+            fog_density: bufs.post_cfg_2d.fog_density,
+            fog_r: bufs.post_cfg_2d.fog_r,
+            fog_g: bufs.post_cfg_2d.fog_g,
+            fog_b: bufs.post_cfg_2d.fog_b,
+        }
+    }
+    let flags: u32 = blood_render.POST_FLAG_IBL
+    if bufs.enable_shadows != 0u8 { flags = flags | blood_render.POST_FLAG_CSM }
+    if bufs.enable_ssao != 0u8 { flags = flags | blood_render.POST_FLAG_SSAO }
+    if bufs.enable_bloom != 0u8 { flags = flags | blood_render.POST_FLAG_BLOOM }
+    blood_abi.PostProcessConfig {
+        render_path: bufs.render_path.to_u32(),
+        shading_mode: bufs.shading_mode.to_u32(),
+        flags,
+        bloom_threshold: bufs.post_cfg_3d.bloom_threshold,
+        bloom_intensity: bufs.post_cfg_3d.bloom_intensity,
+        exposure: bufs.post_cfg_3d.exposure,
+        ssao_radius: bufs.post_cfg_3d.ssao_radius,
+        ssao_strength: bufs.post_cfg_3d.ssao_strength,
+        fog_density: bufs.post_cfg_3d.fog_density,
+        fog_r: bufs.post_cfg_3d.fog_r,
+        fog_g: bufs.post_cfg_3d.fog_g,
+        fog_b: bufs.post_cfg_3d.fog_b,
+    }
+}
+
+priv fn push_sprite(
+    mut out: Vec<blood_abi.Sprite2DInstance>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    tex_id: u32,
+    z_order: i32,
+    flags: u32,
+) {
+    out.push(blood_abi.Sprite2DInstance {
+        x, y, w, h,
+        r, g, b, a,
+        u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+        tex_id,
+        tile_mask: 0u32,
+        z_order,
+        flags,
+    })
+}
+
+priv fn push_torch_sconce(
+    mut sprites: Vec<blood_abi.Sprite2DInstance>,
+    mut lights2d: Vec<blood_abi.Light2DInstance>,
+    tx: f32,
+    base_y: f32,
+) {
+    // Dark wood sconce post.
+    push_sprite(mut sprites, tx - 0.08, base_y, 0.16, 1.00, 0.30, 0.20, 0.14, 1.0, 0u32, 8, 0u32)
+    // Soft radial warm glow halo (ClampToEdge TEX_SOFT_GLOW) behind flame.
+    push_sprite(mut sprites, tx - 1.15, base_y - 0.10, 2.30, 2.30, 1.0, 0.72, 0.26, 0.68, blood_render.TEX_SOFT_GLOW, 9, 0u32)
+    // Antialiased bright torch flame (ClampToEdge TEX_SOFT_CIRCLE).
+    push_sprite(mut sprites, tx - 0.16, base_y + 0.90, 0.32, 0.38, 1.0, 0.92, 0.48, 1.0, blood_render.TEX_SOFT_CIRCLE, 11, 0u32)
+    lights2d.push((blood_render.Light2D {
+        x: tx,
+        y: base_y + 1.05,
+        radius: 4.5,
+        falloff: 1.5,
+        r: 1.0,
+        g: 0.76,
+        b: 0.38,
+        intensity: 1.4,
+        kind: .Point,
+    }).to_abi())
+}
+
+/// Populates the M2 2D daylight platformer sprites, auto-tiled `Tilemap2D`, and `Light2D` sconces,
+/// returning the matching orthographic `[0,1]` `CameraFrame` with zero heap allocation on pre-reserved `bufs`.
+pub fn build_platformer_2d_frame(mut bufs: EditorBuffers, aspect: f32) -> blood_abi.CameraFrame {
+    let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 {
+        aspect
+    } else {
+        16.0 / 9.0
+    }
+    let view_w = PLATFORMER_VIEW_H * safe_aspect
+    let cam2d = blood_render.Camera2D.new(0.0, 0.0, 1.0, view_w, PLATFORMER_VIEW_H)
+    let vp = cam2d.view_proj()
+    let inv_vp = match vp.try_inverse() {
+        .Some(inv) => inv,
+        .None => math.Mat4.IDENTITY,
+    }
+
+    bufs.sprites.clear()
+    bufs.lights2d.clear()
+
+    // Sky backdrop clouds (ClampToEdge TEX_SOFT_CLOUD).
+    push_sprite(mut bufs.sprites, -9.8, 3.25, 5.2, 2.3, 0.98, 0.99, 1.0, 0.94, blood_render.TEX_SOFT_CLOUD, -30, 0u32)
+    push_sprite(mut bufs.sprites, -1.5, 3.50, 6.2, 2.5, 0.99, 1.0, 1.0, 0.95, blood_render.TEX_SOFT_CLOUD, -30, 0u32)
+    push_sprite(mut bufs.sprites, 6.0, 3.05, 4.9, 2.1, 0.98, 0.99, 1.0, 0.92, blood_render.TEX_SOFT_CLOUD, -30, 0u32)
+
+    // Two curved rolling distant teal hills anchored to bottom edge (ClampToEdge TEX_SOFT_HILL).
+    push_sprite(mut bufs.sprites, -13.2, -6.5, 16.0, 8.2, 0.62, 0.95, 0.98, 0.92, blood_render.TEX_SOFT_HILL, -20, 0u32)
+    push_sprite(mut bufs.sprites, -1.2, -6.5, 15.8, 7.6, 0.54, 0.90, 0.90, 0.95, blood_render.TEX_SOFT_HILL, -19, 0u32)
+
+    // Multi-tier beveled auto-tiled terrain emitted from Tilemap2D.
+    let tile_start = bufs.sprites.len()
+    bufs.tilemap.emit_sprites(PLATFORMER_ORIGIN_X, PLATFORMER_ORIGIN_Y, 0u32, 0, mut bufs.sprites)
+    for i in tile_start..bufs.sprites.len() {
+        let shade = bufs.sprites[i].r
+        if shade > 0.92 {
+            // Grass top tiles.
+            bufs.sprites[i].r = 0.24
+            bufs.sprites[i].g = 0.72
+            bufs.sprites[i].b = 0.30
+            bufs.sprites[i].tex_id = 0u32
+        } else if shade > 0.78 {
+            // Dirt subsoil tiles.
+            bufs.sprites[i].r = 0.52
+            bufs.sprites[i].g = 0.34
+            bufs.sprites[i].b = 0.20
+            bufs.sprites[i].tex_id = 0u32
+        } else {
+            // Floating oak/stone platforms textured with baked OpenPBR oak.
+            bufs.sprites[i].r = 0.94
+            bufs.sprites[i].g = 0.76
+            bufs.sprites[i].b = 0.52
+            bufs.sprites[i].tex_id = blood_render.TEX_OPENPBR_OAK
+        }
+    }
+
+    // Bright daylight ambient light keeps sky and tiles vivid.
+    bufs.lights2d.push((blood_render.Light2D {
+        x: 0.0, y: 0.0, radius: 100.0, falloff: 0.0,
+        r: 0.96, g: 0.98, b: 1.0, intensity: 0.88, kind: .Ambient,
+    }).to_abi())
+
+    // 3 warm torch sconces with soft glow halos and dynamic Light2D points.
+    push_torch_sconce(mut bufs.sprites, mut bufs.lights2d, -4.8, -3.5)
+    push_torch_sconce(mut bufs.sprites, mut bufs.lights2d, -0.1, -3.5)
+    push_torch_sconce(mut bufs.sprites, mut bufs.lights2d, 9.2, -1.5)
+
+    // 5 antialiased golden coins (ClampToEdge TEX_SOFT_CIRCLE).
+    push_sprite(mut bufs.sprites, -7.2, 0.2, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
+    push_sprite(mut bufs.sprites, -6.2, 0.2, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
+    push_sprite(mut bufs.sprites, -2.8, 1.2, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
+    push_sprite(mut bufs.sprites, 3.6, -1.7, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
+    push_sprite(mut bufs.sprites, 7.2, -0.9, 0.62, 0.62, 1.0, 0.86, 0.20, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
+
+    // 2 wooden crates using baked OpenPBR oak texture.
+    push_sprite(mut bufs.sprites, -9.6, -3.5, 0.92, 0.92, 0.95, 0.78, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
+    push_sprite(mut bufs.sprites, 2.2, -3.5, 0.92, 0.92, 0.95, 0.78, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
+
+    // Cyan hero with bright visor highlight.
+    push_sprite(mut bufs.sprites, -7.6, -3.5, 0.78, 1.28, 0.14, 0.82, 0.96, 1.0, 0u32, 15, 0u32)
+    push_sprite(mut bufs.sprites, -7.36, -2.62, 0.48, 0.22, 0.92, 0.99, 1.0, 1.0, 0u32, 16, 0u32)
+
+    // Crimson patrolling enemy with eye highlight.
+    push_sprite(mut bufs.sprites, 0.85, -3.5, 0.82, 0.82, 0.92, 0.20, 0.28, 1.0, 0u32, 15, 0u32)
+    push_sprite(mut bufs.sprites, 0.98, -3.02, 0.20, 0.16, 1.0, 0.96, 0.82, 1.0, 0u32, 16, 0u32)
+
+    // White goal flagpole + yellow flag + golden finial.
+    push_sprite(mut bufs.sprites, 9.85, -1.5, 0.16, 2.95, 0.96, 0.97, 0.99, 1.0, 0u32, 14, 0u32)
+    push_sprite(mut bufs.sprites, 10.01, 0.65, 1.18, 0.72, 0.98, 0.84, 0.18, 1.0, 0u32, 14, 0u32)
+    push_sprite(mut bufs.sprites, 9.78, 1.38, 0.30, 0.30, 1.0, 0.88, 0.24, 1.0, blood_render.TEX_SOFT_CIRCLE, 15, 0u32)
+
+    blood_abi.CameraFrame {
+        view_proj: mat4_to_cols_array(vp),
+        inv_view_proj: mat4_to_cols_array(inv_vp),
+        eye_x: 0.0,
+        eye_y: 0.0,
+        eye_z: 10.0,
+        near_z: -100.0,
+        sun_dx: 0.0,
+        sun_dy: 1.0,
+        sun_dz: 0.0,
+        sun_intensity: 1.0,
+    }
 }
 
 /// Emits one axis arrow instance anchored at `origin` for the active gizmo.
@@ -465,6 +1044,10 @@ priv fn push_gizmo_axis(
         emissive: 0.65,
         mesh_id: blood_assets.MESH_GIZMO_AXIS,
         entity_id: NO_ENTITY_ID,
+        tex_id: 0u32,
+        material_id: 0u32,
+        flags: blood_ecs.MESH_FLAG_VISIBLE,
+        pad0: 0u32,
     })
 }
 
@@ -495,6 +1078,7 @@ pub fn extract_render_instances(
         } else {
             NO_ENTITY_ID
         }
+        let (tex_id, material_id) = showcase_texture_for_mesh(mc.mesh_id)
         out.push(blood_abi.RenderInstance {
             model_c0: [tw.c0x, tw.c0y, tw.c0z, tw.c0w],
             model_c1: [tw.c1x, tw.c1y, tw.c1z, tw.c1w],
@@ -508,6 +1092,10 @@ pub fn extract_render_instances(
             emissive: mc.emissive,
             mesh_id: mc.mesh_id,
             entity_id: pick_id,
+            tex_id,
+            material_id,
+            flags: mc.flags,
+            pad0: 0u32,
         })
     }
 
@@ -642,9 +1230,10 @@ pub fn count_scene_triangles(instances: [blood_abi.RenderInstance], mesh_tris: [
     total
 }
 
-/// Builds the outbound `EditorUiState` snapshot from the live scene and frame telemetry.
+/// Builds the outbound 144-byte `EditorUiState` snapshot from the live scene, `bufs`, and telemetry.
 pub fn sync_scene_to_ui(
     scene: blood_scene.SceneDoc,
+    bufs: EditorBuffers,
     draw_calls: u32,
     tri_count: u32,
     heap_allocs: u64,
@@ -656,6 +1245,16 @@ pub fn sync_scene_to_ui(
         scene.selected.index
     } else {
         NO_ENTITY_ID
+    }
+    let active_light_count = if bufs.mode_2d != 0u8 {
+        bufs.lights2d.len().to_u32()
+    } else {
+        bufs.lights.len().to_u32()
+    }
+    let active_sprite_count = if bufs.mode_2d != 0u8 {
+        bufs.sprites.len().to_u32()
+    } else {
+        0u32
     }
     let ui = blood_abi.EditorUiState {
         selected_entity_id: selected_id,
@@ -700,6 +1299,23 @@ pub fn sync_scene_to_ui(
         pad0: 0u8,
         pad1: 0u8,
         pad2: 0u8,
+        active_light_count,
+        active_sprite_count,
+        seq_time: bufs.seq_player.current_time_s(),
+        seq_duration: bufs.seq_player.asset.duration_s,
+        render_path: bufs.render_path,
+        shading_mode: bufs.shading_mode,
+        mode_2d: bufs.mode_2d,
+        enable_shadows: bufs.enable_shadows,
+        enable_ssao: bufs.enable_ssao,
+        enable_bloom: bufs.enable_bloom,
+        active_material_preset: bufs.active_material_preset,
+        tilemap_brush: bufs.tilemap_brush,
+        seq_playing: bufs.seq_playing,
+        act_toggle_seq: 0u8,
+        pad3: 0u8,
+        pad4: 0u8,
+        pad5: 0u32,
     }
     if scene.world.is_alive(scene.selected) {
         if scene.world.locals.slot_of(scene.selected) is .Some(lslot) {
@@ -759,15 +1375,45 @@ pub fn spawn_mesh_in_front(mut scene: blood_scene.SceneDoc, mesh_id: u32) -> blo
     id
 }
 
-/// Applies all returned `EditorUiState` inspector edits and one-shot actions to `scene`.
+/// Applies all returned `EditorUiState` M2 toggles, inspector edits, and one-shot actions to `scene`/`bufs`.
 pub fn apply_ui_to_scene(
     mut scene: blood_scene.SceneDoc,
+    mut bufs: EditorBuffers,
     ui: blood_abi.EditorUiState,
     mut gizmo_mode: u8,
 ) -> UiIoAction {
     if ui.gizmo_mode <= GIZMO_SCALE {
         gizmo_mode = ui.gizmo_mode
     }
+    if ui.render_path <= RENDER_PATH_DEFERRED {
+        bufs.render_path = ui.render_path
+    }
+    if ui.shading_mode <= SHADING_CLUSTERS {
+        bufs.shading_mode = ui.shading_mode
+    }
+    bufs.mode_2d = if ui.mode_2d != 0u8 { 1u8 } else { 0u8 }
+    bufs.enable_shadows = if ui.enable_shadows != 0u8 { 1u8 } else { 0u8 }
+    bufs.enable_ssao = if ui.enable_ssao != 0u8 { 1u8 } else { 0u8 }
+    bufs.enable_bloom = if ui.enable_bloom != 0u8 { 1u8 } else { 0u8 }
+    bufs.tilemap_brush = ui.tilemap_brush
+
+    if ui.act_toggle_seq != 0u8 {
+        if bufs.seq_playing != 0u8 {
+            bufs.seq_playing = 0u8
+            bufs.seq_player.pause()
+        } else {
+            bufs.seq_playing = 1u8
+            bufs.seq_player.play()
+        }
+    } else if ui.seq_playing != bufs.seq_playing {
+        bufs.seq_playing = if ui.seq_playing != 0u8 { 1u8 } else { 0u8 }
+        if bufs.seq_playing != 0u8 {
+            bufs.seq_player.play()
+        } else {
+            bufs.seq_player.pause()
+        }
+    }
+
     if ui.act_toggle_play != 0u8 {
         if scene.is_playing {
             scene.exit_play()
@@ -810,6 +1456,32 @@ pub fn apply_ui_to_scene(
     if ui.selected_entity_id != current_sel {
         let next = resolve_entity_index(scene.world, ui.selected_entity_id)
         scene.select_entity(next)
+    }
+
+    if ui.active_material_preset != bufs.active_material_preset
+        && ui.active_material_preset.to_u32() < blood_render.openpbr_preset_count()
+    {
+        bufs.active_material_preset = ui.active_material_preset
+        if scene.world.is_alive(scene.selected) {
+            if blood_render.openpbr_preset_name(ui.active_material_preset.to_u32()) is .Some(slug) {
+                if blood_render.openpbr_preset_spec(slug) is .Some(spec) {
+                    if scene.world.meshes.slot_of(scene.selected) is .Some(mslot) {
+                        scene.record_undo()
+                        let cur = scene.world.meshes.get_at(mslot.to_u64())
+                        scene.world.meshes.set_at(mslot.to_u64(), blood_ecs.MeshComp {
+                            mesh_id: cur.mesh_id,
+                            r: std.f32.clamp(spec.albedo.r, 0.0, 1.0),
+                            g: std.f32.clamp(spec.albedo.g, 0.0, 1.0),
+                            b: std.f32.clamp(spec.albedo.b, 0.0, 1.0),
+                            metallic: std.f32.clamp(spec.metallic, 0.0, 1.0),
+                            roughness: std.f32.clamp(spec.roughness, 0.045, 1.0),
+                            emissive: cur.emissive,
+                            flags: cur.flags,
+                        })
+                    }
+                }
+            }
+        }
     }
 
     if ui.sel_changed != 0u8 && scene.world.is_alive(scene.selected) {

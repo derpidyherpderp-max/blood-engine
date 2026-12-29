@@ -1,0 +1,405 @@
+/// Comprehensive verification suite for `blood_render` (render graphs, `pkg/gpu`, cluster culling,
+/// zero-alloc `@budget`, CSM/IBL, post-process & cameras, OpenPBR & MaterialGraph HLSL/WGSL/shader CPU,
+/// 2D pipeline, procedural textures, and 2x 256-seed `verify.property` tests).
+namespace blood_render
+
+priv fn make_point_light(px: f32, py: f32, pz: f32, range: f32) -> blood_abi.GpuLight {
+    blood_abi.GpuLight {
+        px,
+        py,
+        pz,
+        range,
+        r: 1.0,
+        g: 0.9,
+        b: 0.8,
+        intensity: 4.0,
+        dx: 0.0,
+        dy: -1.0,
+        dz: 0.0,
+        kind: 1u32,
+    }
+}
+
+priv fn make_dir_light(dx: f32, dy: f32, dz: f32) -> blood_abi.GpuLight {
+    blood_abi.GpuLight {
+        px: 0.0,
+        py: 0.0,
+        pz: 0.0,
+        range: 0.0,
+        r: 1.0,
+        g: 0.97,
+        b: 0.92,
+        intensity: 3.2,
+        dx,
+        dy,
+        dz,
+        kind: 0u32,
+    }
+}
+
+priv fn find_pass_pos(order: [u32], pass_idx: u32) -> i32 {
+    for i in 0..order.len() {
+        if order[i] == pass_idx { return i.to_i32() }
+    }
+    -1
+}
+
+test "Forward+ and Deferred render graphs compile topologically and alias transient slots" {
+    let fwd = build_forward_plus_graph(1280u32, 720u32)?
+    let fwd_order = fwd.compile()?
+    assert fwd_order.len() == fwd.passes.len()
+    // ShadowCsm (0) and LightCull (2) must precede ForwardOpaque (3); Tonemap (10) precedes UiOverlay (11).
+    assert find_pass_pos(fwd_order.view_of(), 0u32) < find_pass_pos(fwd_order.view_of(), 3u32)
+    assert find_pass_pos(fwd_order.view_of(), 2u32) < find_pass_pos(fwd_order.view_of(), 3u32)
+    assert find_pass_pos(fwd_order.view_of(), 10u32) < find_pass_pos(fwd_order.view_of(), 11u32)
+    let fwd_plan = fwd.compute_aliasing_plan()?
+    assert fwd_plan.physical_slots < fwd_plan.logical_resources
+    assert fwd_plan.peak_bytes < fwd_plan.unaliased_bytes
+    assert fwd_plan.savings_bytes() > 0u64
+
+    let def_g = build_deferred_pbr_graph(1280u32, 720u32)?
+    let def_order = def_g.compile()?
+    assert def_order.len() == def_g.passes.len()
+    // GBuffer (1) precedes DeferredLighting (3), which precedes Tonemap (9).
+    assert find_pass_pos(def_order.view_of(), 1u32) < find_pass_pos(def_order.view_of(), 3u32)
+    assert find_pass_pos(def_order.view_of(), 3u32) < find_pass_pos(def_order.view_of(), 9u32)
+    let def_plan = def_g.compute_aliasing_plan()?
+    assert def_plan.physical_slots < def_plan.logical_resources
+    assert def_plan.peak_bytes < def_plan.unaliased_bytes
+}
+
+test "render graph rejects dependency cycles" {
+    let g = RenderGraph.new("cyclic")
+    let r0 = g.add_resource("a", 64u32, 64u32, 4u32, false)?
+    let p0 = g.add_pass("p0", .ForwardOpaque, [], [r0])?
+    let p1 = g.add_pass("p1", .Tonemap, [r0], [])?
+    g.add_dependency(p1, p0)?
+    let res: Result<Vec<u32>, RenderError> = try { Result.Ok(g.compile()?) } catch { e => Result.Err(e) }
+    assert res is .Err(e) && e.kind is .CycleDetected
+}
+
+test "FrameGpuTracker manages ring, leases, LRU eviction, and exact fence completion" {
+    let .Some(tracker) = FrameGpuTracker.new(3u32, 4096u64, 16u64, 2u32, 200u64) else {
+        assert false
+        return
+    }
+    let .Some(r0) = tracker.bind_resource(0u32) else { assert false; return }
+    let .Some(r1) = tracker.bind_resource(1u32) else { assert false; return }
+    assert tracker.alloc_scratch(128u64, 16u64) is .Some(_)
+    let f0 = tracker.submit_frame([r0, r1])?
+    assert tracker.frame_index == 1u64
+    assert tracker.leases.in_flight() == 1u64
+
+    // Retire r0 while f0 is in flight; cannot be reclaimed until f0 completes.
+    assert tracker.retire_resource(r0)
+    assert tracker.reclaim_one() is .None
+    assert tracker.complete_fence(f0)
+    assert tracker.reclaim_one() is .Some(reclaimed) && reclaimed == r0
+
+    // LRU eviction respects byte budget.
+    let k1 = gpu.CacheKey.from_u64(1u64)
+    let k2 = gpu.CacheKey.from_u64(2u64)
+    let k3 = gpu.CacheKey.from_u64(3u64)
+    assert tracker.touch_cache(k1, 100u64) is .Some(_)
+    assert tracker.touch_cache(k2, 100u64) is .Some(_)
+    assert tracker.touch_cache(k3, 100u64) is .Some(_)
+    assert tracker.lru.peek(k1) is .None
+    assert tracker.lru.peek(k3) is .Some(_)
+
+    // Device loss retires live resources on the old generation.
+    assert tracker.recover_device(2u64) == 1u64
+    assert tracker.reclaim_one() is .Some(reclaimed1) && reclaimed1 == r1
+}
+
+@tag("native")
+test "gpu.Gpu.Sim executes render pass and buffer copy cleanly with zero leaks" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_gpu_sim_smoke()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_textures() == 0u64
+        assert gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_assign_lights_budget(
+    mut grid: ClusterGrid,
+    view_mat: math.Mat4,
+    lights: [blood_abi.GpuLight],
+) {
+    assign_lights(mut grid, view_mat, 0.1, 100.0, 1.0472, 1.7777778, lights)
+}
+
+test "16x9x24 cluster light culling assigns nearby lights and runs zero-alloc when warm" {
+    let grid = ClusterGrid.new()
+    let view = math.Mat4.IDENTITY
+    let lights: Vec<blood_abi.GpuLight> = [
+        make_dir_light(0.4, 0.8, 0.3),
+        make_point_light(0.0, 0.0, -5.0, 2.0),
+        make_point_light(0.0, 0.0, 50.0, 1.0),
+    ]
+    // Warm up bounds cache once, then assert strictly 0 heap allocs.
+    assign_lights(mut grid, view, 0.1, 100.0, 1.0472, 1.7777778, lights.view_of())
+    run_assign_lights_budget(mut grid, view, lights.view_of())
+
+    // Directional light illuminates every cluster (index 0).
+    let total = grid.total_assignments()
+    assert total > CLUSTER_COUNT.to_u64()
+    // Behind-camera light (z=+50, range=1) must not appear in any cluster.
+    for c in 0u32..CLUSTER_COUNT {
+        let cnt = grid.light_count(c).to_u32()
+        assert cnt <= MAX_LIGHTS_PER_CLUSTER
+        for s in 0u32..cnt {
+            assert grid.light_at(c, s) != 2u16
+        }
+    }
+    // Center cluster at mid-near depth sees directional light 0 and nearby point light 1.
+    let found_p1 = false
+    for c in 0u32..CLUSTER_COUNT {
+        let cnt = grid.light_count(c).to_u32()
+        for s in 0u32..cnt {
+            if grid.light_at(c, s) == 1u16 { found_p1 = true }
+        }
+    }
+    assert found_p1
+}
+
+test "CSM 3-cascade splits are strictly monotonic, finite, and paired with hemisphere IBL" {
+    let proj = math.Mat4.perspective_infinite_reverse_rh(1.0472, 16.0 / 9.0, 0.1)
+    let view = math.Mat4.look_at_rh(math.Vec3.new(0.0, 4.0, 10.0), math.Vec3.ZERO, math.Vec3.Y)
+    let vp = proj.mul(view)
+    let .Some(inv_vp) = vp.try_inverse() else { assert false; return }
+    let sun = math.Vec3.new(0.45, 0.78, 0.42)
+    let cascades = compute_csm_cascades(inv_vp, sun, 0.1, 120.0, 2048u32)
+
+    assert cascades[0].split_near < cascades[0].split_far
+    assert cascades[0].split_far <= cascades[1].split_near + 0.001
+    assert cascades[1].split_near < cascades[1].split_far
+    assert cascades[1].split_far <= cascades[2].split_near + 0.001
+    assert cascades[2].split_near < cascades[2].split_far
+    for i in 0..3 {
+        assert cascades[i].light_view_proj.is_finite()
+        assert cascades[i].texel_world_size > 0.0
+    }
+
+    let amb = HemisphereAmbient.from_sun(sun, 3.0)
+    let sky_col = amb.evaluate(math.Vec3.Y)
+    let gnd_col = amb.evaluate(math.Vec3.NEG_Y)
+    assert sky_col.z > gnd_col.z
+    let brdf = HemisphereAmbient.env_brdf_approx(0.35, 0.8)
+    assert brdf.x >= 0.0 && brdf.x <= 1.0 && brdf.y >= 0.0 && brdf.y <= 1.0
+}
+
+test "PostProcessVolume blending and VirtualCameraBrain smooth cubic interpolation" {
+    let base = default_post_config()
+    let v_low = PostProcessVolume {
+        center: math.Vec3.ZERO,
+        half_extents: math.Vec3.new(5.0, 5.0, 5.0),
+        priority: 1,
+        blend_distance: 4.0,
+        bloom_threshold: 0.5,
+        bloom_intensity: 0.9,
+        exposure: 2.0,
+        ssao_radius: 0.8,
+        ssao_strength: 1.2,
+        fog_density: 0.05,
+        fog_color: math.Vec3.new(0.4, 0.2, 0.1),
+    }
+    let v_high = PostProcessVolume {
+        center: math.Vec3.ZERO,
+        half_extents: math.Vec3.new(2.0, 2.0, 2.0),
+        priority: 10,
+        blend_distance: 2.0,
+        bloom_threshold: 1.5,
+        bloom_intensity: 0.1,
+        exposure: 0.6,
+        ssao_radius: 0.3,
+        ssao_strength: 0.2,
+        fog_density: 0.01,
+        fog_color: math.Vec3.new(0.1, 0.3, 0.6),
+    }
+    let vols: Vec<PostProcessVolume> = [v_high, v_low]
+    let far_cfg = blend_post_volumes(base, vols.view_of(), math.Vec3.new(30.0, 0.0, 0.0))
+    assert (far_cfg.exposure - base.exposure).abs() < 1.0e-4
+    let inner_cfg = blend_post_volumes(base, vols.view_of(), math.Vec3.ZERO)
+    assert (inner_cfg.exposure - 0.6).abs() < 1.0e-4
+
+    let r0 = VirtualCameraRig.new(1u32, math.Vec3.new(0.0, 2.0, 8.0), math.Vec3.ZERO, 60.0, 0, 1.0)
+    let r1 = VirtualCameraRig.new(2u32, math.Vec3.new(10.0, 6.0, 0.0), math.Vec3.new(1.0, 1.0, 0.0), 40.0, 5, 1.0)
+    let brain = VirtualCameraBrain.new(r0)
+    brain.add_rig(r1)
+    assert brain.set_active(2u32)
+    brain.step(0.5)
+    assert brain.blending
+    assert (brain.cur_pos.x - 5.0).abs() < 0.05
+    assert (brain.cur_fov_deg - 50.0).abs() < 0.05
+    brain.step(0.6)
+    assert !brain.blending
+    assert (brain.cur_pos.x - 10.0).abs() < 1.0e-4
+    assert brain.view_proj(16.0 / 9.0, 0.1).is_finite()
+}
+
+test "OpenPBR catalog exposes all 20 presets and bakes valid RGBA8 textures" {
+    assert openpbr_preset_count() == 20u32
+    for i in 0u32..20u32 {
+        let .Some(slug) = openpbr_preset_name(i) else { assert false; return }
+        let .Some(spec) = openpbr_preset_spec(slug) else { assert false; return }
+        assert spec.is_physical()
+    }
+    assert openpbr_preset_name(20u32) is .None
+    let rgba = bake_openpbr_albedo_rgba("marble_carrara", 16u32, 7u32)?
+    assert rgba.len() == 16 * 16 * 4
+    assert rgba[3] == 255u8
+    let bad: Result<Vec<u8>, RenderError> = try { Result.Ok(bake_openpbr_albedo_rgba("missing_slug", 16u32, 0u32)?) } catch { e => Result.Err(e) }
+    assert bad is .Err(_)
+}
+
+test "all 3 MaterialGraph presets compile to HLSL, WGSL, and evaluate on pkg/shader CPU" {
+    let presets: [MatGraphPreset; 3] = [.BrushedGold, .ProceduralMarble, .EmissivePlasma]
+    for i in 0..3 {
+        let g = build_material_preset(presets[i])
+        let hlsl = compile_hlsl(g)?
+        let wgsl = compile_wgsl(g)?
+        assert hlsl.contains("blood_mat_eval")
+        assert wgsl.contains("fn shade(")
+        let preview = verify_material_shader_cpu(g, 8u64, 8u64, 0.5)?
+        assert preview.len() == 8 * 8 * 4
+        assert preview[3] == 255u8
+    }
+}
+
+test "Tilemap2D auto-tiling, collider run merging, Camera2D, and Light2D ABI conversion" {
+    let cam = Camera2D.new(10.0, 20.0, 2.0, 800.0, 600.0)
+    assert cam.view_proj().is_finite()
+    let center = cam.screen_to_world(400.0, 300.0)
+    assert (center.x - 10.0).abs() < 1.0e-3 && (center.y - 20.0).abs() < 1.0e-3
+
+    let tm = Tilemap2D.new(5u32, 3u32, 32.0)
+    // Build a 3x2 solid rectangle at x=[1..3], y=[0..1].
+    for y in 0u32..2u32 {
+        for x in 1u32..4u32 {
+            tm.set_tile(x, y, 1u16)
+        }
+    }
+    tm.recompute_auto_tiles()
+    // Bottom-left (1,0): North(1) + East(2) = 3.
+    assert tm.auto_masks[1] == 3u8
+    // Bottom-middle (2,0): North(1) + East(2) + West(8) = 11.
+    assert tm.auto_masks[2] == 11u8
+    // Top-right (3,1): South(4) + West(8) = 12.
+    assert tm.auto_masks[8] == 12u8
+
+    let sprites: Vec<blood_abi.Sprite2DInstance> = []
+    tm.emit_sprites(0.0, 0.0, TEX_OPENPBR_OAK, 2, mut sprites)
+    assert sprites.len() == 6
+    let rects = tm.bake_collider_rects(0.0, 0.0)
+    assert rects.len() == 1
+    assert (rects[0].x - 32.0).abs() < 1.0e-3
+    assert (rects[0].w - 96.0).abs() < 1.0e-3
+    assert (rects[0].h - 64.0).abs() < 1.0e-3
+
+    let sp_abi = Sprite2D.new(1.0, 2.0, 16.0, 16.0, TEX_SOFT_CIRCLE).to_abi()
+    assert sp_abi.tex_id == TEX_SOFT_CIRCLE
+    let lt_abi = (Light2D { x: 4.0, y: 5.0, radius: 120.0, falloff: 1.5, r: 1.0, g: 0.7, b: 0.3, intensity: 2.0, kind: .Spot }).to_abi()
+    assert lt_abi.kind == 2u32
+}
+
+test "procedural 2D textures have transparent borders and visible interior silhouettes" {
+    let hill = gen_soft_hill(32u32, 32u32)
+    assert hill.len() == 32 * 32 * 4
+    assert hill[3] == 0u8
+    assert hill[(31 * 4) + 3] == 0u8
+    assert hill[(28 * 32 + 16) * 4 + 3] > 200u8
+
+    let cloud = gen_soft_cloud(32u32, 24u32)
+    assert cloud.len() == 32 * 24 * 4
+    assert cloud[3] == 0u8
+    assert cloud[(23 * 32 + 16) * 4 + 3] == 0u8
+    assert cloud[(12 * 32 + 16) * 4 + 3] > 180u8
+
+    let circ = gen_soft_circle(32u32)
+    assert circ.len() == 32 * 32 * 4
+    assert circ[3] == 0u8
+    assert circ[(16 * 32 + 16) * 4 + 3] == 255u8
+
+    let glow = gen_soft_glow(32u32)
+    assert glow.len() == 32 * 32 * 4
+    assert glow[3] == 0u8
+    assert glow[(16 * 32 + 16) * 4 + 3] > 200u8
+    assert glow[(16 * 32 + 16) * 4 + 3] > glow[(8 * 32 + 16) * 4 + 3]
+
+    let built = gen_openpbr_builtin(TEX_OPENPBR_BRASS, 8u32, 1u32)?
+    assert built.len() == 8 * 8 * 4
+}
+
+test "property: cluster light counts are bounded and strictly deterministic" (seed: u64) {
+    let g1 = ClusterGrid.new()
+    let g2 = ClusterGrid.new()
+    let v = math.Mat4.IDENTITY
+    verify.property(seed: seed, trials: 1u64, name: "cluster_bounds_deterministic") { mut t =>
+        let count = t.uint_span(0u64, 20u64)
+        let lights: Vec<blood_abi.GpuLight> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let px = t.int_span(-20i64, 20i64).to_f32()
+            let py = t.int_span(-15i64, 15i64).to_f32()
+            let pz = t.int_span(-60i64, 10i64).to_f32()
+            let range = t.uint_span(0u64, 15u64).to_f32()
+            let k = t.uint_span(0u64, 2u64).to_u32()
+            lights.push(blood_abi.GpuLight {
+                px, py, pz, range,
+                r: 1.0, g: 1.0, b: 1.0, intensity: 1.0,
+                dx: 0.0, dy: -1.0, dz: 0.0, kind: k,
+            })
+        }
+        assign_lights(mut g1, v, 0.1, 100.0, 1.0472, 16.0 / 9.0, lights.view_of())
+        assign_lights(mut g2, v, 0.1, 100.0, 1.0472, 16.0 / 9.0, lights.view_of())
+        let ok = true
+        for c in 0u32..CLUSTER_COUNT {
+            let c1 = g1.light_count(c)
+            let c2 = g2.light_count(c)
+            if c1 != c2 || c1.to_u32() > MAX_LIGHTS_PER_CLUSTER {
+                ok = false
+                break
+            }
+        }
+        ok
+    }
+}
+
+test "property: PostProcessVolume blend stays finite, bounded, and monotonic along blend ramp" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "post_volume_monotonic_finite") { mut t =>
+        let base = default_post_config()
+        let target_exp = t.uint_span(1u64, 80u64).to_f32() * 0.1
+        let blend_d = t.uint_span(1u64, 20u64).to_f32()
+        let vol = PostProcessVolume {
+            center: math.Vec3.ZERO,
+            half_extents: math.Vec3.new(2.0, 2.0, 2.0),
+            priority: 5,
+            blend_distance: blend_d,
+            bloom_threshold: 0.8,
+            bloom_intensity: 0.5,
+            exposure: target_exp,
+            ssao_radius: 0.5,
+            ssao_strength: 0.7,
+            fog_density: 0.02,
+            fog_color: math.Vec3.new(0.2, 0.3, 0.4),
+        }
+        let f0 = t.uint_span(0u64, 100u64).to_f32() * 0.01
+        let f1 = t.uint_span(0u64, 100u64).to_f32() * 0.01
+        let d_near = std.f32.min(f0, f1) * blend_d
+        let d_far = std.f32.max(f0, f1) * blend_d
+        let vols: Vec<PostProcessVolume> = [vol]
+        let c_near = blend_post_volumes(base, vols.view_of(), math.Vec3.new(2.0 + d_near, 0.0, 0.0))
+        let c_far = blend_post_volumes(base, vols.view_of(), math.Vec3.new(2.0 + d_far, 0.0, 0.0))
+        let finite_ok = std.f32.is_finite(c_near.exposure) && std.f32.is_finite(c_far.exposure)
+            && std.f32.is_finite(c_near.fog_density) && std.f32.is_finite(c_far.fog_density)
+            && c_near.exposure >= 0.05 && c_near.exposure <= 16.0
+        let mono_ok = if target_exp >= base.exposure {
+            c_near.exposure + 1.0e-5 >= c_far.exposure
+        } else {
+            c_near.exposure <= c_far.exposure + 1.0e-5
+        }
+        finite_ok && mono_ok
+    }
+}

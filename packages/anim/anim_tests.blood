@@ -1,0 +1,390 @@
+/// Comprehensive unit, property (256-seed), and zero-allocation `@budget` tests for `blood_anim`.
+namespace blood_anim
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    abs_f32(a - b) <= eps
+}
+
+priv fn mat4_max_diff(a: math.Mat4, b: math.Mat4) -> f32 {
+    let d0 = a.x_axis.sub(b.x_axis).abs()
+    let d1 = a.y_axis.sub(b.y_axis).abs()
+    let d2 = a.z_axis.sub(b.z_axis).abs()
+    let d3 = a.w_axis.sub(b.w_axis).abs()
+    let m0 = max_f32(max_f32(d0.x, d0.y), max_f32(d0.z, d0.w))
+    let m1 = max_f32(max_f32(d1.x, d1.y), max_f32(d1.z, d1.w))
+    let m2 = max_f32(max_f32(d2.x, d2.y), max_f32(d2.z, d2.w))
+    let m3 = max_f32(max_f32(d3.x, d3.y), max_f32(d3.z, d3.w))
+    max_f32(max_f32(m0, m1), max_f32(m2, m3))
+}
+
+priv fn make_constant_clip(move name: str, joint_index: u32, pos: math.Vec3, rot: math.Quat) -> AnimationClip {
+    let tr = JointTrack {
+        joint_index,
+        pos_keys: Vec.new(),
+        rot_keys: Vec.new(),
+        scale_keys: Vec.new(),
+    }
+    tr.pos_keys.push(KeyframeVec3 { time_s: 0.0, value: pos })
+    tr.pos_keys.push(KeyframeVec3 { time_s: 1.0, value: pos })
+    tr.rot_keys.push(KeyframeQuat { time_s: 0.0, value: rot })
+    tr.rot_keys.push(KeyframeQuat { time_s: 1.0, value: rot })
+    let tracks: Vec<JointTrack> = Vec.new()
+    tracks.push(tr)
+    AnimationClip { name, duration_s: 1.0, tracks }
+}
+
+test "stylized biped rest palette is identity and hero_wave differs and stays finite" {
+    let skel = Skeleton.stylized_biped()
+    assert skel.joint_count() == 12u64
+    assert skel.find_joint("hips").is_some()
+    assert skel.find_joint("hand_r").is_some()
+    assert skel.find_joint("leg_l").is_some()
+
+    let pose = rest_pose(skel)
+    let rest_mats = make_matrix_buffer(skel.joint_count())
+    compute_skinning_palette(skel, pose, mut rest_mats)
+    for i in 0..skel.joint_count() {
+        assert rest_mats[i].is_finite()
+        assert mat4_max_diff(rest_mats[i], math.Mat4.IDENTITY) < 0.001
+    }
+
+    let wave = clip_hero_wave(skel)
+    let idle = clip_idle_breathe(skel)
+    assert wave.name == "hero_wave"
+    assert idle.name == "idle_breathe"
+
+    let wave_mats = make_matrix_buffer(skel.joint_count())
+    reset_pose_to_rest(skel, mut pose)
+    sample_clip(wave, 0.4, true, mut pose)
+    compute_skinning_palette(skel, pose, mut wave_mats)
+
+    let max_delta = 0.0
+    for i in 0..skel.joint_count() {
+        assert wave_mats[i].is_finite()
+        let d = mat4_max_diff(wave_mats[i], rest_mats[i])
+        if d > max_delta {
+            max_delta = d
+        }
+    }
+    assert max_delta > 0.25
+
+    // Verify forearm/hand visibly wave between t = 0.4 and t = 0.8.
+    let pose_b = rest_pose(skel)
+    let world_a = make_matrix_buffer(skel.joint_count())
+    let world_b = make_matrix_buffer(skel.joint_count())
+    compute_global_transforms(skel, pose, mut world_a)
+    sample_clip(wave, 0.8, true, mut pose_b)
+    compute_global_transforms(skel, pose_b, mut world_b)
+    let hand_idx = skel.find_joint("hand_r") ?? 0u64
+    let hand_a = world_a[hand_idx].w_axis.truncate()
+    let hand_b = world_b[hand_idx].w_axis.truncate()
+    assert hand_a.distance(hand_b) > 0.15
+}
+
+test "1D/2D blend trees and AnimStateMachine crossfade" {
+    let skel = Skeleton.stylized_biped()
+    let scratch_a = rest_pose(skel)
+    let scratch_b = rest_pose(skel)
+    let out_pose = rest_pose(skel)
+
+    let tree1 = BlendTree1D.new()
+    tree1.add_sample(1.0, make_constant_clip("high", 0u32, math.Vec3.new(0.0, 2.0, 0.0), math.Quat.IDENTITY))
+    tree1.add_sample(0.0, make_constant_clip("low", 0u32, math.Vec3.new(0.0, 1.0, 0.0), math.Quat.IDENTITY))
+    tree1.evaluate(skel, 0.25, 0.0, true, mut scratch_a, mut scratch_b, mut out_pose)
+    assert approx_f32(out_pose.pos[0u64].y, 1.25, 0.001)
+
+    let tree2 = BlendTree2D.new()
+    tree2.add_sample(-1.0, 0.0, make_constant_clip("left", 0u32, math.Vec3.new(-1.0, 1.0, 0.0), math.Quat.IDENTITY))
+    tree2.add_sample(1.0, 0.0, make_constant_clip("right", 0u32, math.Vec3.new(1.0, 1.0, 0.0), math.Quat.IDENTITY))
+    tree2.evaluate(skel, 0.0, 0.0, 0.0, true, mut scratch_a, mut out_pose)
+    assert approx_f32(out_pose.pos[0u64].x, 0.0, 0.001)
+    tree2.evaluate(skel, 1.0, 0.0, 0.0, true, mut scratch_a, mut out_pose)
+    assert approx_f32(out_pose.pos[0u64].x, 1.0, 0.001)
+
+    let sm = AnimStateMachine.new()
+    let _s0 = sm.add_state("idle", make_constant_clip("idle", 0u32, math.Vec3.new(0.0, 1.0, 0.0), math.Quat.IDENTITY), true, 1.0)
+    let _s1 = sm.add_state("wave", make_constant_clip("wave", 0u32, math.Vec3.new(0.0, 3.0, 0.0), math.Quat.IDENTITY), true, 1.0)
+    assert sm.current_state_name() == "idle"
+    assert !sm.is_transitioning()
+    assert sm.trigger_transition("wave", 0.5)
+    assert sm.is_transitioning()
+    assert !sm.trigger_transition("missing_state", 0.2)
+
+    sm.update(0.25)
+    sm.evaluate(skel, mut scratch_a, mut scratch_b, mut out_pose)
+    assert approx_f32(out_pose.pos[0u64].y, 2.0, 0.001)
+
+    sm.update(0.30)
+    assert !sm.is_transitioning()
+    assert sm.current_state_name() == "wave"
+    sm.evaluate(skel, mut scratch_a, mut scratch_b, mut out_pose)
+    assert approx_f32(out_pose.pos[0u64].y, 3.0, 0.001)
+}
+
+test "2-bone analytic IK accuracy, unreachable clamp, FABRIK length conservation, and retargeting" {
+    let root = math.Vec3.new(0.0, 0.0, 0.0)
+    let mid = math.Vec3.new(1.0, 0.0, 0.0)
+    let end = math.Vec3.new(2.0, 0.0, 0.0)
+    let pole = math.Vec3.new(0.5, 1.0, 0.0)
+
+    let target = math.Vec3.new(1.2, 0.4, 0.3)
+    let res = solve_two_bone_ik(root, mid, end, target, pole, 1.0)
+    assert res.reachable
+    assert res.root_rot.is_finite()
+    assert res.mid_rot.is_finite()
+    assert res.end_pos.distance(target) < 0.001
+
+    // Unreachable target clamps cleanly to total arm length (2.0).
+    let far = math.Vec3.new(5.0, 0.0, 0.0)
+    let res_far = solve_two_bone_ik(root, mid, end, far, pole, 1.0)
+    assert !res_far.reachable
+    assert approx_f32(res_far.end_pos.distance(root), 2.0, 0.001)
+
+    // Weight 0 leaves rest end effector unchanged.
+    let res_w0 = solve_two_bone_ik(root, mid, end, target, pole, 0.0)
+    assert res_w0.end_pos.distance(end) < 0.0001
+
+    // FABRIK conserves exact bone lengths on reachable and unreachable targets.
+    let chain: Vec<math.Vec3> = Vec.new()
+    chain.push(math.Vec3.new(0.0, 0.0, 0.0))
+    chain.push(math.Vec3.new(0.6, 0.0, 0.0))
+    chain.push(math.Vec3.new(1.1, 0.0, 0.0))
+    chain.push(math.Vec3.new(1.5, 0.0, 0.0))
+    let fab_target = math.Vec3.new(0.7, 0.7, 0.2)
+    let fab = solve_fabrik_ik(chain, fab_target, 32u32, 0.001, 1.0)
+    assert fab.converged
+    assert fab.positions[0u64].distance(chain[0u64]) < 0.0001
+    assert fab.positions[3u64].distance(fab_target) < 0.002
+    for i in 0..3u64 {
+        let orig_len = chain[i + 1u64].distance(chain[i])
+        let new_len = fab.positions[i + 1u64].distance(fab.positions[i])
+        assert approx_f32(orig_len, new_len, 0.001)
+    }
+
+    // Humanoid alias normalization and retargeting.
+    assert canonical_bone_name("mixamorig:LeftArm") == "upper_arm_l"
+    assert canonical_bone_name("mixamorig:RightForeArm") == "lower_arm_r"
+    assert canonical_bone_name("Bip01 Pelvis") == "hips"
+    assert canonical_bone_name("LeftHand") == "hand_l"
+    assert canonical_bone_name("lowerarm_r") == "lower_arm_r"
+
+    let src_joints: Vec<Joint> = Vec.new()
+    push_joint(mut src_joints, "mixamorig:Hips", -1, math.Vec3.new(0.0, 1.90, 0.0), math.Quat.IDENTITY)
+    push_joint(mut src_joints, "mixamorig:LeftArm", 0, math.Vec3.new(-0.4, 0.6, 0.0), math.Quat.IDENTITY)
+    compute_inv_binds(mut src_joints)
+    let src_skel = Skeleton { joints: src_joints }
+    let dst_skel = Skeleton.stylized_biped()
+
+    let rmap = auto_match_humanoid(src_skel, dst_skel)
+    assert rmap.pairs.len() == 2u64
+    assert approx_f32(rmap.root_scale, 0.5, 0.001)
+
+    let src_clip = make_constant_clip("mixamo_step", 1u32, math.Vec3.new(-0.4, 0.8, 0.0), math.Quat.from_rotation_z(0.5))
+    let retargeted = retarget_clip(src_clip, src_skel, dst_skel, rmap)
+    assert retargeted.tracks.len() == 1u64
+    let dst_arm = dst_skel.find_joint("upper_arm_l") ?? 0u64
+    assert retargeted.tracks[0u64].joint_index == dst_arm.to_u32()
+    // Delta +0.2 in Y scales by 0.5 -> +0.1 above dst upper_arm_l rest_pos.
+    let dst_rest = dst_skel.joints[dst_arm].rest_pos
+    assert approx_f32(retargeted.tracks[0u64].pos_keys[0u64].value.y, dst_rest.y + 0.1, 0.001)
+}
+
+test "ASCII FBX 7.x quad/UV/normal parse, multi-geometry merge, and binary rejection" {
+    let fbx_src = "; FBX 7.4.0 project file\nObjects: {\n\tGeometry: 1, \"Geometry::Quad\", \"Mesh\" {\n\t\tVertices: *12 {\n\t\t\ta: 0,0,0, 1,0,0, 1,1,0, 0,1,0\n\t\t}\n\t\tPolygonVertexIndex: *4 {\n\t\t\ta: 0,1,2,-4\n\t\t}\n\t\tLayerElementNormal: 0 {\n\t\t\tMappingInformationType: \"ByPolygonVertex\"\n\t\t\tNormals: *12 {\n\t\t\t\ta: 0,0,1, 0,0,1, 0,0,1, 0,0,1\n\t\t\t}\n\t\t}\n\t\tLayerElementUV: 0 {\n\t\t\tMappingInformationType: \"ByPolygonVertex\"\n\t\t\tUV: *8 {\n\t\t\t\ta: 0,0, 1,0, 1,1, 0,1\n\t\t\t}\n\t\t}\n\t}\n\tGeometry: 2, \"Geometry::Tri\", \"Mesh\" {\n\t\tVertices: *9 {\n\t\t\ta: 2,0,0, 3,0,0, 2,1,0\n\t\t}\n\t\tPolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3\n\t\t}\n\t}\n}\n"
+
+    let mesh = load_ascii_fbx_str("test_scene", fbx_src)?
+    assert mesh.geometry_count == 2u32
+    // Quad -> 2 triangles (6 verts) + Tri -> 1 triangle (3 verts) = 9 vertices / indices.
+    assert mesh.vertices.len() == 9u64
+    assert mesh.indices.len() == 9u64
+    assert approx_f32(mesh.vertices[2u64].u, 1.0, 0.001)
+    assert approx_f32(mesh.vertices[2u64].v, 1.0, 0.001)
+    assert approx_f32(mesh.vertices[0u64].nz, 1.0, 0.001)
+    assert approx_f32(mesh.vertices[6u64].px, 2.0, 0.001)
+
+    let bin_rejected = try {
+        let _m = load_ascii_fbx_str("bad_bin", "Kaydara FBX Binary  \u{0000}")?
+        false
+    } catch {
+        FbxError { kind, msg: _ } => kind == "fbx_binary",
+    }
+    assert bin_rejected
+
+    let trunc_rejected = try {
+        let _m = load_ascii_fbx_str("trunc", "Geometry: 1 { Vertices: *3 { a: 1, 2")?
+        false
+    } catch {
+        FbxError { kind: _, msg: _ } => true,
+    }
+    assert trunc_rejected
+}
+
+test "Sequencer scrub, step, frame conversion, easing, and TimeRamp on motion+timeline" {
+    let kf: Vec<SeqKeyframe> = Vec.new()
+    kf.push(SeqKeyframe { time_s: 0.0, value: 0.0 })
+    kf.push(SeqKeyframe { time_s: 2.0, value: 10.0 })
+    let tr = SeqTrack { entity_id: 42u64, property: "intensity", easing_id: EASE_WHIP, keyframes: kf }
+    let tracks: Vec<SeqTrack> = Vec.new()
+    tracks.push(tr)
+    let asset = SequenceAsset { name: "intro_cut", duration_s: 2.0, fps: 60u32, tracks }
+    let player = SequencePlayer.new(move asset, false)
+
+    player.scrub_frame(60u64)
+    assert player.current_frame() == 60u64
+    assert approx_f32(player.current_time_s(), 1.0, 0.001)
+    assert approx_f32(player.sample_track(0u64), 5.0, 0.01)
+
+    // Easing preset contrast at u = 0.25.
+    assert eval_easing(EASE_SNAP, 0.25) > eval_easing(EASE_LINEAR, 0.25)
+    assert eval_easing(EASE_EXIT, 0.25) < eval_easing(EASE_LINEAR, 0.25)
+    assert std.f32.is_finite(eval_easing(EASE_SPRING_POP, 0.5))
+
+    // Playback stepping clamps and pauses when non-looping.
+    player.scrub(0.0)
+    player.play()
+    player.step(0.5)
+    assert approx_f32(player.current_time_s(), 0.5, 0.001)
+    assert player.playing
+    player.step(5.0)
+    assert approx_f32(player.current_time_s(), 2.0, 0.001)
+    assert !player.playing
+    assert approx_f32(player.normalized_window(0.0, 2.0), 1.0, 0.001)
+
+    // Retimed sampling through `timeline.TimeRamp`.
+    let ramp = timeline.TimeRamp.compile([timeline.time_pin(0.0, 0.0, 0.5), timeline.time_pin(2.0, 1.0, 0.5)])?
+    player.scrub(2.0)
+    assert approx_f32(player.sample_with_time_ramp(ramp, 0u64), 5.0, 0.05)
+
+    // Zero-alloc batch sampling buffer.
+    let vals: Vec<f32> = Vec.with_capacity(1u64)
+    vals.push(0.0)
+    player.sample_all(mut vals)
+    assert approx_f32(vals[0u64], 10.0, 0.01)
+}
+
+test "property: 2-bone IK finiteness, unit quaternions, and reachability invariants" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "ik_two_bone_invariants") { mut t =>
+        let root = math.Vec3.new(
+            t.int_span(-50i64, 50i64).to_f32() * 0.1,
+            t.int_span(-50i64, 50i64).to_f32() * 0.1,
+            t.int_span(-50i64, 50i64).to_f32() * 0.1,
+        )
+        let l1 = t.uint_span(1u64, 30u64).to_f32() * 0.1
+        let l2 = t.uint_span(1u64, 30u64).to_f32() * 0.1
+        let mid = root.add(math.Vec3.new(l1, 0.0, 0.0))
+        let end = mid.add(math.Vec3.new(l2, 0.0, 0.0))
+        let target = root.add(math.Vec3.new(
+            t.int_span(-80i64, 80i64).to_f32() * 0.1,
+            t.int_span(-80i64, 80i64).to_f32() * 0.1,
+            t.int_span(-80i64, 80i64).to_f32() * 0.1,
+        ))
+        let pole = root.add(math.Vec3.new(
+            t.int_span(-20i64, 20i64).to_f32() * 0.2,
+            t.int_span(-20i64, 20i64).to_f32() * 0.2,
+            t.int_span(-20i64, 20i64).to_f32() * 0.2,
+        ))
+        let w = t.uint_span(0u64, 100u64).to_f32() * 0.01
+
+        let res = solve_two_bone_ik(root, mid, end, target, pole, w)
+        let full = solve_two_bone_ik(root, mid, end, target, pole, 1.0)
+        let zero = solve_two_bone_ik(root, mid, end, target, pole, 0.0)
+
+        let ok = res.root_rot.is_finite()
+            && res.mid_rot.is_finite()
+            && res.end_pos.is_finite()
+            && approx_f32(res.root_rot.length(), 1.0, 0.01)
+            && approx_f32(res.mid_rot.length(), 1.0, 0.01)
+            && zero.end_pos.distance(end) < 0.01
+
+        let max_reach = l1 + l2
+        let full_dist = full.end_pos.distance(root)
+        if full_dist > max_reach + 0.01 {
+            ok = false
+        }
+        if full.reachable && full.end_pos.distance(target) > 0.01 {
+            ok = false
+        }
+        ok
+    }
+}
+
+test "property: ASCII FBX parser never traps on fuzzed/truncated/binary inputs" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "ascii_fbx_fuzz_no_trap") { mut t =>
+        let mode = t.uint_span(0u64, 4u64)
+        let base = if mode == 0u64 {
+            "Geometry: 1 { Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 } PolygonVertexIndex: *3 { a: 0,1,-3 } }"
+        } else if mode == 1u64 {
+            "Kaydara FBX Binary  \u{0000}"
+        } else if mode == 2u64 {
+            "Geometry: 9 { Vertices: *6 { a: 1,2,3, nan,inf,-1 } PolygonVertexIndex: *4 { a: 0,-999999999,1,-1 } }"
+        } else if mode == 3u64 {
+            "LayerElementNormal: { Normals: *3 { a: 0,0,1 } } {{{{}}}}"
+        } else {
+            "Geometry: 2 { Vertices: *12 { a: 0,0,0, 1,0,0, 1,1,0, 0,1,0 } PolygonVertexIndex: *4 { a: 0,1,2,-9 } LayerElementUV: { UV: *2 { a: 0.5, 0.5 } UVIndex: *4 { a: -1, 99, 0, 1 } } }"
+        }
+        let cut = t.uint_span(0u64, base.len())
+        let sample = base[0u64..cut]
+        try {
+            let m = load_ascii_fbx_str("fuzz", sample)?
+            let ok = true
+            let vlen = m.vertices.len()
+            for i in 0..vlen {
+                let v = m.vertices[i]
+                if !std.f32.is_finite(v.px)
+                    || !std.f32.is_finite(v.py)
+                    || !std.f32.is_finite(v.pz)
+                    || !std.f32.is_finite(v.nx)
+                    || !std.f32.is_finite(v.ny)
+                    || !std.f32.is_finite(v.nz)
+                    || !std.f32.is_finite(v.u)
+                    || !std.f32.is_finite(v.v)
+                {
+                    ok = false
+                }
+            }
+            for i in 0..m.indices.len() {
+                if m.indices[i].to_u64() >= vlen {
+                    ok = false
+                }
+            }
+            ok
+        } catch {
+            FbxError { kind, msg } => kind.len() > 0u64 && msg.len() > 0u64,
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_anim_hot_path_budget(
+    skel: Skeleton,
+    clip: AnimationClip,
+    mut pose: JointPose,
+    mut out_mats: Vec<math.Mat4>,
+) -> math.Vec3 {
+    let acc = math.Vec3.ZERO
+    let root = math.Vec3.new(0.0, 0.0, 0.0)
+    let mid = math.Vec3.new(0.5, 0.0, 0.0)
+    let end = math.Vec3.new(1.0, 0.0, 0.0)
+    let pole = math.Vec3.new(0.25, 0.5, 0.0)
+    for k in 0..16u64 {
+        let t = k.to_f32() * 0.1
+        reset_pose_to_rest(skel, mut pose)
+        sample_clip(clip, t, true, mut pose)
+        compute_skinning_palette(skel, pose, mut out_mats)
+        let target = math.Vec3.new(0.6, 0.25, 0.1)
+        let ik = solve_two_bone_ik(root, mid, end, target, pole, 1.0)
+        acc = acc.add(ik.end_pos)
+    }
+    acc
+}
+
+test "zero-allocation hot path: compute_skinning_palette and solve_two_bone_ik" {
+    let skel = Skeleton.stylized_biped()
+    let clip = clip_hero_wave(skel)
+    let pose = rest_pose(skel)
+    let out_mats = make_matrix_buffer(skel.joint_count())
+    // Warm run before asserting zero heap allocations.
+    let res = run_anim_hot_path_budget(skel, clip, mut pose, mut out_mats)
+    assert res.is_finite()
+    assert out_mats[0u64].is_finite()
+}

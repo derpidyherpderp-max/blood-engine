@@ -1,0 +1,315 @@
+/// Zero-allocation 16x9x24 clustered light grid and frustum AABB light assignment.
+namespace blood_render
+
+pub const CLUSTER_X: u32 = 16u32
+pub const CLUSTER_Y: u32 = 9u32
+pub const CLUSTER_Z: u32 = 24u32
+pub const CLUSTER_COUNT: u32 = 3456u32
+pub const MAX_LIGHTS: u32 = 64u32
+pub const MAX_LIGHTS_PER_CLUSTER: u32 = 16u32
+
+/// Pre-allocated view-space frustum cluster grid supporting strictly zero-alloc warm updates.
+pub struct ClusterGrid {
+    pub counts: Vec<u16>
+    pub indices: Vec<u16>
+    pub bounds_min: Vec<math.Vec3>
+    pub bounds_max: Vec<math.Vec3>
+    pub overflow_count: u32
+    pub last_near_z: f32
+    pub last_far_z: f32
+    pub last_fov_y_rad: f32
+    pub last_aspect: f32
+    pub bounds_valid: bool
+    priv view_px: Vec<f32>
+    priv view_py: Vec<f32>
+    priv view_pz: Vec<f32>
+    priv view_range: Vec<f32>
+    priv view_kind: Vec<u32>
+}
+
+/// Flattens a `(x, y, z)` cluster coordinate to `[0, CLUSTER_COUNT)`.
+@inline
+pub fn cluster_index(x: u32, y: u32, z: u32) -> u32 {
+    x + y * CLUSTER_X + z * (CLUSTER_X * CLUSTER_Y)
+}
+
+/// Allocates all cluster grid buffers upfront so warm `assign_lights` calls never allocate.
+pub fn ClusterGrid.new() -> ClusterGrid {
+    let ccount = CLUSTER_COUNT.to_u64()
+    let icount = ccount * MAX_LIGHTS_PER_CLUSTER.to_u64()
+    let lcount = MAX_LIGHTS.to_u64()
+
+    let counts: Vec<u16> = Vec.with_capacity(ccount)
+    let indices: Vec<u16> = Vec.with_capacity(icount)
+    let bounds_min: Vec<math.Vec3> = Vec.with_capacity(ccount)
+    let bounds_max: Vec<math.Vec3> = Vec.with_capacity(ccount)
+    for _ in 0..ccount {
+        counts.push(0u16)
+        bounds_min.push(math.Vec3.ZERO)
+        bounds_max.push(math.Vec3.ZERO)
+    }
+    for _ in 0..icount {
+        indices.push(0u16)
+    }
+
+    let view_px: Vec<f32> = Vec.with_capacity(lcount)
+    let view_py: Vec<f32> = Vec.with_capacity(lcount)
+    let view_pz: Vec<f32> = Vec.with_capacity(lcount)
+    let view_range: Vec<f32> = Vec.with_capacity(lcount)
+    let view_kind: Vec<u32> = Vec.with_capacity(lcount)
+    for _ in 0..lcount {
+        view_px.push(0.0)
+        view_py.push(0.0)
+        view_pz.push(0.0)
+        view_range.push(0.0)
+        view_kind.push(0u32)
+    }
+
+    ClusterGrid {
+        counts,
+        indices,
+        bounds_min,
+        bounds_max,
+        overflow_count: 0u32,
+        last_near_z: 0.0,
+        last_far_z: 0.0,
+        last_fov_y_rad: 0.0,
+        last_aspect: 0.0,
+        bounds_valid: false,
+        view_px,
+        view_py,
+        view_pz,
+        view_range,
+        view_kind,
+    }
+}
+
+/// Returns how many lights were assigned to cluster `idx` (0 if out of range).
+pub fn ClusterGrid.light_count(grid: ClusterGrid, idx: u32) -> u16 {
+    if idx >= CLUSTER_COUNT { return 0u16 }
+    grid.counts[idx.to_u64()]
+}
+
+/// Returns the light index at `(cluster_idx, slot)` (0 if out of range).
+pub fn ClusterGrid.light_at(grid: ClusterGrid, cluster_idx: u32, slot: u32) -> u16 {
+    if cluster_idx >= CLUSTER_COUNT || slot >= MAX_LIGHTS_PER_CLUSTER { return 0u16 }
+    let base = cluster_idx.to_u64() * MAX_LIGHTS_PER_CLUSTER.to_u64()
+    grid.indices[base + slot.to_u64()]
+}
+
+/// Sums total `(cluster, light)` entries recorded in the latest assignment pass.
+pub fn ClusterGrid.total_assignments(grid: ClusterGrid) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..CLUSTER_COUNT.to_u64() {
+        total += grid.counts[i].to_u64()
+    }
+    total
+}
+
+priv fn rebuild_cluster_bounds(
+    mut grid: ClusterGrid,
+    near_z: f32,
+    far_z: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+) {
+    let tan_half_y = std.f32.tan(fov_y_rad * 0.5)
+    let tan_half_x = tan_half_y * aspect
+    let ratio = far_z / near_z
+    let inv_cx = 1.0 / CLUSTER_X.to_f32()
+    let inv_cy = 1.0 / CLUSTER_Y.to_f32()
+    let inv_cz = 1.0 / CLUSTER_Z.to_f32()
+
+    for kz in 0u32..CLUSTER_Z {
+        let z0_pos = near_z * std.f32.pow(ratio, kz.to_f32() * inv_cz)
+        let z1_pos = near_z * std.f32.pow(ratio, (kz + 1u32).to_f32() * inv_cz)
+        let vz_min = -z1_pos
+        let vz_max = -z0_pos
+        for ky in 0u32..CLUSTER_Y {
+            let ndc_y0 = (ky.to_f32() * inv_cy) * 2.0 - 1.0
+            let ndc_y1 = ((ky + 1u32).to_f32() * inv_cy) * 2.0 - 1.0
+            let y00 = ndc_y0 * tan_half_y * z0_pos
+            let y01 = ndc_y0 * tan_half_y * z1_pos
+            let y10 = ndc_y1 * tan_half_y * z0_pos
+            let y11 = ndc_y1 * tan_half_y * z1_pos
+            let vy_min = std.f32.min(std.f32.min(y00, y01), std.f32.min(y10, y11))
+            let vy_max = std.f32.max(std.f32.max(y00, y01), std.f32.max(y10, y11))
+            for kx in 0u32..CLUSTER_X {
+                let ndc_x0 = (kx.to_f32() * inv_cx) * 2.0 - 1.0
+                let ndc_x1 = ((kx + 1u32).to_f32() * inv_cx) * 2.0 - 1.0
+                let x00 = ndc_x0 * tan_half_x * z0_pos
+                let x01 = ndc_x0 * tan_half_x * z1_pos
+                let x10 = ndc_x1 * tan_half_x * z0_pos
+                let x11 = ndc_x1 * tan_half_x * z1_pos
+                let vx_min = std.f32.min(std.f32.min(x00, x01), std.f32.min(x10, x11))
+                let vx_max = std.f32.max(std.f32.max(x00, x01), std.f32.max(x10, x11))
+                let idx = cluster_index(kx, ky, kz).to_u64()
+                grid.bounds_min[idx] = math.Vec3.new(vx_min, vy_min, vz_min)
+                grid.bounds_max[idx] = math.Vec3.new(vx_max, vy_max, vz_max)
+            }
+        }
+    }
+    grid.last_near_z = near_z
+    grid.last_far_z = far_z
+    grid.last_fov_y_rad = fov_y_rad
+    grid.last_aspect = aspect
+    grid.bounds_valid = true
+}
+
+@inline
+priv fn sphere_aabb_intersect(
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    bmin: math.Vec3,
+    bmax: math.Vec3,
+) -> bool {
+    let qx = std.f32.clamp(cx, bmin.x, bmax.x)
+    let qy = std.f32.clamp(cy, bmin.y, bmax.y)
+    let qz = std.f32.clamp(cz, bmin.z, bmax.z)
+    let dx = cx - qx
+    let dy = cy - qy
+    let dz = cz - qz
+    dx * dx + dy * dy + dz * dz <= radius * radius
+}
+
+/// Assigns up to `MAX_LIGHTS` (64) lights into the `16x9x24` view-space frustum cluster grid.
+/// Strictly zero heap allocation on warm calls.
+pub fn assign_lights(
+    mut grid: ClusterGrid,
+    view_mat: math.Mat4,
+    near_z: f32,
+    far_z: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+    lights: [blood_abi.GpuLight],
+) {
+    let safe_near = if std.f32.is_finite(near_z) && near_z > 0.001 { near_z } else { 0.1 }
+    let safe_far = if std.f32.is_finite(far_z) && far_z > safe_near + 0.01 { far_z } else { safe_near + 100.0 }
+    let safe_fov = if std.f32.is_finite(fov_y_rad) {
+        std.f32.clamp(fov_y_rad, 0.05, 3.0)
+    } else {
+        1.0472
+    }
+    let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.05 {
+        std.f32.clamp(aspect, 0.05, 16.0)
+    } else {
+        1.7777778
+    }
+
+    if !grid.bounds_valid
+        || grid.last_near_z != safe_near
+        || grid.last_far_z != safe_far
+        || grid.last_fov_y_rad != safe_fov
+        || grid.last_aspect != safe_aspect
+    {
+        rebuild_cluster_bounds(mut grid, safe_near, safe_far, safe_fov, safe_aspect)
+    }
+
+    let ccount = CLUSTER_COUNT.to_u64()
+    for i in 0..ccount {
+        grid.counts[i] = 0u16
+    }
+    grid.overflow_count = 0u32
+
+    let raw_count = lights.len()
+    let lcount = std.num.min(raw_count, MAX_LIGHTS.to_u64())
+    for i in 0..lcount {
+        let lt = lights[i]
+        let vp = view_mat.transform_point3(math.Vec3.new(lt.px, lt.py, lt.pz))
+        grid.view_px[i] = if std.f32.is_finite(vp.x) { vp.x } else { 0.0 }
+        grid.view_py[i] = if std.f32.is_finite(vp.y) { vp.y } else { 0.0 }
+        grid.view_pz[i] = if std.f32.is_finite(vp.z) { vp.z } else { 0.0 }
+        let r = if std.f32.is_finite(lt.range) && lt.range > 0.0 { lt.range } else { 0.0 }
+        grid.view_range[i] = r
+        grid.view_kind[i] = lt.kind
+    }
+
+    let log_ratio = std.f32.ln(safe_far / safe_near)
+    let inv_log_ratio = if log_ratio > 0.0001 { CLUSTER_Z.to_f32() / log_ratio } else { 0.0 }
+    let max_per_u16 = MAX_LIGHTS_PER_CLUSTER.to_u16()
+    let stride = MAX_LIGHTS_PER_CLUSTER.to_u64()
+    let tan_half_y = std.f32.tan(safe_fov * 0.5)
+    let tan_half_x = tan_half_y * safe_aspect
+    let inv_thx = if tan_half_x > 1.0e-5 { 1.0 / tan_half_x } else { 0.0 }
+    let inv_thy = if tan_half_y > 1.0e-5 { 1.0 / tan_half_y } else { 0.0 }
+    let ratio = safe_far / safe_near
+    let inv_cz = 1.0 / CLUSTER_Z.to_f32()
+    let cx_max = (CLUSTER_X - 1u32).to_f32()
+    let cy_max = (CLUSTER_Y - 1u32).to_f32()
+
+    for li in 0..lcount {
+        let kind = grid.view_kind[li]
+        let li_u16 = li.to_u16()
+        if kind == 0u32 {
+            // Directional lights illuminate all frustum clusters.
+            for c in 0..ccount {
+                let cnt = grid.counts[c]
+                if cnt < max_per_u16 {
+                    grid.indices[c * stride + cnt.to_u64()] = li_u16
+                    grid.counts[c] = cnt + 1u16
+                } else {
+                    grid.overflow_count += 1u32
+                }
+            }
+            continue
+        }
+
+        let r = grid.view_range[li]
+        if r <= 0.0 { continue }
+        let cx = grid.view_px[li]
+        let cy = grid.view_py[li]
+        let cz = grid.view_pz[li]
+
+        // View space looks along -Z: positive depth range is [-cz - r, -cz + r].
+        let d_min = -cz - r
+        let d_max = -cz + r
+        if d_max < safe_near || d_min > safe_far { continue }
+
+        let clamped_min = std.f32.max(d_min, safe_near)
+        let clamped_max = std.f32.min(d_max, safe_far)
+        let fz0 = std.f32.ln(clamped_min / safe_near) * inv_log_ratio
+        let fz1 = std.f32.ln(clamped_max / safe_near) * inv_log_ratio
+        let kz0 = std.f32.clamp(std.f32.floor(fz0), 0.0, (CLUSTER_Z - 1u32).to_f32()).to_u32()
+        let kz1 = std.f32.clamp(std.f32.floor(fz1), 0.0, (CLUSTER_Z - 1u32).to_f32()).to_u32()
+
+        for kz in kz0..=kz1 {
+            let z0_pos = safe_near * std.f32.pow(ratio, kz.to_f32() * inv_cz)
+            let z1_pos = safe_near * std.f32.pow(ratio, (kz + 1u32).to_f32() * inv_cz)
+            // Conservative positive depth inside slice closest to sphere center for widest angular span.
+            let slice_d_lo = std.f32.max(z0_pos, -cz - r)
+            let slice_d_hi = std.f32.max(slice_d_lo, std.f32.min(z1_pos, -cz + r))
+            let x_lo = cx - r
+            let x_hi = cx + r
+            let y_lo = cy - r
+            let y_hi = cy + r
+            let u_min = std.f32.min(x_lo / slice_d_lo, x_lo / slice_d_hi) * inv_thx
+            let u_max = std.f32.max(x_hi / slice_d_lo, x_hi / slice_d_hi) * inv_thx
+            let v_min = std.f32.min(y_lo / slice_d_lo, y_lo / slice_d_hi) * inv_thy
+            let v_max = std.f32.max(y_hi / slice_d_lo, y_hi / slice_d_hi) * inv_thy
+            if u_max < -1.0 || u_min > 1.0 || v_max < -1.0 || v_min > 1.0 {
+                continue
+            }
+            let kx0 = std.f32.clamp(std.f32.floor((u_min + 1.0) * 0.5 * CLUSTER_X.to_f32()), 0.0, cx_max).to_u32()
+            let kx1 = std.f32.clamp(std.f32.floor((u_max + 1.0) * 0.5 * CLUSTER_X.to_f32()), 0.0, cx_max).to_u32()
+            let ky0 = std.f32.clamp(std.f32.floor((v_min + 1.0) * 0.5 * CLUSTER_Y.to_f32()), 0.0, cy_max).to_u32()
+            let ky1 = std.f32.clamp(std.f32.floor((v_max + 1.0) * 0.5 * CLUSTER_Y.to_f32()), 0.0, cy_max).to_u32()
+
+            for ky in ky0..=ky1 {
+                for kx in kx0..=kx1 {
+                    let c = cluster_index(kx, ky, kz).to_u64()
+                    if sphere_aabb_intersect(cx, cy, cz, r, grid.bounds_min[c], grid.bounds_max[c]) {
+                        let cnt = grid.counts[c]
+                        if cnt < max_per_u16 {
+                            grid.indices[c * stride + cnt.to_u64()] = li_u16
+                            grid.counts[c] = cnt + 1u16
+                        } else {
+                            grid.overflow_count += 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
