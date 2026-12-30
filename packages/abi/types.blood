@@ -633,11 +633,11 @@ pub struct HubSdkState {
     pub last_status_msg: [u8; 32],
 }
 
-/// Returns default `HubSdkState` with 4 starter kits, 4 enabled extensions, gizmos visible, and no toggle action.
+/// Returns default `HubSdkState` with 5 templates (Blank + 4 genre kits), 4 enabled extensions, gizmos visible, and no toggle action.
 pub fn HubSdkState.default() -> HubSdkState {
     HubSdkState {
         project_count: 0u32,
-        kit_count: 4u32,
+        kit_count: 5u32,
         install_count: 0u32,
         ext_total: 4u32,
         ext_enabled: 4u32,

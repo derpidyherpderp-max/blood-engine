@@ -4207,18 +4207,48 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
 
             if (g_hub_sdk_ui.hub_tab == 0u) {
                 ImGui::Text("Active Project: %s", (proj_buf[0] != '\0') ? proj_buf : "Untitled");
-                ImGui::Text("Projects: %u  |  Starter Kits: %u  |  Extensions: %u/%u ON",
+                ImGui::Text("Projects: %u  |  Templates: %u  |  Extensions: %u/%u ON",
                             g_hub_sdk_ui.project_count,
-                            (g_hub_sdk_ui.kit_count > 0u) ? g_hub_sdk_ui.kit_count : 4u,
+                            (g_hub_sdk_ui.kit_count > 0u) ? g_hub_sdk_ui.kit_count : 5u,
                             g_hub_sdk_ui.ext_enabled,
                             g_hub_sdk_ui.ext_total);
                 ImGui::Spacing();
+                if (ImGui::Button("New Blank Project")) {
+                    g_hub_sdk_ui.selected_kit = 4u;
+                    g_m7_ui_pending.dirty_selected_kit = true;
+                    g_m7_ui_pending.selected_kit = 4u;
+                    g_m7_ui_pending.act_launch_kit = 5u;
+                }
+                ImGui::SameLine();
                 if (ImGui::Button("Browse Starter Kits")) {
                     g_hub_sdk_ui.hub_tab = 1u;
                     g_m7_ui_pending.dirty_hub_tab = true;
                     g_m7_ui_pending.hub_tab = 1u;
                 }
             } else if (g_hub_sdk_ui.hub_tab == 1u) {
+                ImGui::PushID(4);
+                const bool blank_active = (g_hub_sdk_ui.active_starter_kit == 5u);
+                const bool blank_selected = (g_hub_sdk_ui.selected_kit == 4u);
+                ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.96f, 1.0f), "Blank Project [EMPTY]%s",
+                                   blank_active ? "  (ACTIVE)" : (blank_selected ? "  (Selected)" : ""));
+                ImGui::SameLine();
+                ImGui::TextDisabled("  Clean empty scene - 0 preset entities, 0 preset HUD");
+                if (ImGui::Button("Launch Blank")) {
+                    g_hub_sdk_ui.selected_kit = 4u;
+                    g_m7_ui_pending.dirty_selected_kit = true;
+                    g_m7_ui_pending.selected_kit = 4u;
+                    g_m7_ui_pending.act_launch_kit = 5u;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Scaffold Blank")) {
+                    g_hub_sdk_ui.selected_kit = 4u;
+                    g_m7_ui_pending.dirty_selected_kit = true;
+                    g_m7_ui_pending.selected_kit = 4u;
+                    g_m7_ui_pending.act_scaffold_kit = 5u;
+                }
+                ImGui::PopID();
+                ImGui::Separator();
+
                 struct StarterKitCard {
                     const char* name;
                     const char* genre;

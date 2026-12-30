@@ -28,32 +28,35 @@ priv const PLATFORMER_ORIGIN_Y: f32 = -6.0
 // Fixed simulation step clamp for deterministic animation updates.
 priv const MAX_HOT_DT: f32 = 0.1
 
-/// Stable identifier for the 4 built-in Genre Starter Kits.
+/// Stable identifier for the 5 built-in project templates (`4` Genre Starter Kits + `Blank`).
 @derive(Copy, Eq, Hash, Show)
 pub enum StarterKitId {
     FpsArena
     ThirdPersonAction
     Platformer2D
     TopDownRpg
+    Blank
 }
 
-/// Converts a [[StarterKitId]] into its ABI wire tag (`1..=4`).
+/// Converts a [[StarterKitId]] into its ABI wire tag (`1..=5`).
 pub fn kit_to_u8(id: StarterKitId) -> u8 {
     match id {
         .FpsArena => 1u8
         .ThirdPersonAction => 2u8
         .Platformer2D => 3u8
         .TopDownRpg => 4u8
+        .Blank => 5u8
     }
 }
 
-/// Converts an ABI wire tag (`1..=4`) back into a [[StarterKitId]].
+/// Converts an ABI wire tag (`1..=5`) back into a [[StarterKitId]].
 pub fn kit_from_u8(v: u8) -> Option<StarterKitId> {
     match v {
         1u8 => .Some(.FpsArena)
         2u8 => .Some(.ThirdPersonAction)
         3u8 => .Some(.Platformer2D)
         4u8 => .Some(.TopDownRpg)
+        5u8 => .Some(.Blank)
         _ => .None
     }
 }
@@ -68,12 +71,14 @@ pub fn parse_starter_kit_slug(slug: str) -> Option<StarterKitId> {
         .Some(.Platformer2D)
     } else if slug == "top_down_rpg" || slug == "rpg" {
         .Some(.TopDownRpg)
+    } else if slug == "blank" || slug == "empty" || slug == "blank_project" || slug == "empty_project" {
+        .Some(.Blank)
     } else {
         .None
     }
 }
 
-/// Static catalog metadata describing a playable Genre Starter Kit.
+/// Static catalog metadata describing a playable Genre Starter Kit or Blank Project template.
 pub struct StarterKitMeta {
     pub id: StarterKitId
     pub slug: str
@@ -86,7 +91,7 @@ pub struct StarterKitMeta {
     pub controls_summary: str
 }
 
-/// Returns the catalog metadata for all 4 built-in Genre Starter Kits.
+/// Returns the catalog metadata for all 5 built-in templates (4 Genre Starter Kits + Blank Project).
 pub fn all_starter_kits() -> Vec<StarterKitMeta> {
     [
         StarterKitMeta {
@@ -132,6 +137,17 @@ pub fn all_starter_kits() -> Vec<StarterKitMeta> {
             default_project_name: "ShrineKeeper"
             hud_summary: "HP 86/100 | MP 64/100 | XP 450/1000 | QUEST: Activate 3 Shrines | Minimap"
             controls_summary: "WASD Move | LMB Attack | RMB Spell | Q Potion | E Interact | Space Dodge | F Journal | Shift Sprint | Esc Menu"
+        }
+        StarterKitMeta {
+            id: .Blank
+            slug: "blank"
+            title: "Blank Project"
+            genre: "Empty Scene"
+            is_2d: false
+            description: "Clean empty 3D/2D scene with zero preset entities or HUD clutter — ready to build from scratch."
+            default_project_name: "BlankGame"
+            hud_summary: "Empty (0 preset HUD nodes)"
+            controls_summary: "RMB+WASD Fly | Q/W/E/R Gizmos | + Spawn Entity | Ctrl+P PIE"
         }
     ]
 }
@@ -1134,6 +1150,62 @@ priv fn build_top_down_rpg_kit() -> StarterKitRuntime {
     }
 }
 
+priv fn build_blank_kit() -> StarterKitRuntime {
+    let scene = blood_scene.SceneDoc.new("Blank Project")
+    let cam_pos = math.Vec3.new(0.0, 2.8, 7.5)
+    let cam_yaw: f32 = 0.0
+    let cam_pitch: f32 = -0.24
+    let cam_fov_deg: f32 = 60.0
+    let ambient_tint = math.Vec3.new(0.28, 0.30, 0.34)
+    let sun_dir = math.Vec3.new(-0.42, -0.78, -0.46).normalize_or_zero()
+    scene.camera_pos = cam_pos
+    scene.camera_yaw = cam_yaw
+    scene.camera_pitch = cam_pitch
+
+    let ui_doc = blood_ui_game.UiDocument {
+        version: blood_ui_game.BUI_SCHEMA_VERSION
+        title: "Blank HUD"
+        nodes: Vec.new()
+    }
+
+    let input_map = blood_ui_game.InputMap.new()
+    input_map.bind("move_forward", .Key { code: blood_ui_game.KEY_W }, 1.0)
+    input_map.bind("move_back", .Key { code: blood_ui_game.KEY_S }, -1.0)
+    input_map.bind("move_left", .Key { code: blood_ui_game.KEY_A }, -1.0)
+    input_map.bind("move_right", .Key { code: blood_ui_game.KEY_D }, 1.0)
+    input_map.bind("pause", .Key { code: blood_ui_game.KEY_ESC }, 1.0)
+
+    let lua_source = "-- Blank Blood Engine project\nreturn 0\n"
+    let bp_program = fallback_bp_program("blank_idle", 0.0, 0.0, 0.0, 999.0)
+
+    StarterKitRuntime {
+        id: .Blank
+        is_2d: false
+        scene
+        lights: Vec.new()
+        tilemap: blood_render.Tilemap2D.new(1u32, 1u32, 1.0)
+        sprites: Vec.new()
+        lights_2d: Vec.new()
+        ui_doc
+        input_map
+        lua_source
+        bp_program
+        cam_pos
+        cam_yaw
+        cam_pitch
+        cam_fov_deg
+        sim_time: 0.0
+        score: 0u32
+        primary_entity_ids: Vec.new()
+        animated_base_y: Vec.new()
+        ambient_tint
+        sun_dir
+        animated_sprite_indices: Vec.new()
+        animated_sprite_base_x: Vec.new()
+        animated_sprite_base_y: Vec.new()
+    }
+}
+
 /// Builds a rich, immediately playable runtime instance for the selected [[StarterKitId]].
 pub fn build_starter_kit(id: StarterKitId) -> StarterKitRuntime {
     match id {
@@ -1141,6 +1213,7 @@ pub fn build_starter_kit(id: StarterKitId) -> StarterKitRuntime {
         .ThirdPersonAction => build_third_person_kit()
         .Platformer2D => build_platformer_2d_kit()
         .TopDownRpg => build_top_down_rpg_kit()
+        .Blank => build_blank_kit()
     }
 }
 

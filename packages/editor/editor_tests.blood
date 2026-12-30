@@ -953,6 +953,11 @@ test "parse_cli_args supports M7 --hub-overlay, --extensions-overlay, and --star
     let k4b = parse_cli_args(["--starter-kit", "rpg"])
     assert k4b.error_msg.is_none() && k4b.starter_kit == .Some(.TopDownRpg)
 
+    let k5 = parse_cli_args(["--starter-kit", "blank"])
+    assert k5.error_msg.is_none() && k5.starter_kit == .Some(.Blank)
+    let k5b = parse_cli_args(["--starter-kit", "empty"])
+    assert k5b.error_msg.is_none() && k5b.starter_kit == .Some(.Blank)
+
     assert parse_cli_args(["--starter-kit"]).error_msg.is_some()
     assert parse_cli_args(["--starter-kit", "battle_royale"]).error_msg.is_some()
 }
@@ -964,7 +969,7 @@ test "M7 EditorBuffers initializes SDK registry, ExtensionInfo ABI, SDK gizmos, 
     let bufs = EditorBuffers.with_audio_config(false)
     assert bufs.m7.ext_infos.len() == 4u64
     assert bufs.m7.hub_sdk_ui.project_count == 4u32
-    assert bufs.m7.hub_sdk_ui.kit_count == 4u32
+    assert bufs.m7.hub_sdk_ui.kit_count == 5u32
     assert bufs.m7.hub_sdk_ui.install_count == 1u32
     assert bufs.m7.hub_sdk_ui.ext_total == 4u32
     assert bufs.m7.hub_sdk_ui.ext_enabled == 4u32
@@ -1112,6 +1117,60 @@ test "M7 zero-allocation hot frame proof with SDK and Starter Kit" {
     assert bufs_kit_3d.m7.kit_hud_quads.len() >= 8u64
     assert bufs_kit_2d.sprites.len() >= 60u64
     assert bufs_kit_2d.m7.kit_hud_quads.len() >= 5u64
+}
+
+test "M7 Blank Project activates empty scene with zero entities, zero lights, zero HUD quads, and live editing" {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.with_audio_config(false)
+    activate_starter_kit(mut scene, mut bufs, .Blank)
+
+    assert bufs.m7.active_kit_u8 == 5u8
+    assert bufs.m7.hub_sdk_ui.active_starter_kit == 5u8
+    assert bufs.m7.hub_sdk_ui.selected_kit == 4u8
+    assert bufs.world_mode == 0u8
+    assert bufs.mode_2d == 0u8
+    assert bufs.show_game_ui == 0u8
+    assert bufs.seq_playing == 0u8
+    assert bufs.physics_active == 0u8
+    assert bufs.m7.starter_kit.is_none()
+    assert active_entity_count(scene, bufs) == 0u64
+    assert bufs.instances.len() == 0u64
+    assert bufs.lights.len() == 0u64
+    assert bufs.m7.kit_hud_quads.len() == 0u64
+    assert bufs.hierarchy.len() == 0u64
+    assert starter_kit_mode_label(5u8) == "kit_blank"
+
+    step_m7_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT)
+    let cam = build_camera_frame(
+        scene.camera_pos,
+        scene.camera_yaw,
+        scene.camera_pitch,
+        16.0 / 9.0,
+        default_sun_dir(),
+    )
+    assert cols_array_to_mat4(cam.view_proj).is_finite()
+    assert bufs.instances.len() == 0u64
+    assert bufs.lights.len() == 0u64
+    assert bufs.m7.kit_hud_quads.len() == 0u64
+    assert bufs.show_game_ui == 0u8
+
+    let post_blank = build_active_post_config(bufs)
+    assert (post_blank.flags & blood_render.POST_FLAG_MODE_2D) == 0u32
+
+    let gizmo_mode = GIZMO_MOVE
+    let ui = sync_scene_to_ui(scene, bufs, 0u32, 0u32, 0u64, 60.0, 16.67, gizmo_mode)
+    ui.act_spawn_mesh = 1u8
+    let _io = apply_ui_to_scene(mut scene, mut bufs, ui, mut gizmo_mode)
+    extract_render_instances(mut scene, mut bufs.instances)
+    assert active_entity_count(scene, bufs) == 1u64
+    assert scene.world.is_alive(scene.selected)
+    assert bufs.instances.len() == 4u64 // 1 spawned mesh + 3 gizmo axes (X/Y/Z)
+
+    bufs.m7.hub_sdk_ui.selected_kit = 4u8
+    bufs.m7.hub_sdk_ui.act_scaffold_kit = 5u8
+    apply_m7_ui(mut bufs)
+    assert bufs.m7.hub_sdk_ui.selected_kit == 4u8
+    assert bufs.m7.hub_sdk_ui.act_scaffold_kit == 0u8
 }
 
 

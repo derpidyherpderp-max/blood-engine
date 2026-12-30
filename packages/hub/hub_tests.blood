@@ -29,11 +29,12 @@ priv fn write_dummy_file(path: str, content: str) needs { std.sys.Fs } fails { s
 }
 
 priv fn kit_slug_by_idx(idx: u64) -> str {
-    match idx % 4u64 {
+    match idx % 5u64 {
         0u64 => "fps_arena"
         1u64 => "third_person_action"
         2u64 => "platformer_2d"
-        _ => "top_down_rpg"
+        3u64 => "top_down_rpg"
+        _ => "blank"
     }
 }
 
@@ -259,11 +260,11 @@ test "MemFs discover_installs, create_project for all 4 kits, projects.json pers
         // 7. Full end-to-end run_hub_qa under MemFs.
         match run_hub_qa(".", "qa_out", 1735536000u64) {
             .Ok(summary) => {
-                assert summary.kits == 4u32
-                assert summary.scaffolded_files == 24u32
+                assert summary.kits == 5u32
+                assert summary.scaffolded_files == 30u32
                 assert summary.extensions == 4u32
                 assert summary.installs == 1u32
-                assert summary.projects == 4u32
+                assert summary.projects == 5u32
                 assert summary.palette_colors == 4u32
             }
             .Err(_) => assert false
@@ -288,7 +289,7 @@ test "property project registry add, pin, filter, and json roundtrip invariants"
                 name_buf.push_byte(alpha.byte(t.uint_span(0u64, alen - 1u64)) & 127u8)
             }
             let pname = name_buf.into_str_lossy()
-            let slug = kit_slug_by_idx(t.uint_span(0u64, 3u64))
+            let slug = kit_slug_by_idx(t.uint_span(0u64, 4u64))
             let epoch = t.uint_span(0u64, 2_000_000_000u64)
             let ppath = join_path("projects", pname)
             hub.projects.push(ProjectEntry {

@@ -17,6 +17,7 @@ CASE_NAMES=(
     "06_starter_top_down_rpg.png"
     "07_world_co_dev.png"
     "08_profiler_zero_alloc.png"
+    "09_starter_blank.png"
 )
 
 for name in "${CASE_NAMES[@]}"; do
@@ -24,7 +25,7 @@ for name in "${CASE_NAMES[@]}"; do
 done
 rm -f "$OUT_DIR/report.json"
 
-echo "=== Blood Engine v1.0 Visual Regression CI (8 Cases -> $OUT_DIR) ==="
+echo "=== Blood Engine v1.0 Visual Regression CI (9 Cases -> $OUT_DIR) ==="
 
 blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/01_blood_hub.png" --mode world --render-path deferred --shading lit --hub-overlay --frames 4
 blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/02_extensions_sdk.png" --mode world --render-path deferred --shading lit --extensions-overlay --frames 6
@@ -34,6 +35,7 @@ blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/05_star
 blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/06_starter_top_down_rpg.png" --starter-kit top_down_rpg --render-path deferred --shading lit --frames 6
 blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/07_world_co_dev.png" --mode world --render-path deferred --shading lit --net-overlay --frames 12
 blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/08_profiler_zero_alloc.png" --mode world --render-path deferred --shading lit --profiler-overlay --frames 24
+blood run blood_editor.main --release -- --headless-screenshot "$OUT_DIR/09_starter_blank.png" --starter-kit blank --render-path deferred --shading lit --frames 4
 
 python3 - "$OUT_DIR" "${CASE_NAMES[@]}" <<'PY'
 import hashlib
@@ -162,10 +164,13 @@ def decode_and_analyze_png(path: str):
         f"unique_rgb_capped={len(unique_colors)} sha256={sha256[:12]}"
     )
 
-    if mean_lum <= 10.0 or stddev_lum <= 10.0 or len(unique_colors) < 64:
+    is_blank = (os.path.basename(path) == "09_starter_blank.png")
+    min_stddev = 5.0 if is_blank else 10.0
+    min_unique = 32 if is_blank else 64
+    if mean_lum <= 10.0 or stddev_lum <= min_stddev or len(unique_colors) < min_unique:
         raise SystemExit(
             f"FAIL: {path} failed quality thresholds "
-            f"(mean_lum={mean_lum:.2f}>10, stddev_lum={stddev_lum:.2f}>10, unique={len(unique_colors)}>=64)"
+            f"(mean_lum={mean_lum:.2f}>10, stddev_lum={stddev_lum:.2f}>{min_stddev}, unique={len(unique_colors)}>={min_unique})"
         )
 
     return {

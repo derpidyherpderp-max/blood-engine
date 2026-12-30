@@ -851,7 +851,7 @@
       <div class="kpi"><div class="kpi-val cyan">17</div><div class="kpi-lbl">Verified .Blood Deps</div></div>
       <div class="kpi"><div class="kpi-val">24 / 9 / 21</div><div class="kpi-lbl">C / HLSL / extern "C"</div></div>
       <div class="kpi"><div class="kpi-val emerald">3</div><div class="kpi-lbl">Release Binaries</div></div>
-      <div class="kpi"><div class="kpi-val">4</div><div class="kpi-lbl">Genre Starter Kits</div></div>
+      <div class="kpi"><div class="kpi-val">5</div><div class="kpi-lbl">Project Templates</div></div>
       <div class="kpi"><div class="kpi-val emerald">0</div><div class="kpi-lbl">Unaudited Crypto Imports</div></div>
     </div>
   </header>
@@ -950,7 +950,7 @@
           <tr class="filter-row"><td><code>blood_codev</code></td><td><code>packages/codev</code></td><td>M6</td><td><code>[]</code></td><td>Model-checked Lamport LWW CRDT, <code>SoftLockTable</code>, frustums/pins/chat, Multi-Client PIE.</td></tr>
           <tr class="filter-row"><td><code>blood_editor</code></td><td><code>packages/editor</code></td><td>M0&ndash;M7</td><td><code>.Clock .Env .Fs .Net .Stdio</code></td><td>Dockable Blood Studio editor integrating all engine layers, overlays, and QA probes.</td></tr>
           <tr class="filter-row"><td><code>blood_sdk</code></td><td><code>packages/sdk</code></td><td>M7</td><td><code>[]</code></td><td><code>.bext.json</code> manifests, semver checks, 4 built-in extensions, <code>.hex</code>/<code>.gpl</code> palette importer.</td></tr>
-          <tr class="filter-row"><td><code>blood_templates</code></td><td><code>packages/templates</code></td><td>M7</td><td><code>.Fs</code></td><td>4 playable Starter Kits: FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG.</td></tr>
+          <tr class="filter-row"><td><code>blood_templates</code></td><td><code>packages/templates</code></td><td>M7</td><td><code>.Fs</code></td><td>5 project templates: Blank Project (empty scene) + 4 playable Starter Kits (FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG).</td></tr>
           <tr class="filter-row"><td><code>blood_hub</code></td><td><code>packages/hub</code></td><td>M7</td><td><code>.Fs .Env .Stdio .Clock</code></td><td>Standalone launcher (Projects, Starter Kits, Installs, binary discovery, CLI scaffolding).</td></tr>
         </tbody>
       </table>
@@ -1215,11 +1215,11 @@ blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o
   </section>
 
   <!-- SECTION 7: ECOSYSTEM -->
-  <section class="doc-section" id="ecosystem" data-title="Ecosystem — Blood Hub, 4 Starter Kits & Extension SDK">
+  <section class="doc-section" id="ecosystem" data-title="Ecosystem — Blood Hub, Blank Project, 4 Starter Kits & Extension SDK">
     <div class="section-kicker">Section 07</div>
-    <h2>Ecosystem &mdash; Blood Hub, 4 Starter Kits &amp; Extension SDK</h2>
+    <h2>Ecosystem &mdash; Blood Hub, Blank Project, 4 Starter Kits &amp; Extension SDK</h2>
     <p>
-      Milestone 7 completes Blood Engine v1.0 with a standalone project launcher, four ready-to-play genre starter kits, an extensible <code>.bext.json</code> editor SDK with four built-in extensions, and a fully offline docs portal.
+      Milestone 7 completes Blood Engine v1.0 with a standalone project launcher, a one-click <strong>Blank Project</strong> template (<code>blank</code> / <code>empty</code>, 0 entities) alongside four ready-to-play genre starter kits, an extensible <code>.bext.json</code> editor SDK with four built-in extensions, and a fully offline docs portal.
     </p>
 
     <div class="card-grid three">
@@ -1238,14 +1238,14 @@ blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o
       </article>
 
       <article class="card filter-card">
-        <div class="card-head"><span class="card-title">blood_templates</span><span class="badge emerald">4 Kits</span></div>
-        <p>Deterministic template scaffolding producing runnable project layouts wired with ECS entities, scenes, rendering modes, retained Game UI, and scripts for four genres.</p>
+        <div class="card-head"><span class="card-title">blood_templates</span><span class="badge emerald">5 Templates</span></div>
+        <p>Deterministic template scaffolding producing either a clean <strong>Blank Project</strong> (<code>blank</code> / <code>empty</code>, 0 entities, 0 lights, 0 preset HUD quads) or runnable genre layouts wired with ECS entities, scenes, rendering modes, retained Game UI, and scripts.</p>
         <p>Preview directly inside Studio via <code>--starter-kit &lt;id&gt;</code> or scaffold headlessly via <code>blood-hub --scaffold</code>.</p>
         <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">blood_scene</span><span class="tag">blood_ui_game</span></div>
       </article>
     </div>
 
-    <h3>The 4 Genre Starter Kits</h3>
+    <h3>Blank Project &amp; 4 Genre Starter Kits</h3>
     <div class="card-grid four">
       <article class="card filter-card">
         <div class="card-head"><span class="card-title">1. FPS Arena</span><span class="badge crimson">3D</span></div>
@@ -1266,10 +1266,10 @@ blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o
     </div>
   </section>
 
-  <!-- SECTION 8: CLI REFERENCE, 7-GATE AUDIT & 8-CASE VISUAL REGRESSION -->
-  <section class="doc-section" id="cli" data-title="CLI Reference, 7-Gate Audit & 8-Case Visual Regression">
+  <!-- SECTION 8: CLI REFERENCE, 7-GATE AUDIT & 9-CASE VISUAL REGRESSION -->
+  <section class="doc-section" id="cli" data-title="CLI Reference, 7-Gate Audit & 9-Case Visual Regression">
     <div class="section-kicker">Section 08</div>
-    <h2>CLI Reference, 7-Gate Audit &amp; 8-Case Visual Regression</h2>
+    <h2>CLI Reference, 7-Gate Audit &amp; 9-Case Visual Regression</h2>
     <p>
       Every Blood Engine binary exposes deterministic headless flags for CI pipelines, screenshot regression, and automated subsystem QA.
     </p>
@@ -1293,7 +1293,7 @@ blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o
           <tr class="filter-row"><td><code>--quick-guide</code></td><td>&mdash;</td><td>Open centered <code>F1</code> Quick Start Guide modal overlay.</td></tr>
           <tr class="filter-row"><td><code>--hub-overlay</code></td><td>&mdash;</td><td>Display M7 Blood Hub launcher modal inside Studio (<code>Projects</code>/<code>Kits</code>/<code>Installs</code>).</td></tr>
           <tr class="filter-row"><td><code>--extensions-overlay</code></td><td>&mdash;</td><td>Display M7 Extension SDK panel with the 4 built-in <code>.bext.json</code> extensions.</td></tr>
-          <tr class="filter-row"><td><code>--starter-kit</code></td><td><code>&lt;id|name&gt;</code></td><td>Load one of the 4 playable Starter Kits (FPS, Third-Person, 2D Platformer, Top-Down RPG).</td></tr>
+          <tr class="filter-row"><td><code>--starter-kit</code></td><td><code>&lt;id|name&gt;</code></td><td>Load the Blank Project (<code>blank</code>/<code>empty</code>) or one of the 4 playable Starter Kits (FPS, Third-Person, 2D Platformer, Top-Down RPG).</td></tr>
           <tr class="filter-row"><td><code>--navmesh</code> / <code>--game-ui</code></td><td>&mdash;</td><td>Toggle NavMesh A* debug overlay or retained <code>.bui.json</code> HUD preview.</td></tr>
           <tr class="filter-row"><td><code>--physics-steps</code></td><td><code>&lt;N&gt;</code></td><td>Advance deterministic physics sub-steps during headless runs.</td></tr>
           <tr class="filter-row"><td><code>--pick-test</code></td><td>&mdash;</td><td>Verify reverse-Z <code>R32_UINT</code> entity picking (<code>PICK_OK center=1 sky=miss</code>).</td></tr>
@@ -1314,7 +1314,7 @@ blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o
           <tr><th>Binary</th><th>Flag</th><th>Purpose</th></tr>
         </thead>
         <tbody>
-          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--list-kits</code></td><td>List the 4 built-in Genre Starter Kits with metadata.</td></tr>
+          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--list-kits</code></td><td>List the 5 built-in templates (Blank Project + 4 Genre Starter Kits) with metadata.</td></tr>
           <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--list-extensions</code></td><td>List the 4 built-in <code>.bext.json</code> editor extensions and semver status.</td></tr>
           <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--scaffold</code></td><td>Scaffold a new Blood Engine project deterministically from a Starter Kit.</td></tr>
           <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--discover</code></td><td>Auto-discover bundled <code>blood-editor</code>, <code>blood-runtime</code>, and offline docs paths.</td></tr>
@@ -1345,12 +1345,12 @@ blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o
       </table>
     </div>
 
-    <h3>8-Case Visual Regression Suite (<code>scripts/visual_regression.sh</code>)</h3>
+    <h3>9-Case Visual Regression Suite (<code>scripts/visual_regression.sh</code>)</h3>
     <p>
-      Validates 8 deterministic <code>1280&times;720</code> headless RGBA PNG captures against strict PNG integrity checks (magic header, IHDR/IDAT/IEND decoding, Paeth scanline reconstruction, non-blank luminance mean/stddev thresholds, and unique RGB diversity) spanning 3D PBR, Forward+/Clusters, 2D mode, Open-World terrain &amp; NavMesh, Profiler/Export overlays, Net &amp; Co-Dev Lab, Quick Start Guide, and M7 Hub/Extensions/Starter Kits views.
+      Validates 9 deterministic <code>1280&times;720</code> headless RGBA PNG captures against strict PNG integrity checks (magic header, IHDR/IDAT/IEND decoding, Paeth scanline reconstruction, non-blank luminance mean/stddev thresholds, and unique RGB diversity) spanning Blood Hub, Extensions, the 4 Genre Starter Kits, the Blank Project empty scene, World Co-Dev, and Profiler views.
     </p>
     <div class="code-block">
-      <div class="code-bar"><span>bash &mdash; Run 8-Case Visual Regression</span><button type="button" class="copy-btn">Copy</button></div>
+      <div class="code-bar"><span>bash &mdash; Run 9-Case Visual Regression</span><button type="button" class="copy-btn">Copy</button></div>
 <pre>./scripts/visual_regression.sh</pre>
     </div>
   </section>

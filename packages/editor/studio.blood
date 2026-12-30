@@ -1741,6 +1741,22 @@ pub fn build_active_post_config(bufs: EditorBuffers) -> blood_abi.PostProcessCon
             fog_b: 0.09,
         }
     }
+    if bufs.m7.active_kit_u8 == 5u8 {
+        return blood_abi.PostProcessConfig {
+            render_path: bufs.render_path.to_u32(),
+            shading_mode: bufs.shading_mode.to_u32(),
+            flags,
+            bloom_threshold: 1.10,
+            bloom_intensity: 0.12,
+            exposure: 1.05,
+            ssao_radius: 0.45,
+            ssao_strength: 0.40,
+            fog_density: 0.004,
+            fog_r: 0.08,
+            fog_g: 0.10,
+            fog_b: 0.14,
+        }
+    }
     blood_abi.PostProcessConfig {
         render_path: bufs.render_path.to_u32(),
         shading_mode: bufs.shading_mode.to_u32(),
@@ -3169,7 +3185,7 @@ pub fn sync_world_to_ui(bufs: EditorBuffers) -> blood_abi.WorldStudioState {
         spline_points: bufs.spline_road.len().to_u32(),
         world_mode: bufs.world_mode,
         show_navmesh: bufs.show_navmesh,
-        show_game_ui: if bufs.m7.active_kit_u8 != 0u8 { 1u8 } else { bufs.show_game_ui },
+        show_game_ui: if bufs.m7.active_kit_u8 != 0u8 && bufs.m7.active_kit_u8 != 5u8 { 1u8 } else { bufs.show_game_ui },
         show_particles: bufs.show_particles,
         brush_mode: bufs.brush_mode,
         act_erode: 0u8,
@@ -3507,7 +3523,7 @@ pub fn M7StudioState.new() -> M7StudioState {
 
     let hub_sdk_ui = blood_abi.HubSdkState.default()
     hub_sdk_ui.project_count = 4u32
-    hub_sdk_ui.kit_count = 4u32
+    hub_sdk_ui.kit_count = 5u32
     hub_sdk_ui.install_count = 1u32
     hub_sdk_ui.ext_total = ext_written.to_u32()
     hub_sdk_ui.ext_enabled = sdk_registry.enabled_count()
@@ -3541,16 +3557,18 @@ pub fn starter_kit_upper_title(kit_id: blood_templates.StarterKitId) -> str {
         .ThirdPersonAction => "THIRD-PERSON ACTION",
         .Platformer2D => "2D PLATFORMER",
         .TopDownRpg => "TOP-DOWN RPG",
+        .Blank => "BLANK PROJECT",
     }
 }
 
-/// Returns the CLI screenshot mode tag for an active Starter Kit wire ID (`1..=4`).
+/// Returns the CLI screenshot mode tag for an active Starter Kit wire ID (`1..=5`).
 pub fn starter_kit_mode_label(kit_u8: u8) -> str {
     match kit_u8 {
         1u8 => "kit_fps_arena",
         2u8 => "kit_third_person",
         3u8 => "kit_platformer_2d",
         4u8 => "kit_top_down_rpg",
+        5u8 => "kit_blank",
         _ => "3d",
     }
 }
@@ -3642,8 +3660,8 @@ pub fn sync_camera_to_starter_kit(scene: blood_scene.SceneDoc, mut bufs: EditorB
     }
 }
 
-/// Builds and activates one of the 4 playable Genre Starter Kits inside `bufs.m7`, configuring
-/// render mode (`3D` vs `2D`), camera pose, lights/sprites, and initial Retained Game UI HUD quads.
+/// Builds and activates one of the 5 built-in templates (4 Genre Starter Kits + Blank Project) inside `bufs.m7`,
+/// configuring render mode (`3D` vs `2D`), camera pose, lights/sprites, and initial Retained Game UI HUD quads.
 pub fn activate_starter_kit(
     mut scene: blood_scene.SceneDoc,
     mut bufs: EditorBuffers,
@@ -3651,16 +3669,39 @@ pub fn activate_starter_kit(
 ) {
     let rt = blood_templates.build_starter_kit(kit_id)
     let kit_u8 = blood_templates.kit_to_u8(kit_id)
+    let is_blank = (kit_id == .Blank)
     bufs.m7.active_kit_u8 = kit_u8
     bufs.m7.hub_sdk_ui.active_starter_kit = kit_u8
     bufs.m7.hub_sdk_ui.selected_kit = if kit_u8 > 0u8 { kit_u8 - 1u8 } else { 0u8 }
     bufs.m7.hub_sdk_ui.active_project_name = blood_abi.pack_bytes_32(starter_kit_upper_title(kit_id))
-    bufs.m7.hub_sdk_ui.last_status_msg = blood_abi.pack_bytes_32("STARTER KIT LOADED + HUD OK")
+    bufs.m7.hub_sdk_ui.last_status_msg = blood_abi.pack_bytes_32(
+        if is_blank { "BLANK SCENE READY (0 ENTITIES)" } else { "STARTER KIT LOADED + HUD OK" }
+    )
 
     bufs.world_mode = 0u8
     bufs.mode_2d = if rt.is_2d { 1u8 } else { 0u8 }
-    bufs.show_game_ui = 1u8
+    bufs.show_game_ui = if is_blank { 0u8 } else { 1u8 }
 
+    if is_blank {
+        bufs.seq_playing = 0u8
+        bufs.physics_active = 0u8
+        scene = blood_scene.SceneDoc.new("Blank Project")
+        scene.camera_pos = rt.cam_pos
+        scene.camera_yaw = rt.cam_yaw
+        scene.camera_pitch = rt.cam_pitch
+        bufs.lights.clear()
+        bufs.instances.clear()
+        bufs.sprites.clear()
+        bufs.lights2d.clear()
+        bufs.hierarchy.clear()
+        bufs.m7.kit_hud_quads.clear()
+        bufs.particle_instances.clear()
+        bufs.debug_lines.clear()
+        bufs.ui_quads.clear()
+        bufs.m7.starter_kit = .None
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Activated Blank Project (empty editable scene)")
+        return
+    }
     scene.camera_pos = rt.cam_pos
     scene.camera_yaw = rt.cam_yaw
     scene.camera_pitch = rt.cam_pitch
@@ -3843,7 +3884,7 @@ pub fn apply_m7_ui(mut bufs: EditorBuffers) {
     if bufs.m7.hub_sdk_ui.hub_tab > 3u8 {
         bufs.m7.hub_sdk_ui.hub_tab = 1u8
     }
-    if bufs.m7.hub_sdk_ui.selected_kit > 3u8 {
+    if bufs.m7.hub_sdk_ui.selected_kit > 4u8 {
         bufs.m7.hub_sdk_ui.selected_kit = 0u8
     }
 
@@ -3867,7 +3908,7 @@ pub fn apply_m7_ui(mut bufs: EditorBuffers) {
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Toggled M7 SDK extension state")
     }
 
-    if bufs.m7.hub_sdk_ui.act_scaffold_kit >= 1u8 && bufs.m7.hub_sdk_ui.act_scaffold_kit <= 4u8 {
+    if bufs.m7.hub_sdk_ui.act_scaffold_kit >= 1u8 && bufs.m7.hub_sdk_ui.act_scaffold_kit <= 5u8 {
         bufs.m7.hub_sdk_ui.act_scaffold_kit = 0u8
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Starter Kit scaffold queued (use blood-hub --scaffold)")
     }

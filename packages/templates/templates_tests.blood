@@ -35,11 +35,12 @@ priv fn is_safe_project_char(b: u8) -> bool {
 }
 
 priv fn kit_by_idx(idx: u64) -> StarterKitId {
-    match idx % 4u64 {
+    match idx % 5u64 {
         0u64 => .FpsArena
         1u64 => .ThirdPersonAction
         2u64 => .Platformer2D
-        _ => .TopDownRpg
+        3u64 => .TopDownRpg
+        _ => .Blank
     }
 }
 
@@ -63,18 +64,20 @@ priv fn run_kit_hud_budget(
     last
 }
 
-test "kit id wire mapping and slug parser cover all 4 kits" {
+test "kit id wire mapping and slug parser cover all 5 templates" {
     assert kit_to_u8(.FpsArena) == 1u8
     assert kit_to_u8(.ThirdPersonAction) == 2u8
     assert kit_to_u8(.Platformer2D) == 3u8
     assert kit_to_u8(.TopDownRpg) == 4u8
+    assert kit_to_u8(.Blank) == 5u8
 
     assert kit_from_u8(0u8) == .None
     assert kit_from_u8(1u8) == .Some(.FpsArena)
     assert kit_from_u8(2u8) == .Some(.ThirdPersonAction)
     assert kit_from_u8(3u8) == .Some(.Platformer2D)
     assert kit_from_u8(4u8) == .Some(.TopDownRpg)
-    assert kit_from_u8(5u8) == .None
+    assert kit_from_u8(5u8) == .Some(.Blank)
+    assert kit_from_u8(6u8) == .None
 
     assert parse_starter_kit_slug("fps") == .Some(.FpsArena)
     assert parse_starter_kit_slug("fps_arena") == .Some(.FpsArena)
@@ -84,14 +87,20 @@ test "kit id wire mapping and slug parser cover all 4 kits" {
     assert parse_starter_kit_slug("2d_platformer") == .Some(.Platformer2D)
     assert parse_starter_kit_slug("top_down_rpg") == .Some(.TopDownRpg)
     assert parse_starter_kit_slug("rpg") == .Some(.TopDownRpg)
+    assert parse_starter_kit_slug("blank") == .Some(.Blank)
+    assert parse_starter_kit_slug("empty") == .Some(.Blank)
+    assert parse_starter_kit_slug("blank_project") == .Some(.Blank)
+    assert parse_starter_kit_slug("empty_project") == .Some(.Blank)
     assert parse_starter_kit_slug("unknown") == .None
 
     let meta = all_starter_kits()
-    assert meta.len() == 4u64
+    assert meta.len() == 5u64
     assert !meta[0u64].is_2d
     assert !meta[1u64].is_2d
     assert meta[2u64].is_2d
     assert !meta[3u64].is_2d
+    assert !meta[4u64].is_2d
+    assert meta[4u64].slug == "blank"
 }
 
 test "all 4 starter kits build rich scenes, conflict-free input maps, valid UI, and matching HUD quads" {
@@ -332,9 +341,9 @@ test "property sanitize_project_name preserves safety, non-emptiness, and idempo
     }
 }
 
-test "property deterministic multi-step stability holds across all 4 starter kits" (seed: u64) {
+test "property deterministic multi-step stability holds across all 5 templates" (seed: u64) {
     verify.property(seed: seed, trials: 1u64, name: "starter_kit_multistep_determinism") { mut t =>
-        let id = kit_by_idx(t.uint_span(0u64, 3u64))
+        let id = kit_by_idx(t.uint_span(0u64, 4u64))
         let steps = t.uint_span(1u64, 12u64)
         let dt_ms = t.uint_span(1u64, 50u64)
         let dt = dt_ms.to_f32() * 0.001
@@ -379,3 +388,53 @@ test "property deterministic multi-step stability holds across all 4 starter kit
         true
     }
 }
+
+test "blank project template has zero entities, zero HUD quads, zero conflicts, and zero-alloc step" {
+    let rt = build_starter_kit(.Blank)
+    assert rt.id == .Blank
+    assert !rt.is_2d
+    assert rt.scene.world.alive_count() == 0u64
+    assert rt.scene.world.meshes.len() == 0u64
+    assert rt.lights.len() == 0u64
+    assert rt.sprites.len() == 0u64
+    assert rt.lights_2d.len() == 0u64
+    assert rt.ui_doc.nodes.len() == 0u64
+    assert rt.input_map.conflict_count() == 0u32
+    assert rt.input_map.action_count() == 5u64
+    assert rt.bp_program.code.len() >= 4u64
+
+    let quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(64u64)
+    assert run_kit_hud_budget(rt, mut quads, 64u64) == 0u64
+    run_kit_step_budget(mut rt)
+    assert rt.sim_time > 0.1
+}
+
+@tag("native")
+test "blank project template scaffolds 6 valid empty files under MemFs and executes Lua cleanly" {
+    let rt = build_starter_kit(.Blank)
+    let mgr = blood_script.LuaScriptManager.new(0xB700_0099u64, 40_000u64)?
+    assert mgr.load_or_reload("main.lua", rt.lua_source)
+    let cmds: Vec<blood_script.ScriptCommand> = Vec.new()
+    assert mgr.run_tick(1u32, 0.0, 0.0, mut cmds)
+
+    provide { std.sys.MemFs() } {
+        let rep = scaffold_project(.Blank, "CleanStart", "out/blank")?
+        assert rep.kit_slug == "blank"
+        assert rep.files_written == 6u32
+        assert rep.total_bytes > 200u64
+
+        let manifest_raw = std.sys.Fs.read_text("out/blank/blood_project.json")?
+        let manifest = std.json.decode<ProjectManifest>(manifest_raw)?
+        assert manifest.starter_kit == "blank"
+        assert manifest.title == "Blank Project"
+
+        let scene_raw = std.sys.Fs.read_text("out/blank/scenes/main.bscene.json")?
+        let decoded_scene = blood_scene.decode_scene_json(scene_raw)?
+        assert decoded_scene.world.alive_count() == 0u64
+
+        let hud_raw = std.sys.Fs.read_text("out/blank/ui/hud.bui.json")?
+        let decoded_hud = blood_ui_game.decode_bui_json(hud_raw)?
+        assert decoded_hud.nodes.len() == 0u64
+    }
+}
+

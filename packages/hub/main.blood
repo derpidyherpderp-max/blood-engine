@@ -215,8 +215,8 @@ pub fn run_hub_qa(
     let clean_out = trim_trailing_slashes(out_dir)
 
     let catalog = blood_templates.all_starter_kits()
-    if catalog.len() != 4u64 {
-        return .Err("expected 4 starter kits in catalog")
+    if catalog.len() != 5u64 {
+        return .Err("expected 5 starter templates in catalog")
     }
 
     let hub = HubWorkspace.new()
@@ -225,27 +225,30 @@ pub fn run_hub_qa(
         return .Err("discover_installs returned zero entries")
     }
 
-    let kit_ids: [blood_templates.StarterKitId; 4] = [
+    let kit_ids: [blood_templates.StarterKitId; 5] = [
         .FpsArena
         .ThirdPersonAction
         .Platformer2D
         .TopDownRpg
+        .Blank
     ]
-    let subdirs: [str; 4] = [
+    let subdirs: [str; 5] = [
         "fps_arena"
         "third_person"
         "platformer_2d"
         "top_down_rpg"
+        "blank"
     ]
-    let names: [str; 4] = [
+    let names: [str; 5] = [
         "FpsArenaDemo"
         "ThirdPersonDemo"
         "Platformer2DDemo"
         "TopDownRpgDemo"
+        "BlankGameDemo"
     ]
 
     let total_files = 0u32
-    for i in 0u64..4u64 {
+    for i in 0u64..5u64 {
         let target_dir = join_path(clean_out, subdirs[i])
         let report = try {
             hub.create_project(kit_ids[i], names[i], target_dir, now_epoch + i)?
@@ -260,7 +263,7 @@ pub fn run_hub_qa(
         total_files = total_files + report.files_written
     }
 
-    if total_files != 24u32 || hub.projects.len() != 4u64 {
+    if total_files != 30u32 || hub.projects.len() != 5u64 {
         return .Err("unexpected scaffold totals")
     }
 
@@ -282,10 +285,10 @@ pub fn run_hub_qa(
     }
 
     let reloaded = load_projects_file(projects_path)
-    if reloaded.len() != 4u64 {
+    if reloaded.len() != 5u64 {
         return .Err("projects.json reload count mismatch")
     }
-    for i in 0u64..4u64 {
+    for i in 0u64..5u64 {
         if reloaded[i] != hub.projects[i] {
             return .Err("projects.json roundtrip mismatch at index $i")
         }
@@ -293,7 +296,7 @@ pub fn run_hub_qa(
 
     let scratch = HubWorkspace.new()
     scratch.projects = load_projects_file(projects_path)
-    if !scratch.remove_project("TopDownRpgDemo") || scratch.projects.len() != 3u64 {
+    if !scratch.remove_project("TopDownRpgDemo") || scratch.projects.len() != 4u64 {
         return .Err("remove_project verification failed during hub QA")
     }
 

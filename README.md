@@ -33,7 +33,7 @@ Blood Engine keeps ECS, scene management, assets, rendering graphs, animation, p
 | **Studio, Hub, Kits & SDK** | `blood_editor`, `blood_hub`, `blood_templates`, `blood_sdk` |
 
 ### Ecosystem Highlights (M7)
-- **4 Genre Starter Kits (`blood_templates`)**: **FPS Arena**, **Third-Person Action**, **2D Platformer**, and **Top-Down RPG** — deterministically scaffolded from `blood-hub` or loaded directly in Studio.
+- **5 Project Templates (`blood_templates`)**: **Blank Project** (empty scene, 0 preset entities/HUD) plus 4 Genre Starter Kits (**FPS Arena**, **Third-Person Action**, **2D Platformer**, and **Top-Down RPG**) — deterministically scaffolded from `blood-hub` or loaded directly in Studio via `--starter-kit blank|fps|third_person|platformer_2d|top_down_rpg`.
 - **Extension SDK (`blood_sdk`)**: `.bext.json` manifest format with semver validation, **4 built-in extensions**, `.hex`/`.gpl` palette importer, and zero-alloc gizmos bridged via `ExtensionInfo` (64 B) and `HubSdkState` (128 B).
 - **Offline Documentation Portal ([`docs/index.html`](docs/index.html))**: single self-contained HTML5 reference with zero external network requests, live full-text search (`/` shortcut), active section highlighting, and one-click copy buttons.
 
@@ -72,7 +72,7 @@ blood lint
 blood test --seeds 256 --engine vm --skip-tag native
 blood test --seeds 256 --release --skip-tag vm
 ./scripts/audit.sh              # 7-gate full engine & 3-target IR audit
-./scripts/visual_regression.sh  # 8-case 1280x720 headless PNG visual regression suite
+./scripts/visual_regression.sh  # 9-case 1280x720 headless PNG visual regression suite
 ```
 
 ## Milestone Status (M0–M7 Complete)

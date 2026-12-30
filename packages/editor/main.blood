@@ -343,7 +343,7 @@ priv fn step_studio_frame(
     let vp_h = if input.viewport_h > 0i32 { input.viewport_h.to_f32() } else { 720.0 }
     let aspect = if vp_h > 0.5 { vp_w / vp_h } else { 16.0 / 9.0 }
 
-    let cam = if bufs.m7.active_kit_u8 != 0u8 {
+    let cam = if bufs.m7.active_kit_u8 != 0u8 && bufs.m7.active_kit_u8 != 5u8 {
         if interactive && bufs.mode_2d == 0u8 {
             update_camera(mut scene, input, safe_dt)
             sync_camera_to_starter_kit(scene, mut bufs)
@@ -376,23 +376,31 @@ priv fn step_studio_frame(
         if scene.is_playing && !scene.is_paused {
             let steps = timestep.advance(raw_dt)
             for _ in 0..steps {
-                step_showcase_spin(mut scene, timestep.fixed_dt)
-                step_m3_hot_sim_profiled(mut scene, mut bufs, timestep.fixed_dt, true)
+                if bufs.m7.active_kit_u8 != 5u8 {
+                    step_showcase_spin(mut scene, timestep.fixed_dt)
+                    step_m3_hot_sim_profiled(mut scene, mut bufs, timestep.fixed_dt, true)
+                }
                 scene.step_play(timestep.fixed_dt)
             }
-        } else {
+        } else if bufs.m7.active_kit_u8 != 5u8 {
             if bufs.mode_2d == 0u8 && bufs.seq_playing != 0u8 && bufs.physics_active == 0u8 {
                 bufs.seq_player.step(raw_dt)
                 apply_sequence_to_scene(mut scene, mut bufs)
             }
             step_m3_hot_sim_profiled(mut scene, mut bufs, raw_dt, false)
+        } else {
+            bufs.elapsed_s = bufs.elapsed_s + safe_dt
         }
         step_m7_hot_sim(mut bufs, safe_dt)
 
         bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
         let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
         let torch_pulse = if bufs.seq_values.len() > 2u64 { bufs.seq_values[2u64] } else { 1.0 }
-        populate_showcase_lights(orb_bob, torch_pulse, mut bufs.lights)
+        if bufs.m7.active_kit_u8 == 5u8 {
+            bufs.lights.clear()
+        } else {
+            populate_showcase_lights(orb_bob, torch_pulse, mut bufs.lights)
+        }
 
         extract_render_instances(mut scene, mut bufs.instances)
         extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
@@ -461,7 +469,7 @@ priv fn step_studio_frame(
     sync_m7_to_ui(mut bufs)
 
     // Submit M4 world overlays (or Starter Kit HUD quads), M5, M6, and M7 state BEFORE submit_frame.
-    let active_ui_quads = if bufs.m7.active_kit_u8 != 0u8 {
+    let active_ui_quads = if bufs.m7.active_kit_u8 != 0u8 && bufs.m7.active_kit_u8 != 5u8 {
         bufs.m7.kit_hud_quads.view_of()
     } else {
         bufs.ui_quads.view_of()
@@ -2484,7 +2492,7 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         } else if arg == "--starter-kit" {
             i = i + 1u64
             if i >= args.len() {
-                return cli_error("missing kit slug after --starter-kit (expected fps|third_person|platformer_2d|top_down_rpg)")
+                return cli_error("missing kit slug after --starter-kit (expected blank|fps|third_person|platformer_2d|top_down_rpg)")
             }
             let raw = args[i]
             match blood_templates.parse_starter_kit_slug(raw) {
@@ -2492,7 +2500,7 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
                     cfg.starter_kit = .Some(kit)
                 },
                 .None => {
-                    return cli_error("invalid --starter-kit value '$raw' (expected fps|third_person|platformer_2d|top_down_rpg)")
+                    return cli_error("invalid --starter-kit value '$raw' (expected blank|fps|third_person|platformer_2d|top_down_rpg)")
                 },
             }
         } else if arg == "--navmesh" {
@@ -2589,7 +2597,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--starter-kit fps|third_person|platformer_2d|top_down_rpg] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--net-overlay] [--quick-guide] [--hub-overlay] [--extensions-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--net-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--starter-kit blank|fps|third_person|platformer_2d|top_down_rpg] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--net-overlay] [--quick-guide] [--hub-overlay] [--extensions-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--net-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {

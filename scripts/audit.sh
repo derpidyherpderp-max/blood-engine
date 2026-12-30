@@ -63,7 +63,7 @@ if not so_abi.get("hash") or so_abi.get("hash") != dy_abi.get("hash"):
 print(f"STATE_ABI_OK schema={so_abi['schema']} hash={so_abi['hash']}")
 PY
 
-echo "=== [6/7] M7 v1.0 QA suites, Blood Hub QA, 8-Case Visual Regression & Offline Docs Validation ==="
+echo "=== [6/7] M7 v1.0 QA suites, Blood Hub QA, 9-Case Visual Regression & Offline Docs Validation ==="
 rm -rf "$EXPORT_DIR" "$HUB_QA_DIR" "$VR_DIR"
 
 PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
@@ -104,7 +104,7 @@ echo "$HUB_OUT" | grep -q '^HUB_QA_OK '
 
 VR_OUT="$(./scripts/visual_regression.sh "$VR_DIR")"
 echo "$VR_OUT"
-echo "$VR_OUT" | grep -q '^VISUAL_REGRESSION_OK cases=8/8'
+echo "$VR_OUT" | grep -q '^VISUAL_REGRESSION_OK cases=9/9'
 
 test -s docs/index.html
 python3 - docs/index.html <<'PY'

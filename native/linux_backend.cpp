@@ -1801,7 +1801,7 @@ void DrawRectBorder(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
 void DrawStarterKitTopPill(int32_t top_h, int32_t scale, int32_t left_end_x, int32_t right_x) {
     if (!g_has_hub_sdk_ui) return;
     const uint8_t kit = g_hub_sdk_ui.active_starter_kit;
-    if (kit < 1u || kit > 4u) return;
+    if (kit < 1u || kit > 5u) return;
 
     const char* label = "";
     uint8_t br = 16u, bg = 48u, bb = 66u;
@@ -1831,6 +1831,12 @@ void DrawStarterKitTopPill(int32_t top_h, int32_t scale, int32_t left_end_x, int
             br = 48u; bg = 32u; bb = 72u;
             er = 196u; eg = 152u; eb = 248u;
             tr = 222u; tg = 194u; tb = 255u;
+            break;
+        case 5u:
+            label = "BLANK PROJECT";
+            br = 30u; bg = 38u; bb = 52u;
+            er = 148u; eg = 163u; eb = 184u;
+            tr = 232u; tg = 238u; tb = 250u;
             break;
         default:
             return;
@@ -3321,7 +3327,7 @@ void DrawM7BloodHubOverlay(const HubSdkState& h, const std::vector<ExtensionInfo
         scy += 12;
     }
 
-    const uint32_t disp_kits = (h.kit_count > 0u) ? h.kit_count : 4u;
+    const uint32_t disp_kits = (h.kit_count > 0u) ? h.kit_count : 5u;
     if (scy + 14 < sy1) {
         std::snprintf(sbuf, sizeof(sbuf), "PROJECTS: %u", h.project_count);
         DrawTextClipped(slx, scy, sbuf, side_max_chars, 1, 196u, 210u, 232u);
@@ -3386,15 +3392,16 @@ void DrawM7BloodHubOverlay(const HubSdkState& h, const std::vector<ExtensionInfo
     const int32_t mx1 = x1 - 18;
     const int32_t main_w = mx1 - mx0;
 
-    static const char* kActiveKitNames[5] = {
+    static const char* kActiveKitNames[6] = {
         "NONE",
         "FPS ARENA",
         "THIRD-PERSON",
         "2D PLATFORMER",
         "TOP-DOWN RPG",
+        "BLANK PROJECT",
     };
-    const uint8_t active_idx = (h.active_starter_kit <= 4u) ? h.active_starter_kit : 0u;
-    DrawText(mx0, sy0 + 14, "STARTER KITS (4 READY)", 1, 148u, 184u, 218u);
+    const uint8_t active_idx = (h.active_starter_kit <= 5u) ? h.active_starter_kit : 0u;
+    DrawText(mx0, sy0 + 14, "TEMPLATES (5 READY)", 1, 148u, 184u, 218u);
     char active_buf[48];
     std::snprintf(active_buf, sizeof(active_buf), "ACTIVE: %s", kActiveKitNames[active_idx]);
     const int32_t ab_w = static_cast<int32_t>(std::strlen(active_buf)) * 6;
@@ -3403,6 +3410,65 @@ void DrawM7BloodHubOverlay(const HubSdkState& h, const std::vector<ExtensionInfo
                  (active_idx > 0u) ? 116u : 148u,
                  (active_idx > 0u) ? 242u : 168u,
                  (active_idx > 0u) ? 184u : 194u);
+    }
+
+    // Blank Project full-width quick-start banner above the 2x2 genre Starter Kits grid.
+    const int32_t blank_y0 = sy0 + 30;
+    const int32_t blank_h = 44;
+    const int32_t blank_y1 = blank_y0 + blank_h;
+    const bool show_blank_banner = (fy0 - blank_y1 > 210);
+    if (show_blank_banner) {
+        const bool blank_active = (h.active_starter_kit == 5u);
+        const bool blank_selected = (h.selected_kit == 4u);
+        BlendRect(mx0, blank_y0, mx1, blank_y1,
+                  blank_active ? 26u : (blank_selected ? 24u : 20u),
+                  blank_active ? 36u : (blank_selected ? 33u : 28u),
+                  blank_active ? 50u : (blank_selected ? 46u : 40u),
+                  0.97f);
+        DrawRectBorder(mx0, blank_y0, mx1, blank_y1,
+                       blank_active ? 200u : (blank_selected ? 148u : 84u),
+                       blank_active ? 214u : (blank_selected ? 163u : 102u),
+                       blank_active ? 236u : (blank_selected ? 184u : 128u),
+                       0.96f);
+        BlendRect(mx0 + 1, blank_y0 + 1, mx1 - 1, blank_y0 + 3, 184u, 200u, 224u, 1.0f);
+        BlendRect(mx0 + 1, blank_y0 + 3, mx0 + 5, blank_y1 - 1, 184u, 200u, 224u, 1.0f);
+
+        const int32_t bl_tx = mx0 + 14;
+        DrawText(bl_tx, blank_y0 + 10, "BLANK PROJECT", 1, 232u, 238u, 250u);
+        const int32_t emp_x0 = bl_tx + 86;
+        const int32_t emp_x1 = emp_x0 + 52;
+        BlendRect(emp_x0, blank_y0 + 7, emp_x1, blank_y0 + 21, 34u, 42u, 58u, 0.96f);
+        DrawRectBorder(emp_x0, blank_y0 + 7, emp_x1, blank_y0 + 21, 148u, 163u, 184u, 0.95f);
+        DrawText(emp_x0 + 5, blank_y0 + 10, "[EMPTY]", 1, 214u, 224u, 240u);
+        if (blank_active) {
+            const int32_t ax0 = emp_x1 + 8;
+            const int32_t ax1 = ax0 + 48;
+            BlendRect(ax0, blank_y0 + 7, ax1, blank_y0 + 21, 18u, 58u, 42u, 0.96f);
+            DrawRectBorder(ax0, blank_y0 + 7, ax1, blank_y0 + 21, 64u, 214u, 146u, 0.95f);
+            DrawText(ax0 + 6, blank_y0 + 10, "ACTIVE", 1, 116u, 242u, 184u);
+        }
+
+        const char* sc_lbl = "[SCAFFOLD]";
+        const int32_t sc_w = static_cast<int32_t>(std::strlen(sc_lbl)) * 6 + 16;
+        const int32_t sc_x1 = mx1 - 12;
+        const int32_t sc_x0 = sc_x1 - sc_w;
+        const char* ln_lbl = "[LAUNCH]";
+        const int32_t ln_w = static_cast<int32_t>(std::strlen(ln_lbl)) * 6 + 16;
+        const int32_t ln_x1 = sc_x0 - 8;
+        const int32_t ln_x0 = ln_x1 - ln_w;
+        const int32_t btn_y0 = blank_y0 + 11;
+        const int32_t btn_y1 = blank_y1 - 11;
+        BlendRect(ln_x0, btn_y0, ln_x1, btn_y1, 36u, 48u, 66u, 0.98f);
+        DrawRectBorder(ln_x0, btn_y0, ln_x1, btn_y1, 168u, 184u, 208u, 0.96f);
+        DrawText(ln_x0 + 8, btn_y0 + 8, ln_lbl, 1, 240u, 246u, 255u);
+        BlendRect(sc_x0, btn_y0, sc_x1, btn_y1, 24u, 34u, 52u, 0.96f);
+        DrawRectBorder(sc_x0, btn_y0, sc_x1, btn_y1, 84u, 108u, 142u, 0.94f);
+        DrawText(sc_x0 + 8, btn_y0 + 8, sc_lbl, 1, 204u, 218u, 238u);
+
+        const int32_t desc_max = std::max(14, (ln_x0 - bl_tx - 12) / 6);
+        DrawTextClipped(bl_tx, blank_y0 + 26,
+                        "CLEAN EMPTY SCENE (0 ENTITIES, 0 PRESET HUD) - BUILD FROM SCRATCH",
+                        desc_max, 1, 168u, 184u, 208u);
     }
 
     struct StarterKitSpec {
@@ -3450,7 +3516,7 @@ void DrawM7BloodHubOverlay(const HubSdkState& h, const std::vector<ExtensionInfo
         },
     };
 
-    const int32_t gy0 = sy0 + 36;
+    const int32_t gy0 = show_blank_banner ? (blank_y1 + 12) : (sy0 + 36);
     const int32_t gy1 = fy0 - 16;
     const int32_t gap_x = 16;
     const int32_t gap_y = 16;

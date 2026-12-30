@@ -561,7 +561,7 @@ test "M7 FFI struct sizes, alignments, and default constructors match the native
 
     let hub = HubSdkState.default()
     assert hub.project_count == 0u32
-    assert hub.kit_count == 4u32
+    assert hub.kit_count == 5u32
     assert hub.install_count == 0u32
     assert hub.ext_total == 4u32
     assert hub.ext_enabled == 4u32
