@@ -2273,11 +2273,28 @@ pub fn spawn_mesh_in_front(mut scene: blood_scene.SceneDoc, mesh_id: u32) -> blo
     let clamped_id = if mesh_id < MESH_COUNT { mesh_id } else { blood_assets.MESH_CUBE }
     let fwd = camera_forward(scene.camera_yaw, scene.camera_pitch)
     let raw_pos = scene.camera_pos.add(fwd.scale(5.0))
-    let pos = math.Vec3.new(raw_pos.x, std.f32.max(raw_pos.y, 0.75), raw_pos.z)
+    let is_plane = (clamped_id == blood_assets.MESH_PLANE)
+    let pos = if is_plane {
+        if scene.world.alive_count() == 0u64 {
+            math.Vec3.new(0.0, 0.0, 0.0)
+        } else {
+            math.Vec3.new(raw_pos.x, 0.0, raw_pos.z)
+        }
+    } else {
+        math.Vec3.new(raw_pos.x, std.f32.max(raw_pos.y, 0.75), raw_pos.z)
+    }
+    let scale = if is_plane { math.Vec3.new(12.0, 1.0, 12.0) } else { math.Vec3.ONE }
+    let albedo = if is_plane {
+        hex_srgb_to_linear(0x6Eu8, 0x76u8, 0x88u8)
+    } else {
+        hex_srgb_to_linear(0x88u8, 0x9Eu8, 0xD4u8)
+    }
+    let metallic: f32 = if is_plane { 0.05 } else { 0.25 }
+    let roughness: f32 = if is_plane { 0.72 } else { 0.38 }
     let label = match clamped_id {
         0u32 => "Cube",
         1u32 => "Sphere",
-        2u32 => "Plane",
+        2u32 => "Floor",
         3u32 => "Cylinder",
         4u32 => "Capsule",
         5u32 => "Torus",
@@ -2289,10 +2306,10 @@ pub fn spawn_mesh_in_front(mut scene: blood_scene.SceneDoc, mesh_id: u32) -> blo
         clamped_id,
         pos,
         math.Quat.IDENTITY,
-        math.Vec3.ONE,
-        hex_srgb_to_linear(0x88u8, 0x9Eu8, 0xD4u8),
-        0.25,
-        0.38,
+        scale,
+        albedo,
+        metallic,
+        roughness,
         0.0,
     )
     scene.select_entity(id)

@@ -1611,9 +1611,68 @@ std::vector<size_t> g_sprite_order;
 
 std::vector<ParticleInstance> g_particles;
 std::vector<DebugLine3D> g_debug_lines;
+std::vector<DebugLine3D> g_frame_lines;
 std::vector<UiQuad2D> g_ui_quads;
 WorldStudioState g_world_ui = {};
 bool g_has_world_ui = false;
+
+enum class StudioWorkspace : int {
+    Scene = 0,
+    World = 1,
+    Code = 2,
+    Audio = 3,
+    Ship = 4,
+};
+
+struct StudioLayout {
+    float win_w = 1280.0f;
+    float win_h = 720.0f;
+    float header_h = 48.0f;
+    float bottom_h = 34.0f;
+    float left_w = 264.0f;
+    float right_w = 312.0f;
+    float vp_x = 264.0f;
+    float vp_y = 48.0f;
+    float vp_w = 704.0f;
+    float vp_h = 638.0f;
+};
+
+ImFont* g_font_ui = nullptr;
+ImFont* g_font_bold = nullptr;
+ImFont* g_font_title = nullptr;
+ImFont* g_font_mono = nullptr;
+
+StudioWorkspace g_workspace = StudioWorkspace::Scene;
+bool g_workspace_auto_synced = false;
+bool g_show_left_panel = true;
+bool g_show_right_panel = true;
+bool g_show_studio_grid = true;
+int g_bottom_tab = -1; // -1 = collapsed, 0 = Assets, 1 = Console, 2 = Timeline
+int g_ship_right_tab = 0; // 0 = Profiler, 1 = Multiplayer & Co-Dev
+char g_outliner_filter[64] = {};
+bool g_viewport_rmb_dragging = false;
+
+StudioLayout ComputeStudioLayout(int32_t win_w_i, int32_t win_h_i) {
+    StudioLayout l;
+    l.win_w = static_cast<float>(std::max<int32_t>(win_w_i, 320));
+    l.win_h = static_cast<float>(std::max<int32_t>(win_h_i, 240));
+    l.header_h = 48.0f;
+    l.bottom_h = (g_bottom_tab >= 0) ? 196.0f : 34.0f;
+    l.left_w = g_show_left_panel ? std::clamp(l.win_w * 0.19f, 244.0f, 290.0f) : 0.0f;
+    l.right_w = g_show_right_panel ? std::clamp(l.win_w * 0.22f, 286.0f, 336.0f) : 0.0f;
+    // Ensure center viewport stays usable on very narrow windows.
+    const float max_sides = std::max(0.0f, l.win_w - 220.0f);
+    if (l.left_w + l.right_w > max_sides && (l.left_w + l.right_w) > 0.0f) {
+        const float s = max_sides / (l.left_w + l.right_w);
+        l.left_w = std::floor(l.left_w * s);
+        l.right_w = std::floor(l.right_w * s);
+    }
+    l.vp_x = l.left_w;
+    l.vp_y = l.header_h;
+    l.vp_w = std::max(120.0f, l.win_w - l.left_w - l.right_w);
+    l.vp_h = std::max(120.0f, l.win_h - l.header_h - l.bottom_h);
+    return l;
+}
 
 struct PendingWorldUiEdits {
     bool dirty_world_mode = false;
@@ -2936,62 +2995,315 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+namespace StudioColors {
+const ImVec4 kCanvas     = ImVec4(0.051f, 0.059f, 0.078f, 1.00f); // #0D0F14
+const ImVec4 kPanel      = ImVec4(0.078f, 0.090f, 0.125f, 1.00f); // #141720
+const ImVec4 kCard       = ImVec4(0.098f, 0.114f, 0.157f, 1.00f); // #191D28
+const ImVec4 kInput      = ImVec4(0.118f, 0.141f, 0.196f, 1.00f); // #1E2432
+const ImVec4 kHover      = ImVec4(0.153f, 0.184f, 0.259f, 1.00f); // #272F42
+const ImVec4 kActive     = ImVec4(0.188f, 0.227f, 0.318f, 1.00f); // #303A51
+const ImVec4 kBorder     = ImVec4(0.145f, 0.173f, 0.239f, 1.00f); // #252C3D
+const ImVec4 kText       = ImVec4(0.933f, 0.949f, 0.973f, 1.00f); // #EEF2F8
+const ImVec4 kMuted      = ImVec4(0.545f, 0.584f, 0.667f, 1.00f); // #8B95AA
+const ImVec4 kCrimson    = ImVec4(0.878f, 0.243f, 0.322f, 1.00f); // #E03E52
+const ImVec4 kCrimsonHov = ImVec4(0.925f, 0.325f, 0.400f, 1.00f); // #EC5366
+const ImVec4 kCrimsonAct = ImVec4(0.788f, 0.188f, 0.263f, 1.00f); // #C93043
+const ImVec4 kEmerald    = ImVec4(0.133f, 0.773f, 0.545f, 1.00f); // #22C58B
+const ImVec4 kEmeraldHov = ImVec4(0.180f, 0.840f, 0.610f, 1.00f);
+const ImVec4 kSky        = ImVec4(0.231f, 0.620f, 1.000f, 1.00f); // #3B9EFF
+const ImVec4 kAmber      = ImVec4(0.961f, 0.651f, 0.137f, 1.00f); // #F5A623
+const ImVec4 kPurple     = ImVec4(0.698f, 0.533f, 0.980f, 1.00f); // #B288FA
+const ImVec4 kTeal       = ImVec4(0.180f, 0.820f, 0.760f, 1.00f);
+const ImVec4 kAxisX      = ImVec4(0.902f, 0.298f, 0.353f, 1.00f);
+const ImVec4 kAxisY      = ImVec4(0.220f, 0.800f, 0.460f, 1.00f);
+const ImVec4 kAxisZ      = ImVec4(0.260f, 0.580f, 0.980f, 1.00f);
+const ImVec4 kGlassBg    = ImVec4(0.067f, 0.078f, 0.110f, 0.84f);
+} // namespace StudioColors
+
+bool FileExistsWin32(const char* path) {
+    const DWORD attrs = GetFileAttributesA(path);
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u);
+}
+
+void LoadStudioFonts() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+
+    ImFontConfig cfg = {};
+    cfg.OversampleH = 3;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = true;
+
+    const char* ui_path = FileExistsWin32("C:\\Windows\\Fonts\\segoeui.ttf")
+        ? "C:\\Windows\\Fonts\\segoeui.ttf"
+        : (FileExistsWin32("C:\\Windows\\Fonts\\arial.ttf") ? "C:\\Windows\\Fonts\\arial.ttf" : nullptr);
+    const char* bold_path = FileExistsWin32("C:\\Windows\\Fonts\\segoeuib.ttf")
+        ? "C:\\Windows\\Fonts\\segoeuib.ttf"
+        : ui_path;
+    const char* mono_path = FileExistsWin32("C:\\Windows\\Fonts\\consola.ttf")
+        ? "C:\\Windows\\Fonts\\consola.ttf"
+        : ui_path;
+
+    if (ui_path) {
+        g_font_ui = io.Fonts->AddFontFromFileTTF(ui_path, 16.5f, &cfg);
+    }
+    if (!g_font_ui) {
+        g_font_ui = io.Fonts->AddFontDefault();
+    }
+    if (bold_path) {
+        g_font_bold = io.Fonts->AddFontFromFileTTF(bold_path, 16.5f, &cfg);
+        g_font_title = io.Fonts->AddFontFromFileTTF(bold_path, 20.0f, &cfg);
+    }
+    if (!g_font_bold) g_font_bold = g_font_ui;
+    if (!g_font_title) g_font_title = g_font_bold;
+
+    if (mono_path) {
+        g_font_mono = io.Fonts->AddFontFromFileTTF(mono_path, 14.5f, &cfg);
+    }
+    if (!g_font_mono) g_font_mono = g_font_ui;
+
+    io.FontDefault = g_font_ui;
+}
+
 void ApplyStudioTheme() {
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 5.0f;
-    style.ChildRounding = 4.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 3.0f;
-    style.TabRounding = 4.0f;
-    style.WindowBorderSize = 1.0f;
-    style.FrameBorderSize = 1.0f;
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = 6.0f;
+    style.FrameRounding = 6.0f;
+    style.GrabRounding = 6.0f;
+    style.PopupRounding = 8.0f;
+    style.ScrollbarRounding = 6.0f;
+    style.TabRounding = 6.0f;
+    style.WindowBorderSize = 0.0f;
+    style.ChildBorderSize = 1.0f;
+    style.FrameBorderSize = 0.0f;
+    style.PopupBorderSize = 1.0f;
+    style.FramePadding = ImVec2(10.0f, 6.0f);
+    style.ItemSpacing = ImVec2(8.0f, 7.0f);
+    style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+    style.WindowPadding = ImVec2(12.0f, 10.0f);
+    style.ScrollbarSize = 10.0f;
+    style.GrabMinSize = 10.0f;
 
     ImVec4* c = style.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.067f, 0.082f, 0.118f, 0.94f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.055f, 0.067f, 0.098f, 0.90f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.055f, 0.067f, 0.098f, 1.00f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.094f, 0.118f, 0.173f, 1.00f);
-    c[ImGuiCol_MenuBarBg] = ImVec4(0.067f, 0.082f, 0.118f, 1.00f);
-    c[ImGuiCol_Border] = ImVec4(0.165f, 0.208f, 0.286f, 0.85f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.102f, 0.125f, 0.180f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.149f, 0.184f, 0.259f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.133f, 0.165f, 0.235f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.200f, 0.255f, 0.365f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.267f, 0.353f, 0.510f, 1.00f);
-    c[ImGuiCol_Header] = ImVec4(0.165f, 0.220f, 0.333f, 0.90f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.235f, 0.314f, 0.467f, 0.95f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.302f, 0.408f, 0.600f, 1.00f);
-    c[ImGuiCol_Tab] = ImVec4(0.082f, 0.102f, 0.149f, 1.00f);
-    c[ImGuiCol_TabSelected] = ImVec4(0.165f, 0.220f, 0.333f, 1.00f);
+    c[ImGuiCol_Text]                 = StudioColors::kText;
+    c[ImGuiCol_TextDisabled]         = StudioColors::kMuted;
+    c[ImGuiCol_WindowBg]             = StudioColors::kPanel;
+    c[ImGuiCol_ChildBg]              = StudioColors::kCard;
+    c[ImGuiCol_PopupBg]              = ImVec4(0.090f, 0.106f, 0.145f, 0.98f);
+    c[ImGuiCol_Border]               = StudioColors::kBorder;
+    c[ImGuiCol_BorderShadow]         = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    c[ImGuiCol_FrameBg]              = StudioColors::kInput;
+    c[ImGuiCol_FrameBgHovered]       = StudioColors::kHover;
+    c[ImGuiCol_FrameBgActive]        = StudioColors::kActive;
+    c[ImGuiCol_TitleBg]              = StudioColors::kPanel;
+    c[ImGuiCol_TitleBgActive]        = StudioColors::kPanel;
+    c[ImGuiCol_MenuBarBg]            = StudioColors::kPanel;
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.067f, 0.078f, 0.110f, 0.60f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.220f, 0.255f, 0.340f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.290f, 0.335f, 0.440f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabActive]  = StudioColors::kCrimson;
+    c[ImGuiCol_CheckMark]            = StudioColors::kCrimson;
+    c[ImGuiCol_SliderGrab]           = StudioColors::kCrimson;
+    c[ImGuiCol_SliderGrabActive]     = StudioColors::kCrimsonHov;
+    c[ImGuiCol_Button]               = StudioColors::kInput;
+    c[ImGuiCol_ButtonHovered]        = StudioColors::kHover;
+    c[ImGuiCol_ButtonActive]         = StudioColors::kActive;
+    c[ImGuiCol_Header]               = ImVec4(0.231f, 0.620f, 1.000f, 0.22f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.231f, 0.620f, 1.000f, 0.32f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.231f, 0.620f, 1.000f, 0.42f);
+    c[ImGuiCol_Separator]            = StudioColors::kBorder;
+    c[ImGuiCol_Tab]                  = StudioColors::kCard;
+    c[ImGuiCol_TabHovered]           = StudioColors::kHover;
+    c[ImGuiCol_TabSelected]          = StudioColors::kActive;
+    c[ImGuiCol_PlotHistogram]        = StudioColors::kCrimson;
+    c[ImGuiCol_PlotHistogramHovered] = StudioColors::kCrimsonHov;
+}
+
+bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
+    if (!needle || needle[0] == '\0') return true;
+    if (!haystack || haystack[0] == '\0') return false;
+    auto to_low = [](char ch) -> char {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    };
+    for (size_t i = 0u; haystack[i] != '\0'; ++i) {
+        size_t j = 0u;
+        while (needle[j] != '\0' && haystack[i + j] != '\0' &&
+               to_low(haystack[i + j]) == to_low(needle[j])) {
+            ++j;
+        }
+        if (needle[j] == '\0') return true;
+    }
+    return false;
 }
 
 const char* AssetKindBadge(uint8_t kind, ImVec4& out_col) {
     switch (kind) {
-        case 0u: out_col = ImVec4(0.35f, 0.72f, 0.98f, 1.0f); return "SCN";
-        case 1u: out_col = ImVec4(0.92f, 0.68f, 0.26f, 1.0f); return "MSH";
-        case 2u: out_col = ImVec4(0.28f, 0.84f, 0.58f, 1.0f); return "TEX";
-        case 3u: out_col = ImVec4(0.76f, 0.52f, 0.98f, 1.0f); return "SHD";
-        case 4u: out_col = ImVec4(0.94f, 0.44f, 0.52f, 1.0f); return "SCR";
-        case 5u: out_col = ImVec4(0.36f, 0.86f, 0.86f, 1.0f); return "AUD";
-        default: out_col = ImVec4(0.62f, 0.67f, 0.76f, 1.0f); return "DAT";
+        case 0u: out_col = StudioColors::kSky; return "SCN";
+        case 1u: out_col = StudioColors::kAmber; return "MSH";
+        case 2u: out_col = StudioColors::kEmerald; return "TEX";
+        case 3u: out_col = StudioColors::kPurple; return "SHD";
+        case 4u: out_col = StudioColors::kCrimson; return "SCR";
+        case 5u: out_col = StudioColors::kTeal; return "AUD";
+        default: out_col = StudioColors::kMuted; return "DAT";
     }
 }
 
-void DrawGameUiQuadsImGui() {
+void BeginCard(const char* id, const char* title, const ImVec4& dot_col) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, StudioColors::kCard);
+    ImGui::PushStyleColor(ImGuiCol_Border, StudioColors::kBorder);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+    ImGui::BeginChild(id, ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                      ImGuiWindowFlags_NoScrollbar);
+    if (title && title[0] != '\0') {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float dot_r = 3.5f;
+        const float font_h = ImGui::GetTextLineHeight();
+        dl->AddCircleFilled(ImVec2(p.x + dot_r, p.y + font_h * 0.5f),
+                            dot_r, ImGui::ColorConvertFloat4ToU32(dot_col));
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 13.0f);
+        if (g_font_bold) ImGui::PushFont(g_font_bold);
+        ImGui::TextColored(StudioColors::kMuted, "%s", title);
+        if (g_font_bold) ImGui::PopFont();
+        ImGui::Spacing();
+    }
+}
+
+void EndCard() {
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+    ImGui::Spacing();
+}
+
+void DrawStatusPill(const char* label, const ImVec4& text_col, const ImVec4& bg_col) {
+    if (!label || label[0] == '\0') return;
+    const ImVec2 ts = ImGui::CalcTextSize(label);
+    const float pad_x = 8.0f;
+    const float pad_y = 2.0f;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 sz(ts.x + pad_x * 2.0f, ts.y + pad_y * 2.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y),
+                      ImGui::ColorConvertFloat4ToU32(bg_col), sz.y * 0.5f);
+    dl->AddText(ImVec2(p0.x + pad_x, p0.y + pad_y),
+                ImGui::ColorConvertFloat4ToU32(text_col), label);
+    ImGui::Dummy(sz);
+}
+
+bool AccentButton(const char* label, const ImVec4& base, const ImVec4& hov, const ImVec4& act,
+                  const ImVec2& size = ImVec2(0.0f, 0.0f)) {
+    ImGui::PushStyleColor(ImGuiCol_Button, base);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hov);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, act);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    const bool clicked = ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+    return clicked;
+}
+
+bool DrawAxisDragFloat(const char* id, const char* axis_lbl, const ImVec4& axis_col,
+                       float* val, float speed, float min_v, float max_v) {
+    ImGui::PushID(id);
+    const float h = ImGui::GetFrameHeight();
+    const float cap_w = 20.0f;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, ImVec2(p0.x + cap_w, p0.y + h),
+                      ImGui::ColorConvertFloat4ToU32(axis_col),
+                      5.0f, ImDrawFlags_RoundCornersLeft);
+    const ImVec2 ts = ImGui::CalcTextSize(axis_lbl);
+    dl->AddText(ImVec2(p0.x + (cap_w - ts.x) * 0.5f, p0.y + (h - ts.y) * 0.5f),
+                IM_COL32(255, 255, 255, 255), axis_lbl);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + cap_w, p0.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
+    ImGui::SetNextItemWidth(std::max(44.0f, ImGui::GetContentRegionAvail().x));
+    const bool changed = ImGui::DragFloat("##v", val, speed, min_v, max_v, "%.2f");
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    return changed;
+}
+
+bool DrawAxisTriplet(const char* row_id, const char* label, float xyz[3],
+                     float speed, float min_v, float max_v) {
+    ImGui::TextColored(StudioColors::kMuted, "%s", label);
+    const float gap = 5.0f;
+    const float col_w = std::max(64.0f, (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f);
+    bool changed = false;
+    ImGui::PushID(row_id);
+    ImGui::BeginGroup();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+
+    ImGui::SetCursorScreenPos(start);
+    ImGui::BeginChild("ax", ImVec2(col_w, ImGui::GetFrameHeight()), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    changed |= DrawAxisDragFloat("x", "X", StudioColors::kAxisX, &xyz[0], speed, min_v, max_v);
+    ImGui::EndChild();
+
+    ImGui::SetCursorScreenPos(ImVec2(start.x + col_w + gap, start.y));
+    ImGui::BeginChild("ay", ImVec2(col_w, ImGui::GetFrameHeight()), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    changed |= DrawAxisDragFloat("y", "Y", StudioColors::kAxisY, &xyz[1], speed, min_v, max_v);
+    ImGui::EndChild();
+
+    ImGui::SetCursorScreenPos(ImVec2(start.x + (col_w + gap) * 2.0f, start.y));
+    ImGui::BeginChild("az", ImVec2(col_w, ImGui::GetFrameHeight()), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    changed |= DrawAxisDragFloat("z", "Z", StudioColors::kAxisZ, &xyz[2], speed, min_v, max_v);
+    ImGui::EndChild();
+
+    ImGui::EndGroup();
+    ImGui::PopID();
+    return changed;
+}
+
+void BuildStudioFrameLines(bool is_2d) {
+    g_frame_lines.clear();
+    if (!is_2d && g_show_studio_grid && (!g_has_world_ui || g_world_ui.world_mode == 0u)) {
+        constexpr int kHalfExtent = 20;
+        constexpr float kExtent = static_cast<float>(kHalfExtent);
+        constexpr float kGridY = 0.002f;
+        for (int i = -kHalfExtent; i <= kHalfExtent; ++i) {
+            const float f = static_cast<float>(i);
+            const bool is_origin = (i == 0);
+            const bool is_major = (i % 5 == 0);
+            if (is_origin) {
+                g_frame_lines.push_back(DebugLine3D{ -kExtent, kGridY, 0.0f, 1.0f, kExtent, kGridY, 0.0f, 1u, 0.85f, 0.27f, 0.33f, 0.90f });
+                g_frame_lines.push_back(DebugLine3D{ 0.0f, kGridY, -kExtent, 1.0f, 0.0f, kGridY, kExtent, 1u, 0.26f, 0.56f, 0.95f, 0.90f });
+            } else {
+                const float r = is_major ? 0.30f : 0.17f;
+                const float g = is_major ? 0.34f : 0.20f;
+                const float b = is_major ? 0.43f : 0.27f;
+                const float a = is_major ? 0.72f : 0.45f;
+                g_frame_lines.push_back(DebugLine3D{ -kExtent, kGridY, f, 1.0f, kExtent, kGridY, f, 0u, r, g, b, a });
+                g_frame_lines.push_back(DebugLine3D{ f, kGridY, -kExtent, 1.0f, f, kGridY, kExtent, 0u, r, g, b, a });
+            }
+        }
+    }
+    const size_t avail = (g_frame_lines.size() < kMaxDebugLines) ? (kMaxDebugLines - g_frame_lines.size()) : 0u;
+    const size_t copy_n = std::min(g_debug_lines.size(), avail);
+    for (size_t i = 0u; i < copy_n; ++i) {
+        g_frame_lines.push_back(g_debug_lines[i]);
+    }
+}
+
+void DrawGameUiQuadsImGui(const StudioLayout& lay) {
     if (g_ui_quads.empty()) return;
     if (g_has_world_ui && g_world_ui.show_game_ui == 0u) return;
 
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
     if (!bg) return;
 
+    bg->PushClipRect(ImVec2(lay.vp_x, lay.vp_y), ImVec2(lay.vp_x + lay.vp_w, lay.vp_y + lay.vp_h), true);
     for (const UiQuad2D& q : g_ui_quads) {
         if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.w) || !std::isfinite(q.h) ||
             q.w <= 0.0f || q.h <= 0.0f || q.a <= 0.002f) {
             continue;
         }
-        const ImVec2 p0(q.x, q.y);
-        const ImVec2 p1(q.x + q.w, q.y + q.h);
+        const float qx = lay.vp_x + q.x;
+        const float qy = lay.vp_y + q.y;
+        const ImVec2 p0(qx, qy);
+        const ImVec2 p1(qx + q.w, qy + q.h);
         const ImU32 fill_col = ImGui::ColorConvertFloat4ToU32(
             ImVec4(std::clamp(q.r, 0.0f, 1.0f),
                    std::clamp(q.g, 0.0f, 1.0f),
@@ -3007,36 +3319,1575 @@ void DrawGameUiQuadsImGui() {
         CopyBoundedString(lbl, sizeof(lbl), q.label, sizeof(q.label));
 
         if (q.kind == 0u) {
-            bg->AddRectFilled(p0, p1, fill_col, 3.0f);
+            bg->AddRectFilled(p0, p1, fill_col, 4.0f);
             if (bpx >= 0.5f) {
-                bg->AddRect(p0, p1, border_col, 3.0f, 0, bpx);
+                bg->AddRect(p0, p1, border_col, 4.0f, 0, bpx);
             }
             if (lbl[0] != '\0') {
-                bg->AddText(ImVec2(q.x + 8.0f, q.y + 5.0f), IM_COL32(224, 234, 248, 255), lbl);
+                bg->AddText(ImVec2(qx + 8.0f, qy + 5.0f), IM_COL32(224, 234, 248, 255), lbl);
             }
         } else if (q.kind == 1u) {
             bg->AddRectFilled(p0, p1, IM_COL32(18, 24, 36, 210), 2.0f);
             bg->AddRectFilled(p0, p1, fill_col, 2.0f);
             if (q.h >= 6.0f) {
-                bg->AddRectFilled(p0, ImVec2(p1.x, q.y + 2.0f), IM_COL32(255, 255, 255, 48), 1.0f);
+                bg->AddRectFilled(p0, ImVec2(p1.x, qy + 2.0f), IM_COL32(255, 255, 255, 48), 1.0f);
             }
             if (lbl[0] != '\0') {
-                const float ty = q.y + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
-                bg->AddText(ImVec2(q.x + 6.0f, ty), IM_COL32(244, 248, 255, 255), lbl);
+                const float ty = qy + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
+                bg->AddText(ImVec2(qx + 6.0f, ty), IM_COL32(244, 248, 255, 255), lbl);
             }
         } else if (q.kind == 2u) {
             bg->AddRectFilled(p0, p1, fill_col, 4.0f);
             bg->AddRect(p0, p1, border_col, 4.0f, 0, std::max(bpx, 1.0f));
             if (lbl[0] != '\0') {
-                const float ty = q.y + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
-                bg->AddText(ImVec2(q.x + 9.0f, ty + 1.0f), IM_COL32(10, 14, 22, 190), lbl);
-                bg->AddText(ImVec2(q.x + 8.0f, ty), IM_COL32(236, 244, 255, 255), lbl);
+                const float ty = qy + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
+                bg->AddText(ImVec2(qx + 9.0f, ty + 1.0f), IM_COL32(10, 14, 22, 190), lbl);
+                bg->AddText(ImVec2(qx + 8.0f, ty), IM_COL32(236, 244, 255, 255), lbl);
             }
         } else if (q.kind == 3u && lbl[0] != '\0') {
-            const float ty = q.y + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
-            bg->AddText(ImVec2(q.x + 1.0f, ty + 1.0f), IM_COL32(10, 14, 22, 200), lbl);
-            bg->AddText(ImVec2(q.x, ty), fill_col, lbl);
+            const float ty = qy + std::max(0.0f, (q.h - ImGui::GetFontSize()) * 0.5f);
+            bg->AddText(ImVec2(qx + 1.0f, ty + 1.0f), IM_COL32(10, 14, 22, 200), lbl);
+            bg->AddText(ImVec2(qx, ty), fill_col, lbl);
         }
+    }
+    bg->PopClipRect();
+}
+
+const char* ActiveProjectDisplayName(char out_buf[33]) {
+    out_buf[0] = '\0';
+    if (g_has_hub_sdk_ui) {
+        CopyBoundedString(out_buf, 33u, g_hub_sdk_ui.active_project_name, sizeof(g_hub_sdk_ui.active_project_name));
+    }
+    if (out_buf[0] == '\0') {
+        std::snprintf(out_buf, 33u, "Untitled Project");
+    }
+    return out_buf;
+}
+
+void OpenHubModal(uint8_t tab) {
+    g_hub_sdk_ui.show_hub_modal = 1u;
+    g_hub_sdk_ui.hub_tab = tab;
+    g_m7_ui_pending.dirty_show_hub_modal = true;
+    g_m7_ui_pending.show_hub_modal = 1u;
+    g_m7_ui_pending.dirty_hub_tab = true;
+    g_m7_ui_pending.hub_tab = tab;
+}
+
+void RequestLaunchKit(uint8_t selected_idx, uint8_t kit_wire_id) {
+    g_hub_sdk_ui.selected_kit = selected_idx;
+    g_m7_ui_pending.dirty_selected_kit = true;
+    g_m7_ui_pending.selected_kit = selected_idx;
+    g_m7_ui_pending.act_launch_kit = kit_wire_id;
+    g_hub_sdk_ui.show_hub_modal = 0u;
+    g_m7_ui_pending.dirty_show_hub_modal = true;
+    g_m7_ui_pending.show_hub_modal = 0u;
+    g_workspace = StudioWorkspace::Scene;
+}
+
+constexpr ImGuiWindowFlags kShellFlags =
+    ImGuiWindowFlags_NoTitleBar |
+    ImGuiWindowFlags_NoResize |
+    ImGuiWindowFlags_NoMove |
+    ImGuiWindowFlags_NoCollapse |
+    ImGuiWindowFlags_NoSavedSettings |
+    ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+void DrawHeaderBar(const StudioLayout& lay, EditorUiState* ui) {
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(lay.win_w, lay.header_h), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kPanel);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 0.0f));
+
+    if (ImGui::Begin("##BloodHeader", nullptr, kShellFlags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float cy = lay.header_h * 0.5f;
+
+        // Bottom hairline border.
+        dl->AddLine(ImVec2(0.0f, lay.header_h - 1.0f), ImVec2(lay.win_w, lay.header_h - 1.0f),
+                    ImGui::ColorConvertFloat4ToU32(StudioColors::kBorder), 1.0f);
+
+        // Brand emblem: crimson rounded square with "B".
+        const ImVec2 logo_p0(14.0f, cy - 13.0f);
+        const ImVec2 logo_p1(40.0f, cy + 13.0f);
+        dl->AddRectFilled(logo_p0, logo_p1, ImGui::ColorConvertFloat4ToU32(StudioColors::kCrimson), 6.0f);
+        if (g_font_bold) ImGui::PushFont(g_font_bold);
+        const ImVec2 bsz = ImGui::CalcTextSize("B");
+        dl->AddText(ImVec2(logo_p0.x + (26.0f - bsz.x) * 0.5f, logo_p0.y + (26.0f - bsz.y) * 0.5f),
+                    IM_COL32(255, 255, 255, 255), "B");
+        if (g_font_bold) ImGui::PopFont();
+
+        ImGui::SetCursorPos(ImVec2(48.0f, (lay.header_h - ImGui::GetFrameHeight()) * 0.5f));
+        if (g_font_bold) ImGui::PushFont(g_font_bold);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0, 0, 0, 0));
+        ImGui::Button("BLOOD STUDIO");
+        ImGui::PopStyleColor(3);
+        if (g_font_bold) ImGui::PopFont();
+
+        ImGui::SameLine();
+        if (ImGui::Button("File")) {
+            ImGui::OpenPopup("StudioFileMenu");
+        }
+        if (ImGui::BeginPopup("StudioFileMenu")) {
+            if (ImGui::MenuItem("New Blank Project")) {
+                RequestLaunchKit(4u, 5u);
+            }
+            if (ImGui::MenuItem("Browse Templates / Hub...")) {
+                OpenHubModal(1u);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Save Scene", nullptr, false, ui->is_playing == 0u)) {
+                ui->act_save = 1u;
+            }
+            if (ImGui::MenuItem("Load Scene", nullptr, false, ui->is_playing == 0u)) {
+                ui->act_load = 1u;
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Export Game (.bpak)...")) {
+                g_workspace = StudioWorkspace::Ship;
+            }
+            if (ImGui::MenuItem("Quick Start Guide", "F1")) {
+                g_net_ui.show_quick_guide = 1u;
+                g_m6_ui_pending.dirty_show_quick_guide = true;
+                g_m6_ui_pending.show_quick_guide = 1u;
+            }
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine();
+        char proj_buf[33];
+        ActiveProjectDisplayName(proj_buf);
+        char pill_lbl[44];
+        std::snprintf(pill_lbl, sizeof(pill_lbl), "%s##proj_pill", proj_buf);
+        ImGui::PushStyleColor(ImGuiCol_Button, StudioColors::kCard);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, StudioColors::kHover);
+        ImGui::PushStyleColor(ImGuiCol_Text, StudioColors::kMuted);
+        if (ImGui::Button(pill_lbl)) {
+            OpenHubModal(0u);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Open Projects & Templates Hub");
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(ui->can_undo == 0u || ui->is_playing != 0u);
+        if (ImGui::Button("Undo")) ui->act_undo = 1u;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(ui->can_redo == 0u || ui->is_playing != 0u);
+        if (ImGui::Button("Redo")) ui->act_redo = 1u;
+        ImGui::EndDisabled();
+
+        // Centered 5 workspace tabs.
+        const char* kTabNames[5] = { "Scene", "World", "Code", "Audio", "Ship" };
+        const float tab_w = 70.0f;
+        const float tabs_total_w = tab_w * 5.0f + 4.0f * 4.0f;
+        const float min_tabs_x = ImGui::GetItemRectMax().x + 14.0f;
+        const float ideal_tabs_x = (lay.win_w - tabs_total_w) * 0.5f;
+        const float tabs_x = std::max(min_tabs_x, ideal_tabs_x);
+        const float btn_y = (lay.header_h - ImGui::GetFrameHeight()) * 0.5f;
+
+        if (tabs_x + tabs_total_w < lay.win_w - 230.0f) {
+            ImGui::SetCursorPos(ImVec2(tabs_x, btn_y));
+            for (int ti = 0; ti < 5; ++ti) {
+                if (ti > 0) ImGui::SameLine(0.0f, 4.0f);
+                const bool active = (static_cast<int>(g_workspace) == ti);
+                if (active && g_font_bold) ImGui::PushFont(g_font_bold);
+                ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.129f, 0.149f, 0.208f, 1.0f) : ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, StudioColors::kCard);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, StudioColors::kInput);
+                ImGui::PushStyleColor(ImGuiCol_Text, active ? StudioColors::kText : StudioColors::kMuted);
+                if (ImGui::Button(kTabNames[ti], ImVec2(tab_w, ImGui::GetFrameHeight()))) {
+                    g_workspace = static_cast<StudioWorkspace>(ti);
+                }
+                if (active) {
+                    const ImVec2 r0 = ImGui::GetItemRectMin();
+                    const ImVec2 r1 = ImGui::GetItemRectMax();
+                    dl->AddRectFilled(ImVec2(r0.x + 10.0f, lay.header_h - 3.0f),
+                                      ImVec2(r1.x - 10.0f, lay.header_h),
+                                      ImGui::ColorConvertFloat4ToU32(StudioColors::kCrimson), 2.0f);
+                }
+                ImGui::PopStyleColor(4);
+                if (active && g_font_bold) ImGui::PopFont();
+            }
+        }
+
+        // Right cluster: Play/Stop, Help (F1), panel toggles.
+        float right_w = 186.0f;
+        if (ui->is_playing != 0u) right_w = 278.0f;
+        ImGui::SetCursorPos(ImVec2(std::max(14.0f, lay.win_w - right_w), btn_y));
+
+        if (ui->is_playing != 0u) {
+            if (AccentButton("Stop", StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct, ImVec2(62.0f, 0.0f))) {
+                ui->act_toggle_play = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(ui->is_paused != 0u ? "Resume" : "Pause", ImVec2(62.0f, 0.0f))) {
+                ui->act_toggle_pause = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Step", ImVec2(48.0f, 0.0f))) {
+                ui->act_step_frame = 1u;
+            }
+        } else {
+            if (AccentButton("Play", StudioColors::kEmerald, StudioColors::kEmeraldHov, StudioColors::kEmerald, ImVec2(76.0f, 0.0f))) {
+                ui->act_toggle_play = 1u;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("?")) {
+            const uint8_t next = (g_net_ui.show_quick_guide == 0u) ? 1u : 0u;
+            g_net_ui.show_quick_guide = next;
+            g_m6_ui_pending.dirty_show_quick_guide = true;
+            g_m6_ui_pending.show_quick_guide = next;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Quick Start Guide (F1)");
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, g_show_left_panel ? StudioColors::kHover : StudioColors::kCard);
+        if (ImGui::Button("L")) g_show_left_panel = !g_show_left_panel;
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle Left Panel");
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, g_show_right_panel ? StudioColors::kHover : StudioColors::kCard);
+        if (ImGui::Button("R")) g_show_right_panel = !g_show_right_panel;
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle Right Panel");
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+}
+
+void DrawAddObjectMenuItems(EditorUiState* ui) {
+    if (ImGui::MenuItem("Cube"))          ui->act_spawn_mesh = 1u;
+    if (ImGui::MenuItem("Sphere"))        ui->act_spawn_mesh = 2u;
+    if (ImGui::MenuItem("Floor / Plane")) ui->act_spawn_mesh = 3u;
+    if (ImGui::MenuItem("Cylinder"))      ui->act_spawn_mesh = 4u;
+    if (ImGui::MenuItem("Capsule"))       ui->act_spawn_mesh = 5u;
+    if (ImGui::MenuItem("Torus"))         ui->act_spawn_mesh = 6u;
+}
+
+void DrawSceneLeft(const HierarchyItem* hierarchy, size_t hier_count, EditorUiState* ui) {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Scene Outliner");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::SameLine();
+    const float cnt_w = 56.0f;
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - cnt_w - 14.0f));
+    ImGui::TextColored(StudioColors::kMuted, "%u obj", ui->entity_count);
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(ui->is_playing != 0u);
+    if (AccentButton("+ Add Object", StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct,
+                     ImVec2(-1.0f, 0.0f))) {
+        ImGui::OpenPopup("StudioAddObjectPopup");
+    }
+    if (ImGui::BeginPopup("StudioAddObjectPopup")) {
+        DrawAddObjectMenuItems(ui);
+        ImGui::EndPopup();
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##out_filter", "Filter objects...", g_outliner_filter, sizeof(g_outliner_filter));
+
+    ImGui::Spacing();
+    const float reserve_h = (ui->mode_2d != 0u) ? 186.0f : 44.0f;
+    ImGui::BeginChild("##outliner_list", ImVec2(0.0f, -reserve_h), ImGuiChildFlags_None);
+    if (hierarchy && hier_count > 0u) {
+        size_t shown = 0u;
+        for (size_t i = 0u; i < hier_count; ++i) {
+            const HierarchyItem& item = hierarchy[i];
+            char name_buf[33];
+            CopyBoundedString(name_buf, sizeof(name_buf), item.name, sizeof(item.name));
+            if (name_buf[0] == '\0') {
+                std::snprintf(name_buf, sizeof(name_buf), "Object_%u", item.entity_id);
+            }
+            if (!ContainsCaseInsensitive(name_buf, g_outliner_filter)) continue;
+            ++shown;
+
+            const float indent = static_cast<float>(item.depth) * 14.0f;
+            if (indent > 0.0f) ImGui::Indent(indent);
+            ImGui::PushID(static_cast<int>(item.entity_id));
+            const bool is_sel = (item.entity_id == ui->selected_entity_id);
+            if (ImGui::Selectable(name_buf, is_sel, ImGuiSelectableFlags_None, ImVec2(0.0f, 24.0f))) {
+                ui->selected_entity_id = item.entity_id;
+            }
+            for (const CollaboratorBadge& badge : g_collab_badges) {
+                if (badge.active != 0u &&
+                    badge.locked_entity_id != 0u &&
+                    badge.locked_entity_id != kNoEntityId &&
+                    badge.locked_entity_id == item.entity_id) {
+                    char badge_name[25];
+                    CopyBoundedString(badge_name, sizeof(badge_name), badge.name, sizeof(badge.name));
+                    if (badge_name[0] == '\0') {
+                        std::snprintf(badge_name, sizeof(badge_name), "Peer%u", badge.peer_id);
+                    }
+                    const float br = std::isfinite(badge.color_r) ? std::clamp(badge.color_r, 0.0f, 1.0f) : 0.4f;
+                    const float bg = std::isfinite(badge.color_g) ? std::clamp(badge.color_g, 0.0f, 1.0f) : 0.8f;
+                    const float bb = std::isfinite(badge.color_b) ? std::clamp(badge.color_b, 0.0f, 1.0f) : 1.0f;
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(br, bg, bb, 1.0f), "[%s]", badge_name);
+                }
+            }
+            ImGui::PopID();
+            if (indent > 0.0f) ImGui::Unindent(indent);
+        }
+        if (shown == 0u) {
+            ImGui::TextColored(StudioColors::kMuted, "No matching objects.");
+        }
+    } else {
+        BeginCard("empty_card", "EMPTY SCENE", StudioColors::kSky);
+        ImGui::TextWrapped("Start building with one click:");
+        ImGui::Spacing();
+        ImGui::BeginDisabled(ui->is_playing != 0u);
+        const float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+        if (ImGui::Button("+ Floor", ImVec2(bw, 0.0f))) ui->act_spawn_mesh = 3u;
+        ImGui::SameLine();
+        if (ImGui::Button("+ Cube", ImVec2(bw, 0.0f))) ui->act_spawn_mesh = 1u;
+        if (ImGui::Button("+ Sphere", ImVec2(bw, 0.0f))) ui->act_spawn_mesh = 2u;
+        ImGui::SameLine();
+        if (ImGui::Button("+ Cylinder", ImVec2(bw, 0.0f))) ui->act_spawn_mesh = 4u;
+        if (ImGui::Button("+ Capsule", ImVec2(bw, 0.0f))) ui->act_spawn_mesh = 5u;
+        ImGui::SameLine();
+        if (ImGui::Button("+ Torus", ImVec2(bw, 0.0f))) ui->act_spawn_mesh = 6u;
+        ImGui::EndDisabled();
+        EndCard();
+    }
+    ImGui::EndChild();
+
+    // Quick entity action row at bottom of Outliner.
+    ImGui::BeginDisabled(ui->is_playing != 0u || ui->selected_entity_id == kNoEntityId);
+    const float act_w = (ImGui::GetContentRegionAvail().x - 16.0f) / 3.0f;
+    if (ImGui::Button("Dup", ImVec2(act_w, 0.0f))) ui->act_duplicate = 1u;
+    ImGui::SameLine();
+    if (ImGui::Button("Del", ImVec2(act_w, 0.0f))) ui->act_delete = 1u;
+    ImGui::SameLine();
+    if (ImGui::Button("Root", ImVec2(act_w, 0.0f))) ui->act_reparent_root = 1u;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Unparent to scene root");
+    ImGui::EndDisabled();
+
+    // Show 2D Tilemap Brush controls seamlessly whenever 2D mode is enabled.
+    if (ui->mode_2d != 0u) {
+        ImGui::Spacing();
+        BeginCard("tilemap_card", "2D TILEMAP BRUSH", StudioColors::kTeal);
+        static const char* kBrushes[] = { "Erase (0)", "Turf Block", "Stone", "Brick", "Platform" };
+        int brush = std::clamp(static_cast<int>(ui->tilemap_brush), 0, 4);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##tile_brush", &brush, kBrushes, 5)) {
+            ui->tilemap_brush = static_cast<uint8_t>(brush);
+        }
+        ImGui::TextColored(StudioColors::kMuted, "Sprites: %u  |  Auto-tile 4-bit", ui->active_sprite_count);
+        EndCard();
+    }
+}
+
+void DrawWorldLeft() {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Terrain & World");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("terrain_card", "OPEN WORLD & SCULPT", StudioColors::kEmerald);
+    if (g_has_world_ui) {
+        bool wmode = (g_world_ui.world_mode != 0u);
+        if (ImGui::Checkbox("Open-World Valley Mode", &wmode)) {
+            g_world_ui.world_mode = wmode ? 1u : 0u;
+            g_world_ui_pending.dirty_world_mode = true;
+            g_world_ui_pending.world_mode = g_world_ui.world_mode;
+        }
+        ImGui::Separator();
+        static const char* kTerrainBrushes[] = { "Raise", "Lower", "Smooth", "Flatten", "Splat" };
+        int tbrush = std::clamp(static_cast<int>(g_world_ui.brush_mode), 0, 4);
+        ImGui::TextColored(StudioColors::kMuted, "Sculpt Brush");
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##tbrush", &tbrush, kTerrainBrushes, 5)) {
+            g_world_ui.brush_mode = static_cast<uint8_t>(tbrush);
+            g_world_ui_pending.dirty_brush_mode = true;
+            g_world_ui_pending.brush_mode = g_world_ui.brush_mode;
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderFloat("##brad", &g_world_ui.brush_radius, 0.5f, 12.0f, "Radius: %.1f m")) {
+            g_world_ui_pending.dirty_brush_radius = true;
+            g_world_ui_pending.brush_radius = g_world_ui.brush_radius;
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderFloat("##wind", &g_world_ui.wind_strength, 0.0f, 3.0f, "Wind: %.2f")) {
+            g_world_ui_pending.dirty_wind_strength = true;
+            g_world_ui_pending.wind_strength = g_world_ui.wind_strength;
+        }
+        if (AccentButton("Run Hydraulic Erosion", StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct,
+                         ImVec2(-1.0f, 0.0f))) {
+            g_world_ui.act_erode = 1u;
+            g_world_ui_pending.act_erode = 1u;
+        }
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(StudioColors::kMuted, "Terrain: %ux%u (%u iters)",
+                           g_world_ui.terrain_res, g_world_ui.terrain_res, g_world_ui.erosion_iters);
+        ImGui::TextColored(StudioColors::kMuted, "Voxels: %u tris | Foliage: %u",
+                           g_world_ui.voxel_tris, g_world_ui.foliage_count);
+        ImGui::TextColored(StudioColors::kMuted, "Cells: %u/%u | Spline: %u pts",
+                           g_world_ui.loaded_cells, g_world_ui.total_cells, g_world_ui.spline_points);
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "World telemetry unavailable.");
+    }
+    EndCard();
+}
+
+void DrawCodeLeft(ScriptStudioState* script_ui) {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Scripting & Logic");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("bp_card", "BLUEPRINTS VM", StudioColors::kSky);
+    if (script_ui) {
+        ImGui::Text("Nodes: %u  |  Ops: %u", script_ui->bp_node_count, script_ui->bp_op_count);
+        const uint32_t budget = std::max(script_ui->bp_step_budget, 1u);
+        const float step_frac = std::clamp(
+            static_cast<float>(script_ui->bp_last_steps) / static_cast<float>(budget), 0.0f, 1.0f);
+        ImGui::TextColored(StudioColors::kMuted, "Steps: %u / %u", script_ui->bp_last_steps, script_ui->bp_step_budget);
+        ImGui::ProgressBar(step_frac, ImVec2(-1.0f, 8.0f), "");
+        if (ImGui::Button("Run Blueprint Tick", ImVec2(-1.0f, 0.0f))) {
+            script_ui->act_bp_run = 1u;
+        }
+        bool hud = (script_ui->hud_overlay_mode != 0u);
+        if (ImGui::Checkbox("Studio HUD Overlay", &hud)) {
+            script_ui->hud_overlay_mode = hud
+                ? ((g_has_world_ui && g_world_ui.world_mode != 0u) ? 2u : 1u)
+                : 0u;
+        }
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+
+    BeginCard("lua_card", "LUA 5.1 SCRIPTS", StudioColors::kPurple);
+    if (script_ui) {
+        ImGui::Text("Scripts: %u  |  Reloads: %u", script_ui->lua_script_count, script_ui->lua_reload_count);
+        const bool clean = (script_ui->lua_error_count == 0u);
+        ImGui::TextColored(clean ? StudioColors::kEmerald : StudioColors::kCrimson,
+                           "Calls: %u  |  Errors: %u", script_ui->lua_last_steps, script_ui->lua_error_count);
+        if (ImGui::Button("Reload Lua", ImVec2(-1.0f, 0.0f))) {
+            script_ui->act_lua_reload = 1u;
+        }
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+
+    BeginCard("plug_card", "PLUGINS & PHYSICS", StudioColors::kAmber);
+    if (script_ui) {
+        const bool loaded = (script_ui->plugin_loaded != 0u);
+        ImGui::TextColored(loaded ? StudioColors::kEmerald : StudioColors::kMuted,
+                           "%s (ABI v%u)", loaded ? "Loaded" : "Unloaded", script_ui->plugin_abi_version);
+        ImGui::TextColored(StudioColors::kMuted, "Reloads: %u  |  Snap: %u B",
+                           script_ui->plugin_reload_count, script_ui->plugin_snapshot_bytes);
+        if (ImGui::Button("Reload Plugin", ImVec2(-1.0f, 0.0f))) {
+            script_ui->act_plugin_reload = 1u;
+        }
+        ImGui::Separator();
+        ImGui::TextColored(StudioColors::kMuted, "3D Bodies: %u | Contacts: %u",
+                           script_ui->physics_body_count, script_ui->physics_contact_count);
+        ImGui::TextColored(StudioColors::kMuted, "2D Bodies: %u", script_ui->physics_2d_body_count);
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+}
+
+void DrawAudioLeft(AudioMixerState* audio_ui) {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Audio Mixer");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("aud_top", "ENVIRONMENT & METERS", StudioColors::kTeal);
+    if (audio_ui) {
+        static const char* kDspPresets[] = { "Studio Flat", "Cathedral Hall", "Radio Lo-Fi", "Underwater Muffled" };
+        int dsp_idx = std::clamp(static_cast<int>(audio_ui->dsp_preset), 0, 3);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##dsp_preset", &dsp_idx, kDspPresets, 4)) {
+            audio_ui->dsp_preset = static_cast<uint8_t>(dsp_idx);
+        }
+        if (AccentButton("Trigger Test SFX", StudioColors::kSky, StudioColors::kSky, StudioColors::kSky,
+                         ImVec2(-1.0f, 0.0f))) {
+            audio_ui->act_trigger_sfx = 1u;
+        }
+        ImGui::Spacing();
+        ImGui::TextColored(StudioColors::kMuted, "Voices: %u  |  LUFS: %.1f  |  dBTP: %.1f",
+                           audio_ui->active_voices,
+                           static_cast<double>(std::isfinite(audio_ui->integrated_lufs) ? audio_ui->integrated_lufs : -99.9f),
+                           static_cast<double>(std::isfinite(audio_ui->true_peak_dbtp) ? audio_ui->true_peak_dbtp : -99.9f));
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Audio mixer unavailable.");
+    }
+    EndCard();
+
+    if (audio_ui) {
+        static const char* kBusLabels[4] = { "Master", "SFX", "Music", "UI" };
+        for (int bi = 0; bi < 4; ++bi) {
+            char cid[16];
+            std::snprintf(cid, sizeof(cid), "bus_%d", bi);
+            BeginCard(cid, nullptr, StudioColors::kTeal);
+            ImGui::PushID(bi);
+            const uint8_t bit = static_cast<uint8_t>(1u << bi);
+            const bool muted = (audio_ui->bus_mute_mask & bit) != 0u;
+            const bool solo = (audio_ui->bus_solo_mask & bit) != 0u;
+
+            if (g_font_bold) ImGui::PushFont(g_font_bold);
+            ImGui::Text("%s", kBusLabels[bi]);
+            if (g_font_bold) ImGui::PopFont();
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 58.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, muted ? StudioColors::kCrimson : StudioColors::kInput);
+            if (ImGui::Button("M", ImVec2(26.0f, 0.0f))) audio_ui->bus_mute_mask = static_cast<uint8_t>(audio_ui->bus_mute_mask ^ bit);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, solo ? StudioColors::kAmber : StudioColors::kInput);
+            if (ImGui::Button("S", ImVec2(26.0f, 0.0f))) audio_ui->bus_solo_mask = static_cast<uint8_t>(audio_ui->bus_solo_mask ^ bit);
+            ImGui::PopStyleColor();
+
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##gain", &audio_ui->bus_gain[bi], 0.0f, 2.0f, "Gain: %.2f");
+
+            const float peak = std::isfinite(audio_ui->bus_peak[bi]) ? std::clamp(audio_ui->bus_peak[bi], 0.0f, 1.0f) : 0.0f;
+            const float rms = std::isfinite(audio_ui->bus_rms[bi]) ? std::clamp(audio_ui->bus_rms[bi], 0.0f, peak) : 0.0f;
+            ImVec4 mcol = StudioColors::kEmerald;
+            if (peak >= 0.84f) mcol = StudioColors::kCrimson;
+            else if (peak >= 0.58f) mcol = StudioColors::kAmber;
+            char overlay[32];
+            std::snprintf(overlay, sizeof(overlay), "PK %.0f%%  RMS %.0f%%",
+                          static_cast<double>(peak * 100.0f), static_cast<double>(rms * 100.0f));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, mcol);
+            ImGui::ProgressBar(peak, ImVec2(-1.0f, 10.0f), overlay);
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+            EndCard();
+        }
+    }
+}
+
+void DrawShipLeft() {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Export & Extensions");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("export_card", "EXPORT & .BPAK", StudioColors::kAmber);
+    if (g_has_export_ui) {
+        char bundle_buf[49];
+        CopyBoundedString(bundle_buf, sizeof(bundle_buf), g_export_ui.last_bundle_name, sizeof(g_export_ui.last_bundle_name));
+        ImGui::TextColored(StudioColors::kMuted, "Bundle: %s", (bundle_buf[0] != '\0') ? bundle_buf : "(none)");
+
+        static const char* kTargetItems[] = { "Windows x64 (DX12)", "Linux x64", "macOS arm64", "Wasm32 WebGPU" };
+        int tgt_idx = std::clamp(static_cast<int>(g_export_ui.target_platform), 0, 3);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##tgt", &tgt_idx, kTargetItems, 4)) {
+            g_export_ui.target_platform = static_cast<uint8_t>(tgt_idx);
+            g_m5_ui_pending.dirty_target_platform = true;
+            g_m5_ui_pending.target_platform = g_export_ui.target_platform;
+        }
+        static const char* kCodecItems[] = { "Store", "LZ4", "Zstd" };
+        int codec_idx = std::clamp(static_cast<int>(g_export_ui.codec_mode), 0, 2);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##codec", &codec_idx, kCodecItems, 3)) {
+            g_export_ui.codec_mode = static_cast<uint8_t>(codec_idx);
+            g_m5_ui_pending.dirty_codec_mode = true;
+            g_m5_ui_pending.codec_mode = g_export_ui.codec_mode;
+        }
+
+        const double raw_kb = static_cast<double>(g_export_ui.pak_total_raw_bytes) / 1024.0;
+        const double packed_kb = static_cast<double>(g_export_ui.pak_total_packed_bytes) / 1024.0;
+        const double ratio_pct = std::isfinite(g_export_ui.compression_ratio)
+            ? (static_cast<double>(g_export_ui.compression_ratio) * 100.0) : 100.0;
+        ImGui::Text("%.1f -> %.1f KB (%.0f%%)", raw_kb, packed_kb, ratio_pct);
+        const bool crc_ok = (g_export_ui.pak_crc_ok != 0u);
+        DrawStatusPill(crc_ok ? "CRC32 OK" : "NOT VERIFIED",
+                       crc_ok ? StudioColors::kEmerald : StudioColors::kAmber,
+                       crc_ok ? ImVec4(0.133f, 0.773f, 0.545f, 0.16f) : ImVec4(0.961f, 0.651f, 0.137f, 0.16f));
+        ImGui::SameLine();
+        const bool mmap_on = (g_export_ui.pak_mmap_active != 0u);
+        DrawStatusPill(mmap_on ? "MMAP_RO" : "COPY",
+                       mmap_on ? StudioColors::kSky : StudioColors::kMuted,
+                       ImVec4(0.231f, 0.620f, 1.0f, 0.14f));
+        ImGui::Separator();
+        auto badge_row = [](const char* label, uint8_t ready) {
+            ImGui::TextColored(ready ? StudioColors::kEmerald : StudioColors::kMuted,
+                               "%s  %s", ready ? "[OK]" : "[--]", label);
+        };
+        badge_row("Windows 11 DX12", g_export_ui.win_ir_ready);
+        badge_row("Linux x64", g_export_ui.linux_ready);
+        badge_row("macOS arm64", g_export_ui.mac_ir_ready);
+        badge_row("Wasm32 WebGPU", g_export_ui.wasm_ir_ready);
+
+        const float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+        if (AccentButton("Export", StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct, ImVec2(bw, 0.0f))) {
+            g_export_ui.act_run_export = 1u;
+            g_m5_ui_pending.act_run_export = 1u;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Verify", ImVec2(bw, 0.0f))) {
+            g_export_ui.act_verify_pak = 1u;
+            g_m5_ui_pending.act_verify_pak = 1u;
+        }
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Export telemetry unavailable.");
+    }
+    EndCard();
+
+    BeginCard("ext_card", "EXTENSIONS SDK", StudioColors::kPurple);
+    if (g_has_hub_sdk_ui) {
+        ImGui::TextColored(StudioColors::kMuted, "%u/%u enabled  |  %u gizmo lines",
+                           g_hub_sdk_ui.ext_enabled, g_hub_sdk_ui.ext_total, g_hub_sdk_ui.ext_gizmo_lines);
+        bool show_gizmos = (g_hub_sdk_ui.show_ext_gizmos != 0u);
+        if (ImGui::Checkbox("Show SDK Gizmos", &show_gizmos)) {
+            g_hub_sdk_ui.show_ext_gizmos = show_gizmos ? 1u : 0u;
+            g_m7_ui_pending.dirty_show_ext_gizmos = true;
+            g_m7_ui_pending.show_ext_gizmos = g_hub_sdk_ui.show_ext_gizmos;
+        }
+        if (ImGui::Button("Open Blood Hub", ImVec2(-1.0f, 0.0f))) OpenHubModal(0u);
+        ImGui::Separator();
+        for (size_t i = 0u; i < g_ext_infos.size(); ++i) {
+            ExtensionInfo& ext = g_ext_infos[i];
+            ImGui::PushID(static_cast<int>(i));
+            bool ext_on = (ext.enabled != 0u);
+            char title_buf[29];
+            char id_buf[25];
+            CopyBoundedString(title_buf, sizeof(title_buf), ext.title, sizeof(ext.title));
+            CopyBoundedString(id_buf, sizeof(id_buf), ext.id, sizeof(ext.id));
+            if (title_buf[0] == '\0') {
+                std::snprintf(title_buf, sizeof(title_buf), "%s", (id_buf[0] != '\0') ? id_buf : "extension");
+            }
+            if (ImGui::Checkbox(title_buf, &ext_on)) {
+                ext.enabled = ext_on ? 1u : 0u;
+                if (ext.ext_index < 255u) {
+                    g_m7_ui_pending.act_toggle_ext_idx = static_cast<uint8_t>(ext.ext_index);
+                }
+            }
+            ImGui::SameLine();
+            ImGui::TextColored(StudioColors::kMuted, "v%u.%u",
+                               static_cast<unsigned>(ext.api_major), static_cast<unsigned>(ext.api_minor));
+            ImGui::PopID();
+        }
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "SDK unavailable.");
+    }
+    EndCard();
+}
+
+void DrawLeftSidebar(const StudioLayout& lay, const HierarchyItem* hierarchy, size_t hier_count,
+                     EditorUiState* ui, AudioMixerState* audio_ui, ScriptStudioState* script_ui) {
+    if (!g_show_left_panel || lay.left_w <= 0.0f) return;
+    ImGui::SetNextWindowPos(ImVec2(0.0f, lay.header_h), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(lay.left_w, lay.win_h - lay.header_h - lay.bottom_h), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kPanel);
+    if (ImGui::Begin("##BloodLeft", nullptr, kShellFlags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddLine(ImVec2(lay.left_w - 1.0f, lay.header_h),
+                    ImVec2(lay.left_w - 1.0f, lay.win_h - lay.bottom_h),
+                    ImGui::ColorConvertFloat4ToU32(StudioColors::kBorder), 1.0f);
+        switch (g_workspace) {
+            case StudioWorkspace::Scene: DrawSceneLeft(hierarchy, hier_count, ui); break;
+            case StudioWorkspace::World: DrawWorldLeft(); break;
+            case StudioWorkspace::Code:  DrawCodeLeft(script_ui); break;
+            case StudioWorkspace::Audio: DrawAudioLeft(audio_ui); break;
+            case StudioWorkspace::Ship:  DrawShipLeft(); break;
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+}
+
+void DrawSceneRight(const HierarchyItem* hierarchy, size_t hier_count, EditorUiState* ui) {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Inspector");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    if (ui->is_playing != 0u) {
+        BeginCard("pie_card", "PLAY-IN-EDITOR", StudioColors::kEmerald);
+        ImGui::TextColored(StudioColors::kEmerald,
+                           ui->is_paused != 0u ? "Simulation Paused" : "Simulation Running");
+        ImGui::TextWrapped("Press Stop in the top bar to restore your scene.");
+        EndCard();
+        return;
+    }
+
+    if (ui->selected_entity_id == kNoEntityId) {
+        char proj_buf[33];
+        ActiveProjectDisplayName(proj_buf);
+        BeginCard("overview_card", "SCENE OVERVIEW", StudioColors::kSky);
+        if (g_font_bold) ImGui::PushFont(g_font_bold);
+        ImGui::Text("%s", proj_buf);
+        if (g_font_bold) ImGui::PopFont();
+        ImGui::TextColored(StudioColors::kMuted, "Objects: %u  |  Lights: %u  |  Sprites: %u",
+                           ui->entity_count, ui->active_light_count, ui->active_sprite_count);
+        ImGui::Spacing();
+        if (ImGui::Button("Switch Template / Hub", ImVec2(-1.0f, 0.0f))) OpenHubModal(1u);
+        EndCard();
+
+        BeginCard("look_card", "VIEWPORT QUALITY", StudioColors::kAmber);
+        bool shadows = (ui->enable_shadows != 0u);
+        bool ssao = (ui->enable_ssao != 0u);
+        bool bloom = (ui->enable_bloom != 0u);
+        if (ImGui::Checkbox("Shadows", &shadows)) ui->enable_shadows = shadows ? 1u : 0u;
+        if (ImGui::Checkbox("Ambient Occlusion (SSAO)", &ssao)) ui->enable_ssao = ssao ? 1u : 0u;
+        if (ImGui::Checkbox("HDR Bloom", &bloom)) ui->enable_bloom = bloom ? 1u : 0u;
+        ImGui::Checkbox("Studio Ground Grid", &g_show_studio_grid);
+        EndCard();
+
+        BeginCard("help_card", "QUICK CONTROLS", StudioColors::kMuted);
+        ImGui::TextColored(StudioColors::kMuted, "Right-Click + WASD   Fly camera");
+        ImGui::TextColored(StudioColors::kMuted, "Q / W / E / R        Tool gizmos");
+        ImGui::TextColored(StudioColors::kMuted, "N / Del              Add / Delete");
+        ImGui::TextColored(StudioColors::kMuted, "Ctrl+Z / Ctrl+Y      Undo / Redo");
+        ImGui::TextColored(StudioColors::kMuted, "F1                   Full Guide");
+        EndCard();
+        return;
+    }
+
+    // Resolve friendly entity name from Outliner hierarchy.
+    char sel_name[33];
+    sel_name[0] = '\0';
+    if (hierarchy) {
+        for (size_t i = 0u; i < hier_count; ++i) {
+            if (hierarchy[i].entity_id == ui->selected_entity_id) {
+                CopyBoundedString(sel_name, sizeof(sel_name), hierarchy[i].name, sizeof(hierarchy[i].name));
+                break;
+            }
+        }
+    }
+    if (sel_name[0] == '\0') {
+        std::snprintf(sel_name, sizeof(sel_name), "Object #%u", ui->selected_entity_id);
+    }
+
+    BeginCard("sel_head", "SELECTED OBJECT", StudioColors::kSky);
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("%s", sel_name);
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::SameLine();
+    ImGui::TextColored(StudioColors::kMuted, "#%u", ui->selected_entity_id);
+    const float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+    if (ImGui::Button("Duplicate", ImVec2(bw, 0.0f))) ui->act_duplicate = 1u;
+    ImGui::SameLine();
+    if (AccentButton("Delete", ImVec4(0.35f, 0.14f, 0.18f, 1.0f), StudioColors::kCrimson, StudioColors::kCrimsonAct, ImVec2(bw, 0.0f))) {
+        ui->act_delete = 1u;
+    }
+    EndCard();
+
+    BeginCard("xform_card", "TRANSFORM", StudioColors::kCrimson);
+    float pos[3] = { ui->sel_px, ui->sel_py, ui->sel_pz };
+    float rot[3] = { ui->sel_rx, ui->sel_ry, ui->sel_rz };
+    float scale[3] = { ui->sel_sx, ui->sel_sy, ui->sel_sz };
+    if (DrawAxisTriplet("pos", "Position", pos, 0.05f, -10000.0f, 10000.0f)) {
+        ui->sel_px = pos[0]; ui->sel_py = pos[1]; ui->sel_pz = pos[2];
+        ui->sel_changed = 1u;
+    }
+    ImGui::Spacing();
+    if (DrawAxisTriplet("rot", "Rotation (deg)", rot, 0.5f, -3600.0f, 3600.0f)) {
+        ui->sel_rx = rot[0]; ui->sel_ry = rot[1]; ui->sel_rz = rot[2];
+        ui->sel_changed = 1u;
+    }
+    ImGui::Spacing();
+    if (DrawAxisTriplet("scl", "Scale", scale, 0.02f, 0.05f, 100.0f)) {
+        ui->sel_sx = scale[0]; ui->sel_sy = scale[1]; ui->sel_sz = scale[2];
+        ui->sel_changed = 1u;
+    }
+    EndCard();
+
+    BeginCard("mat_card", "MATERIAL & SURFACE", StudioColors::kPurple);
+    static const char* kPresets[] = {
+        "Studio Terrazzo",
+        "Honed Marble",
+        "Brushed Brass",
+        "Matte Ceramic",
+        "Anodized Slate",
+        "Emissive Beacon",
+    };
+    int preset_idx = std::clamp(static_cast<int>(ui->active_material_preset), 0, 5);
+    ImGui::TextColored(StudioColors::kMuted, "Preset");
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##mat_preset", &preset_idx, kPresets, 6)) {
+        ui->active_material_preset = static_cast<uint8_t>(preset_idx);
+    }
+    ImGui::Spacing();
+    float albedo[3] = { ui->sel_r, ui->sel_g, ui->sel_b };
+    ImGui::TextColored(StudioColors::kMuted, "Color");
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::ColorEdit3("##albedo", albedo)) {
+        ui->sel_r = albedo[0]; ui->sel_g = albedo[1]; ui->sel_b = albedo[2];
+        ui->sel_changed = 1u;
+    }
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::SliderFloat("##metal", &ui->sel_metallic, 0.0f, 1.0f, "Metallic: %.2f")) ui->sel_changed = 1u;
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::SliderFloat("##rough", &ui->sel_roughness, 0.04f, 1.0f, "Roughness: %.2f")) ui->sel_changed = 1u;
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::SliderFloat("##emiss", &ui->sel_emissive, 0.0f, 10.0f, "Glow: %.2f")) ui->sel_changed = 1u;
+    EndCard();
+}
+
+void DrawWorldRight() {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("AI & Visual FX");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("ai_card", "AI & NAVMESH", StudioColors::kSky);
+    if (g_has_world_ui) {
+        bool show_nav = (g_world_ui.show_navmesh != 0u);
+        if (ImGui::Checkbox("Show NavMesh Overlay", &show_nav)) {
+            g_world_ui.show_navmesh = show_nav ? 1u : 0u;
+            g_world_ui_pending.dirty_show_navmesh = true;
+            g_world_ui_pending.show_navmesh = g_world_ui.show_navmesh;
+        }
+        DrawStatusPill("FSM PROVED", StudioColors::kEmerald, ImVec4(0.133f, 0.773f, 0.545f, 0.16f));
+        ImGui::TextColored(StudioColors::kMuted, "Walkable: %u cells | Path: %u pts",
+                           g_world_ui.nav_walkable_cells, g_world_ui.nav_path_points);
+        ImGui::TextColored(StudioColors::kMuted, "Crowd: %u agents | BT: %u ticks",
+                           g_world_ui.crowd_agents, g_world_ui.ai_bt_ticks);
+        if (ImGui::Button("Bake NavMesh", ImVec2(-1.0f, 0.0f))) {
+            g_world_ui.act_bake_nav = 1u;
+            g_world_ui_pending.act_bake_nav = 1u;
+        }
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+
+    BeginCard("fx_card", "BLOOD FX PARTICLES", StudioColors::kAmber);
+    if (g_has_world_ui) {
+        bool show_pt = (g_world_ui.show_particles != 0u);
+        if (ImGui::Checkbox("Show Particles", &show_pt)) {
+            g_world_ui.show_particles = show_pt ? 1u : 0u;
+            g_world_ui_pending.dirty_show_particles = true;
+            g_world_ui_pending.show_particles = g_world_ui.show_particles;
+        }
+        ImGui::Text("Emitters: %u  |  Active: %u", g_world_ui.particle_emitters, g_world_ui.active_particles);
+        ImGui::TextColored(StudioColors::kMuted, "GPU compute billboards (cs_5_0)");
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+}
+
+void DrawCodeRight() {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("HUD & Controls");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("hud_card", "GAME UI DESIGNER", StudioColors::kTeal);
+    if (g_has_world_ui) {
+        bool show_ui = (g_world_ui.show_game_ui != 0u);
+        if (ImGui::Checkbox("Show Game HUD", &show_ui)) {
+            g_world_ui.show_game_ui = show_ui ? 1u : 0u;
+            g_world_ui_pending.dirty_show_game_ui = true;
+            g_world_ui_pending.show_game_ui = g_world_ui.show_game_ui;
+        }
+        ImGui::Text("Retained Nodes: %u", g_world_ui.ui_node_count);
+        ImGui::TextColored(StudioColors::kMuted, "Schema: .bui.json (v1)");
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+
+    BeginCard("inp_card", "INPUT MAP", StudioColors::kSky);
+    if (g_has_world_ui) {
+        ImGui::Text("Actions: %u", g_world_ui.input_action_count);
+        const bool clean = (g_world_ui.input_conflict_count == 0u);
+        DrawStatusPill(clean ? "0 CONFLICTS" : "CONFLICT",
+                       clean ? StudioColors::kEmerald : StudioColors::kCrimson,
+                       clean ? ImVec4(0.133f, 0.773f, 0.545f, 0.16f) : ImVec4(0.878f, 0.243f, 0.322f, 0.16f));
+        if (ImGui::Button("Rebind Demo", ImVec2(-1.0f, 0.0f))) {
+            g_world_ui.act_rebind_demo = 1u;
+            g_world_ui_pending.act_rebind_demo = 1u;
+        }
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Unavailable.");
+    }
+    EndCard();
+}
+
+void DrawAudioRight(AudioMixerState* audio_ui) {
+    if (g_font_bold) ImGui::PushFont(g_font_bold);
+    ImGui::Text("Master DSP Rack");
+    if (g_font_bold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    BeginCard("dsp_card", "3-BAND EQ / LPF / REVERB", StudioColors::kTeal);
+    if (audio_ui) {
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##eq_lo", &audio_ui->eq_low_db, -12.0f, 12.0f, "EQ Low: %.1f dB");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##eq_md", &audio_ui->eq_mid_db, -12.0f, 12.0f, "EQ Mid: %.1f dB");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##eq_hi", &audio_ui->eq_high_db, -12.0f, 12.0f, "EQ High: %.1f dB");
+        ImGui::Separator();
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##lpf_f", &audio_ui->lpf_cutoff_hz, 120.0f, 20000.0f, "LPF: %.0f Hz");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##lpf_r", &audio_ui->lpf_resonance, 0.1f, 4.0f, "Resonance: %.2f");
+        ImGui::Separator();
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##rev_w", &audio_ui->reverb_wet, 0.0f, 1.0f, "Reverb Wet: %.2f");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##rev_d", &audio_ui->reverb_decay_s, 0.1f, 6.0f, "Decay: %.2f s");
+    } else {
+        ImGui::TextColored(StudioColors::kMuted, "Audio DSP unavailable.");
+    }
+    EndCard();
+}
+
+void DrawShipRight() {
+    const float half_w = (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f;
+    ImGui::PushStyleColor(ImGuiCol_Button, g_ship_right_tab == 0 ? StudioColors::kActive : StudioColors::kCard);
+    if (ImGui::Button("Profiler", ImVec2(half_w, 0.0f))) g_ship_right_tab = 0;
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, g_ship_right_tab == 1 ? StudioColors::kActive : StudioColors::kCard);
+    if (ImGui::Button("Co-Dev & Net", ImVec2(half_w, 0.0f))) g_ship_right_tab = 1;
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+
+    if (g_ship_right_tab == 0) {
+        BeginCard("prof_card", "120-FRAME PROFILER", StudioColors::kEmerald);
+        if (g_has_prof_ui) {
+            bool rec = (g_prof_ui.recording != 0u);
+            if (ImGui::Checkbox("Recording", &rec)) {
+                g_prof_ui.recording = rec ? 1u : 0u;
+                g_m5_ui_pending.dirty_recording = true;
+                g_m5_ui_pending.recording = g_prof_ui.recording;
+            }
+            ImGui::SameLine();
+            const bool zero_ok = (g_prof_ui.zero_alloc_violations == 0u);
+            DrawStatusPill(zero_ok ? "ZERO-ALLOC" : "ALLOC WARN",
+                           zero_ok ? StudioColors::kEmerald : StudioColors::kAmber,
+                           zero_ok ? ImVec4(0.133f, 0.773f, 0.545f, 0.16f) : ImVec4(0.961f, 0.651f, 0.137f, 0.16f));
+
+            float fallback_hist[8] = {};
+            const float* hist_ptr = fallback_hist;
+            int hist_count = 8;
+            if (!g_frame_history_ms.empty()) {
+                hist_ptr = g_frame_history_ms.data();
+                hist_count = static_cast<int>(std::min<size_t>(g_frame_history_ms.size(), kMaxFrameHistory));
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    fallback_hist[i] = std::isfinite(g_prof_ui.history_ms[i]) ? std::max(0.0f, g_prof_ui.history_ms[i]) : 0.0f;
+                }
+            }
+            float hist_max = 20.0f;
+            for (int i = 0; i < hist_count; ++i) {
+                if (std::isfinite(hist_ptr[i]) && hist_ptr[i] > hist_max) hist_max = hist_ptr[i];
+            }
+            ImGui::PlotHistogram("##frame_hist", hist_ptr, hist_count, 0, "Frame ms", 0.0f, hist_max, ImVec2(-1.0f, 64.0f));
+
+            const float cpu_ms = std::isfinite(g_prof_ui.cpu_frame_us) ? (g_prof_ui.cpu_frame_us * 0.001f) : 0.0f;
+            const float gpu_ms = std::isfinite(g_prof_ui.gpu_frame_us) ? (g_prof_ui.gpu_frame_us * 0.001f) : 0.0f;
+            if (g_font_mono) ImGui::PushFont(g_font_mono);
+            ImGui::Text("CPU %.2f ms  |  GPU %.2f ms", static_cast<double>(cpu_ms), static_cast<double>(gpu_ms));
+            ImGui::Text("P50 %.2f | P95 %.2f | P99 %.2f",
+                        static_cast<double>(std::isfinite(g_prof_ui.p50_frame_ms) ? g_prof_ui.p50_frame_ms : 0.0f),
+                        static_cast<double>(std::isfinite(g_prof_ui.p95_frame_ms) ? g_prof_ui.p95_frame_ms : 0.0f),
+                        static_cast<double>(std::isfinite(g_prof_ui.p99_frame_ms) ? g_prof_ui.p99_frame_ms : 0.0f));
+            ImGui::Text("A:%llu  B:%llu  C:%llu",
+                        static_cast<unsigned long long>(g_prof_ui.frame_heap_allocs),
+                        static_cast<unsigned long long>(g_prof_ui.frame_heap_bytes),
+                        static_cast<unsigned long long>(g_prof_ui.frame_buffer_copies));
+            if (g_font_mono) ImGui::PopFont();
+            ImGui::Separator();
+
+            static const char* kSpanLabels[8] = { "PHYS", "AI", "FX", "AUD", "SCR", "EXT", "PBR", "POST" };
+            static const ImVec4 kSpanColors[8] = {
+                ImVec4(0.22f, 0.74f, 0.97f, 1.0f), ImVec4(0.34f, 0.88f, 0.77f, 1.0f),
+                ImVec4(0.97f, 0.73f, 0.31f, 1.0f), ImVec4(0.58f, 0.83f, 0.53f, 1.0f),
+                ImVec4(0.77f, 0.60f, 0.97f, 1.0f), ImVec4(0.97f, 0.57f, 0.70f, 1.0f),
+                ImVec4(0.38f, 0.65f, 0.98f, 1.0f), ImVec4(0.98f, 0.57f, 0.24f, 1.0f),
+            };
+            float max_span_us = 1000.0f;
+            for (int i = 0; i < 8; ++i) {
+                if (std::isfinite(g_prof_ui.span_us[i]) && g_prof_ui.span_us[i] > max_span_us) max_span_us = g_prof_ui.span_us[i];
+            }
+            for (int i = 0; i < 8; ++i) {
+                const float us = (std::isfinite(g_prof_ui.span_us[i]) && g_prof_ui.span_us[i] >= 0.0f) ? g_prof_ui.span_us[i] : 0.0f;
+                char overlay[48];
+                std::snprintf(overlay, sizeof(overlay), "%s  %.0f us  [%uA]", kSpanLabels[i], static_cast<double>(us), g_prof_ui.span_allocs[i]);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kSpanColors[i]);
+                ImGui::ProgressBar(std::clamp(us / max_span_us, 0.0f, 1.0f), ImVec2(-1.0f, 14.0f), overlay);
+                ImGui::PopStyleColor();
+            }
+            const float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+            if (ImGui::Button("Export Trace", ImVec2(bw, 0.0f))) {
+                g_prof_ui.act_export_trace = 1u;
+                g_m5_ui_pending.act_export_trace = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset", ImVec2(bw, 0.0f))) {
+                g_prof_ui.act_reset_stats = 1u;
+                g_m5_ui_pending.act_reset_stats = 1u;
+            }
+        } else {
+            ImGui::TextColored(StudioColors::kMuted, "Profiler unavailable.");
+        }
+        EndCard();
+    } else {
+        BeginCard("net_card", "MULTIPLAYER & CO-DEV", StudioColors::kSky);
+        if (g_has_net_ui) {
+            const bool proved = (g_net_ui.codev_proved != 0u);
+            DrawStatusPill(proved ? "CRDT PROVED" : "SYNCING",
+                           proved ? StudioColors::kEmerald : StudioColors::kAmber,
+                           proved ? ImVec4(0.133f, 0.773f, 0.545f, 0.16f) : ImVec4(0.961f, 0.651f, 0.137f, 0.16f));
+            ImGui::SameLine();
+            ImGui::TextColored(StudioColors::kMuted, "%u peers | L:%llu",
+                               g_net_ui.peer_count, static_cast<unsigned long long>(g_net_ui.lamport_clock));
+            ImGui::Text("RTT %.1f ms | Loss %.1f%% | NAT: %s",
+                        static_cast<double>(std::isfinite(g_net_ui.rtt_ms) ? std::max(0.0f, g_net_ui.rtt_ms) : 0.0f),
+                        static_cast<double>(std::isfinite(g_net_ui.packet_loss_pct) ? std::clamp(g_net_ui.packet_loss_pct, 0.0f, 100.0f) : 0.0f),
+                        (g_net_ui.relay_active != 0u) ? "RELAY" : "STUN");
+            ImGui::TextColored(StudioColors::kMuted, "TX:%llu RX:%llu | Port:%u",
+                               static_cast<unsigned long long>(g_net_ui.bnet_packets_sent),
+                               static_cast<unsigned long long>(g_net_ui.bnet_packets_recv),
+                               g_net_ui.stun_mapped_port);
+            ImGui::TextColored(g_net_ui.wan_crypto_ok ? StudioColors::kEmerald : StudioColors::kAmber,
+                               "ChaCha20+HMAC: %s | Replay-64: %s",
+                               g_net_ui.wan_crypto_ok ? "OK" : "WARN",
+                               g_net_ui.replay_window_ok ? "OK" : "ERR");
+            ImGui::TextColored(StudioColors::kMuted, "Mispred:%u | Rewind:%.1fms | Ring:%uF",
+                               g_net_ui.prediction_mispredicts,
+                               static_cast<double>(std::isfinite(g_net_ui.lag_comp_rewind_ms) ? std::max(0.0f, g_net_ui.lag_comp_rewind_ms) : 0.0f),
+                               g_net_ui.lag_comp_frames);
+            ImGui::Separator();
+
+            bool show_fr = (g_net_ui.show_frustums != 0u);
+            bool show_pn = (g_net_ui.show_pins != 0u);
+            bool mpie = (g_net_ui.multi_pie_active != 0u);
+            if (ImGui::Checkbox("Frustums", &show_fr)) {
+                g_net_ui.show_frustums = show_fr ? 1u : 0u;
+                g_m6_ui_pending.dirty_show_frustums = true;
+                g_m6_ui_pending.show_frustums = g_net_ui.show_frustums;
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox("3D Pins", &show_pn)) {
+                g_net_ui.show_pins = show_pn ? 1u : 0u;
+                g_m6_ui_pending.dirty_show_pins = true;
+                g_m6_ui_pending.show_pins = g_net_ui.show_pins;
+            }
+            if (ImGui::Checkbox("Multi-Client PIE", &mpie)) {
+                g_net_ui.multi_pie_active = mpie ? 1u : 0u;
+                g_m6_ui_pending.dirty_multi_pie_active = true;
+                g_m6_ui_pending.multi_pie_active = g_net_ui.multi_pie_active;
+            }
+            const float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+            if (ImGui::Button("Sim WAN", ImVec2(bw, 0.0f))) { g_net_ui.act_simulate_wan = 1u; g_m6_ui_pending.act_simulate_wan = 1u; }
+            ImGui::SameLine();
+            if (ImGui::Button("Drop Pin", ImVec2(bw, 0.0f))) { g_net_ui.act_spawn_pin = 1u; g_m6_ui_pending.act_spawn_pin = 1u; }
+            if (ImGui::Button("Send Chat", ImVec2(-1.0f, 0.0f))) { g_net_ui.act_send_chat = 1u; g_m6_ui_pending.act_send_chat = 1u; }
+
+            ImGui::Separator();
+            for (size_t i = 0u; i < g_collab_badges.size(); ++i) {
+                const CollaboratorBadge& b = g_collab_badges[i];
+                if (b.active == 0u) continue;
+                char peer_name[25];
+                CopyBoundedString(peer_name, sizeof(peer_name), b.name, sizeof(b.name));
+                if (peer_name[0] == '\0') std::snprintf(peer_name, sizeof(peer_name), "Peer_%u", b.peer_id);
+                const ImVec4 pcol(std::isfinite(b.color_r) ? std::clamp(b.color_r, 0.0f, 1.0f) : 0.4f,
+                                  std::isfinite(b.color_g) ? std::clamp(b.color_g, 0.0f, 1.0f) : 0.8f,
+                                  std::isfinite(b.color_b) ? std::clamp(b.color_b, 0.0f, 1.0f) : 1.0f, 1.0f);
+                ImGui::TextColored(pcol, "o %s", peer_name);
+                if (b.locked_entity_id != 0u && b.locked_entity_id != kNoEntityId) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(StudioColors::kMuted, "Lock #%u", b.locked_entity_id);
+                }
+            }
+            char chat_buf[49];
+            CopyBoundedString(chat_buf, sizeof(chat_buf), g_net_ui.last_chat_msg, sizeof(g_net_ui.last_chat_msg));
+            if (chat_buf[0] != '\0') {
+                ImGui::TextWrapped("Chat: %s", chat_buf);
+            }
+        } else {
+            ImGui::TextColored(StudioColors::kMuted, "Network telemetry unavailable.");
+        }
+        EndCard();
+    }
+}
+
+void DrawRightSidebar(const StudioLayout& lay, const HierarchyItem* hierarchy, size_t hier_count,
+                      EditorUiState* ui, AudioMixerState* audio_ui) {
+    if (!g_show_right_panel || lay.right_w <= 0.0f) return;
+    ImGui::SetNextWindowPos(ImVec2(lay.win_w - lay.right_w, lay.header_h), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(lay.right_w, lay.win_h - lay.header_h - lay.bottom_h), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kPanel);
+    if (ImGui::Begin("##BloodRight", nullptr, kShellFlags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float rx = lay.win_w - lay.right_w;
+        dl->AddLine(ImVec2(rx, lay.header_h), ImVec2(rx, lay.win_h - lay.bottom_h),
+                    ImGui::ColorConvertFloat4ToU32(StudioColors::kBorder), 1.0f);
+        switch (g_workspace) {
+            case StudioWorkspace::Scene: DrawSceneRight(hierarchy, hier_count, ui); break;
+            case StudioWorkspace::World: DrawWorldRight(); break;
+            case StudioWorkspace::Code:  DrawCodeRight(); break;
+            case StudioWorkspace::Audio: DrawAudioRight(audio_ui); break;
+            case StudioWorkspace::Ship:  DrawShipRight(); break;
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+}
+
+void DrawViewportChrome(const StudioLayout& lay, size_t hier_count, EditorUiState* ui) {
+    // Top-left floating glass pill: Gizmos + 3D/2D.
+    ImGui::SetNextWindowPos(ImVec2(lay.vp_x + 12.0f, lay.vp_y + 12.0f), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kGlassBg);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 5.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
+    if (ImGui::Begin("##VpToolsPill", nullptr, kShellFlags | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar)) {
+        auto tool_btn = [&](const char* lbl, bool active, const ImVec4& col) -> bool {
+            ImGui::PushStyleColor(ImGuiCol_Button, active ? col : ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(1, 1, 1, 1) : StudioColors::kMuted);
+            const bool p = ImGui::Button(lbl);
+            ImGui::PopStyleColor(2);
+            return p;
+        };
+        if (tool_btn("Q", ui->gizmo_mode == 0u, StudioColors::kSky)) ui->gizmo_mode = 0u;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select (Q)");
+        ImGui::SameLine();
+        if (tool_btn("W", ui->gizmo_mode == 1u, StudioColors::kSky)) ui->gizmo_mode = 1u;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move (W)");
+        ImGui::SameLine();
+        if (tool_btn("E", ui->gizmo_mode == 2u, StudioColors::kSky)) ui->gizmo_mode = 2u;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rotate (E)");
+        ImGui::SameLine();
+        if (tool_btn("R", ui->gizmo_mode == 3u, StudioColors::kSky)) ui->gizmo_mode = 3u;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scale (R)");
+        ImGui::SameLine();
+        ImGui::TextColored(StudioColors::kBorder, "|");
+        ImGui::SameLine();
+        if (tool_btn("3D", ui->mode_2d == 0u, StudioColors::kCrimson)) ui->mode_2d = 0u;
+        ImGui::SameLine();
+        if (tool_btn("2D", ui->mode_2d != 0u, StudioColors::kTeal)) ui->mode_2d = 1u;
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(2);
+
+    // Top-right floating glass pill: Shading dropdown + View options popover.
+    if (lay.vp_w >= 430.0f) {
+        const float pill_w = 188.0f;
+        ImGui::SetNextWindowPos(ImVec2(lay.vp_x + lay.vp_w - pill_w - 12.0f, lay.vp_y + 12.0f), ImGuiCond_Always);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kGlassBg);
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 5.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f, 0.0f));
+        if (ImGui::Begin("##VpViewPill", nullptr, kShellFlags | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar)) {
+            static const char* kShading[] = { "Lit", "Normals", "Wireframe", "Clusters" };
+            int shade_idx = std::clamp(static_cast<int>(ui->shading_mode), 0, 3);
+            ImGui::SetNextItemWidth(104.0f);
+            if (ImGui::Combo("##vp_shade", &shade_idx, kShading, 4)) {
+                ui->shading_mode = static_cast<uint8_t>(shade_idx);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("View")) {
+                ImGui::OpenPopup("VpViewPopup");
+            }
+            if (ImGui::BeginPopup("VpViewPopup")) {
+                bool is_def = (ui->render_path == 1u);
+                if (ImGui::RadioButton("Deferred PBR", is_def)) ui->render_path = 1u;
+                if (ImGui::RadioButton("Forward+ Clustered", !is_def)) ui->render_path = 0u;
+                ImGui::Separator();
+                bool shadows = (ui->enable_shadows != 0u);
+                bool ssao = (ui->enable_ssao != 0u);
+                bool bloom = (ui->enable_bloom != 0u);
+                if (ImGui::Checkbox("Shadows", &shadows)) ui->enable_shadows = shadows ? 1u : 0u;
+                if (ImGui::Checkbox("SSAO", &ssao)) ui->enable_ssao = ssao ? 1u : 0u;
+                if (ImGui::Checkbox("Bloom", &bloom)) ui->enable_bloom = bloom ? 1u : 0u;
+                ImGui::Checkbox("Studio Grid", &g_show_studio_grid);
+                if (g_has_world_ui) {
+                    bool show_hud = (g_world_ui.show_game_ui != 0u);
+                    if (ImGui::Checkbox("Game HUD", &show_hud)) {
+                        g_world_ui.show_game_ui = show_hud ? 1u : 0u;
+                        g_world_ui_pending.dirty_show_game_ui = true;
+                        g_world_ui_pending.show_game_ui = g_world_ui.show_game_ui;
+                    }
+                    bool show_nav = (g_world_ui.show_navmesh != 0u);
+                    if (ImGui::Checkbox("NavMesh", &show_nav)) {
+                        g_world_ui.show_navmesh = show_nav ? 1u : 0u;
+                        g_world_ui_pending.dirty_show_navmesh = true;
+                        g_world_ui_pending.show_navmesh = g_world_ui.show_navmesh;
+                    }
+                }
+                ImGui::EndPopup();
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(4);
+        ImGui::PopStyleColor(2);
+    }
+
+    // Subtle bottom-center empty scene hint directly on BackgroundDrawList.
+    if (hier_count == 0u && ui->is_playing == 0u && ui->mode_2d == 0u && lay.vp_w > 340.0f) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        const char* hint = "Empty Scene   -   Press N to add a Cube   -   Right-Click + WASD to fly";
+        const ImVec2 ts = ImGui::CalcTextSize(hint);
+        const float cx = lay.vp_x + lay.vp_w * 0.5f;
+        const float by = lay.vp_y + lay.vp_h - 28.0f;
+        const ImVec2 p0(cx - ts.x * 0.5f - 14.0f, by - 6.0f);
+        const ImVec2 p1(cx + ts.x * 0.5f + 14.0f, by + ts.y + 6.0f);
+        bg->AddRectFilled(p0, p1, IM_COL32(14, 17, 24, 190), 12.0f);
+        bg->AddRect(p0, p1, IM_COL32(255, 255, 255, 22), 12.0f);
+        bg->AddText(ImVec2(cx - ts.x * 0.5f, by), IM_COL32(180, 190, 210, 235), hint);
+    }
+}
+
+void DrawBottomDrawer(const StudioLayout& lay,
+                      const AssetEntry* assets, size_t asset_count,
+                      const ConsoleEntry* logs, size_t log_count,
+                      EditorUiState* ui) {
+    ImGui::SetNextWindowPos(ImVec2(0.0f, lay.win_h - lay.bottom_h), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(lay.win_w, lay.bottom_h), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kPanel);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 5.0f));
+    if (ImGui::Begin("##BloodBottom", nullptr, kShellFlags | ImGuiWindowFlags_NoScrollbar)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float top_y = lay.win_h - lay.bottom_h;
+        dl->AddLine(ImVec2(0.0f, top_y), ImVec2(lay.win_w, top_y),
+                    ImGui::ColorConvertFloat4ToU32(StudioColors::kBorder), 1.0f);
+
+        int warn_err = 0;
+        if (logs) {
+            for (size_t i = 0u; i < log_count; ++i) {
+                if (logs[i].level >= 1u) ++warn_err;
+            }
+        }
+
+        auto tab_btn = [&](int id, const char* lbl) {
+            const bool active = (g_bottom_tab == id);
+            ImGui::PushStyleColor(ImGuiCol_Button, active ? StudioColors::kActive : ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_Text, active ? StudioColors::kText : StudioColors::kMuted);
+            if (ImGui::Button(lbl, ImVec2(0.0f, 24.0f))) {
+                g_bottom_tab = active ? -1 : id;
+            }
+            ImGui::PopStyleColor(2);
+        };
+        tab_btn(0, "Assets");
+        ImGui::SameLine(0.0f, 6.0f);
+        char con_lbl[40];
+        std::snprintf(con_lbl, sizeof(con_lbl), "Console (%zu)", log_count);
+        tab_btn(1, con_lbl);
+        if (warn_err > 0) {
+            const ImVec2 rm = ImGui::GetItemRectMax();
+            dl->AddCircleFilled(ImVec2(rm.x - 4.0f, rm.y - 19.0f), 3.0f,
+                                ImGui::ColorConvertFloat4ToU32(StudioColors::kAmber));
+        }
+        ImGui::SameLine(0.0f, 6.0f);
+        tab_btn(2, "Timeline");
+
+        // Right-aligned live monospace telemetry.
+        char telem[128];
+        std::snprintf(telem, sizeof(telem), "%.0f FPS  |  %.1f ms  |  %u OBJ  |  %u TRIS  |  %llu ALLOC/F",
+                      static_cast<double>(ui->fps),
+                      static_cast<double>(ui->frame_ms),
+                      ui->entity_count,
+                      ui->tri_count,
+                      static_cast<unsigned long long>(ui->frame_heap_allocs));
+        if (g_font_mono) ImGui::PushFont(g_font_mono);
+        const ImVec2 tw = ImGui::CalcTextSize(telem);
+        if (tw.x + 280.0f < lay.win_w) {
+            ImGui::SameLine(std::max(260.0f, lay.win_w - tw.x - 16.0f));
+            ImGui::SetCursorPosY(8.0f);
+            ImGui::TextColored((ui->frame_heap_allocs == 0u) ? StudioColors::kEmerald : StudioColors::kAmber, "%s", telem);
+        }
+        if (g_font_mono) ImGui::PopFont();
+
+        if (g_bottom_tab >= 0) {
+            ImGui::Separator();
+            ImGui::BeginChild("##drawer_body", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+            if (g_bottom_tab == 0) {
+                if (assets && asset_count > 0u) {
+                    const int cols = std::max(1, static_cast<int>(lay.win_w / 240.0f));
+                    ImGui::Columns(cols, "asset_cols", false);
+                    for (size_t i = 0u; i < asset_count; ++i) {
+                        const AssetEntry& a = assets[i];
+                        char label_buf[73];
+                        CopyBoundedString(label_buf, sizeof(label_buf), a.label, sizeof(a.label));
+                        ImVec4 bcol{};
+                        const char* badge = AssetKindBadge(a.kind, bcol);
+                        ImGui::TextColored(bcol, "[%s]", badge);
+                        ImGui::SameLine();
+                        ImGui::Text("%s", label_buf);
+                        ImGui::NextColumn();
+                    }
+                    ImGui::Columns(1);
+                } else {
+                    ImGui::TextColored(StudioColors::kMuted, "No assets indexed yet.");
+                }
+            } else if (g_bottom_tab == 1) {
+                if (g_font_mono) ImGui::PushFont(g_font_mono);
+                if (logs && log_count > 0u) {
+                    for (size_t i = 0u; i < log_count; ++i) {
+                        const ConsoleEntry& entry = logs[i];
+                        char text_buf[129];
+                        CopyBoundedString(text_buf, sizeof(text_buf), entry.text, sizeof(entry.text));
+                        ImVec4 col = StudioColors::kText;
+                        const char* tag = "INFO";
+                        if (entry.level == 1u) { col = StudioColors::kAmber; tag = "WARN"; }
+                        else if (entry.level >= 2u) { col = StudioColors::kCrimson; tag = "ERR "; }
+                        ImGui::TextColored(col, "[%s] %s", tag, text_buf);
+                    }
+                } else {
+                    ImGui::TextColored(StudioColors::kMuted, "Console is clean.");
+                }
+                if (g_font_mono) ImGui::PopFont();
+            } else if (g_bottom_tab == 2) {
+                if (AccentButton(ui->seq_playing != 0u ? "Pause##seq" : "Play##seq",
+                                 StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct, ImVec2(78.0f, 0.0f))) {
+                    ui->act_toggle_seq = 1u;
+                }
+                ImGui::SameLine();
+                const float max_dur = std::max(ui->seq_duration, 0.1f);
+                ImGui::SetNextItemWidth(std::max(180.0f, lay.win_w - 280.0f));
+                ImGui::SliderFloat("##seq_scrub", &ui->seq_time, 0.0f, max_dur, "%.2f s");
+                ImGui::SameLine();
+                ImGui::TextColored(StudioColors::kMuted, "/ %.2f s", static_cast<double>(max_dur));
+                ImGui::Spacing();
+                ImGui::ProgressBar(std::clamp(ui->seq_time / max_dur, 0.0f, 1.0f), ImVec2(-1.0f, 14.0f), "");
+                ImGui::TextColored(StudioColors::kMuted, "Tracks:  Transform   |   Camera   |   Lighting   |   Audio Cues");
+            }
+            ImGui::EndChild();
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
+void DrawDimBackdrop(const StudioLayout& lay) {
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    if (bg) {
+        bg->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(lay.win_w, lay.win_h), IM_COL32(6, 8, 13, 185));
+    }
+}
+
+void DrawQuickGuideModal(const StudioLayout& lay) {
+    if (g_net_ui.show_quick_guide == 0u) return;
+    DrawDimBackdrop(lay);
+
+    const float mw = std::min(740.0f, lay.win_w - 40.0f);
+    const float mh = std::min(430.0f, lay.win_h - 40.0f);
+    ImGui::SetNextWindowPos(ImVec2((lay.win_w - mw) * 0.5f, (lay.win_h - mh) * 0.5f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(mw, mh), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kPanel);
+    ImGui::PushStyleColor(ImGuiCol_Border, StudioColors::kBorder);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f, 18.0f));
+
+    bool guide_open = true;
+    if (ImGui::Begin("##QuickGuideModal", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) guide_open = false;
+
+        if (g_font_title) ImGui::PushFont(g_font_title);
+        ImGui::Text("Quick Start Guide");
+        if (g_font_title) ImGui::PopFont();
+        ImGui::SameLine(mw - 68.0f);
+        if (ImGui::Button("Close")) guide_open = false;
+        ImGui::TextColored(StudioColors::kMuted, "Press F1 or Esc anytime to toggle this guide.");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::Columns(2, "qg_cols", false);
+        BeginCard("qg_nav", "MOVING AROUND", StudioColors::kSky);
+        ImGui::BulletText("Right-Click + WASD: Fly camera");
+        ImGui::BulletText("Mouse Wheel: Zoom forward/back");
+        ImGui::BulletText("Left-Click: Select object");
+        ImGui::BulletText("Q / W / E / R: Select / Move / Rotate / Scale");
+        EndCard();
+
+        BeginCard("qg_edit", "BUILDING YOUR SCENE", StudioColors::kCrimson);
+        ImGui::BulletText("Click + Add Object (or press N)");
+        ImGui::BulletText("Use X / Y / Z boxes in Inspector");
+        ImGui::BulletText("Ctrl+Z / Ctrl+Y: Undo / Redo");
+        ImGui::BulletText("Press Play to test live physics");
+        EndCard();
+        ImGui::NextColumn();
+
+        BeginCard("qg_ws", "WORKSPACES (TOP BAR)", StudioColors::kEmerald);
+        ImGui::BulletText("Scene: Outliner, Inspector, 3D/2D");
+        ImGui::BulletText("World: Terrain sculpt, NavMesh, FX");
+        ImGui::BulletText("Code: Blueprints, Lua, Plugins, HUD");
+        ImGui::BulletText("Audio / Ship: DSP Mixer, Profiler, Export");
+        EndCard();
+
+        BeginCard("qg_start", "TEMPLATES & DOCS", StudioColors::kPurple);
+        ImGui::BulletText("File -> New Blank Project for empty scene");
+        ImGui::BulletText("File -> Browse Templates for 4 starter kits");
+        ImGui::BulletText("Bottom bar toggles Assets, Console, Timeline");
+        ImGui::BulletText("Offline docs: docs/index.html");
+        EndCard();
+        ImGui::Columns(1);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+
+    if (!guide_open) {
+        g_net_ui.show_quick_guide = 0u;
+        g_m6_ui_pending.dirty_show_quick_guide = true;
+        g_m6_ui_pending.show_quick_guide = 0u;
+    }
+}
+
+void DrawHubModal(const StudioLayout& lay) {
+    if (g_hub_sdk_ui.show_hub_modal == 0u) return;
+    DrawDimBackdrop(lay);
+
+    const float mw = std::min(880.0f, lay.win_w - 40.0f);
+    const float mh = std::min(560.0f, lay.win_h - 40.0f);
+    ImGui::SetNextWindowPos(ImVec2((lay.win_w - mw) * 0.5f, (lay.win_h - mh) * 0.5f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(mw, mh), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, StudioColors::kPanel);
+    ImGui::PushStyleColor(ImGuiCol_Border, StudioColors::kBorder);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+
+    bool hub_open = true;
+    if (ImGui::Begin("##BloodHubModal", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) hub_open = false;
+
+        if (g_font_title) ImGui::PushFont(g_font_title);
+        ImGui::Text("Blood Hub");
+        if (g_font_title) ImGui::PopFont();
+        ImGui::SameLine();
+        DrawStatusPill("v1.0", StudioColors::kCrimson, ImVec4(0.878f, 0.243f, 0.322f, 0.16f));
+        ImGui::SameLine(mw - 72.0f);
+        if (ImGui::Button("Close")) hub_open = false;
+        ImGui::TextColored(StudioColors::kMuted, "Choose a blank canvas or launch a ready-made starter template.");
+        ImGui::Spacing();
+
+        const char* kTabs[3] = { "Projects", "Templates", "Installs" };
+        for (int t = 0; t < 3; ++t) {
+            if (t > 0) ImGui::SameLine();
+            const bool active = (g_hub_sdk_ui.hub_tab == static_cast<uint8_t>(t));
+            ImGui::PushStyleColor(ImGuiCol_Button, active ? StudioColors::kCrimson : StudioColors::kCard);
+            ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(1, 1, 1, 1) : StudioColors::kMuted);
+            if (ImGui::Button(kTabs[t], ImVec2(110.0f, 30.0f))) {
+                g_hub_sdk_ui.hub_tab = static_cast<uint8_t>(t);
+                g_m7_ui_pending.dirty_hub_tab = true;
+                g_m7_ui_pending.hub_tab = static_cast<uint8_t>(t);
+            }
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        char proj_buf[33];
+        char inst_buf[33];
+        ActiveProjectDisplayName(proj_buf);
+        CopyBoundedString(inst_buf, sizeof(inst_buf), g_hub_sdk_ui.install_summary, sizeof(g_hub_sdk_ui.install_summary));
+
+        if (g_hub_sdk_ui.hub_tab == 0u) {
+            BeginCard("hub_proj_hero", "START FRESH", StudioColors::kCrimson);
+            if (g_font_bold) ImGui::PushFont(g_font_bold);
+            ImGui::Text("Blank Project (Empty Scene)");
+            if (g_font_bold) ImGui::PopFont();
+            ImGui::TextColored(StudioColors::kMuted, "Zero preset objects, zero lights, zero HUD clutter — ready to build immediately.");
+            ImGui::Spacing();
+            if (AccentButton("Create Blank Project", StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct, ImVec2(190.0f, 32.0f))) {
+                RequestLaunchKit(4u, 5u);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Browse Starter Kits", ImVec2(170.0f, 32.0f))) {
+                g_hub_sdk_ui.hub_tab = 1u;
+                g_m7_ui_pending.dirty_hub_tab = true;
+                g_m7_ui_pending.hub_tab = 1u;
+            }
+            EndCard();
+
+            BeginCard("hub_proj_info", "CURRENT SESSION", StudioColors::kSky);
+            ImGui::Text("Active Project: %s", proj_buf);
+            ImGui::TextColored(StudioColors::kMuted, "Projects: %u  |  Templates: %u  |  Extensions: %u/%u ON",
+                               g_hub_sdk_ui.project_count,
+                               (g_hub_sdk_ui.kit_count > 0u) ? g_hub_sdk_ui.kit_count : 5u,
+                               g_hub_sdk_ui.ext_enabled,
+                               g_hub_sdk_ui.ext_total);
+            EndCard();
+        } else if (g_hub_sdk_ui.hub_tab == 1u) {
+            BeginCard("hub_blank_banner", "BLANK PROJECT", StudioColors::kText);
+            ImGui::TextColored(StudioColors::kMuted, "Clean empty scene (0 objects, 0 lights, 0 preset HUD) - build from scratch.");
+            ImGui::Spacing();
+            if (AccentButton("Launch Blank", StudioColors::kCrimson, StudioColors::kCrimsonHov, StudioColors::kCrimsonAct, ImVec2(140.0f, 0.0f))) {
+                RequestLaunchKit(4u, 5u);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Scaffold", ImVec2(110.0f, 0.0f))) {
+                g_hub_sdk_ui.selected_kit = 4u;
+                g_m7_ui_pending.dirty_selected_kit = true;
+                g_m7_ui_pending.selected_kit = 4u;
+                g_m7_ui_pending.act_scaffold_kit = 5u;
+            }
+            EndCard();
+
+            struct KitCard { const char* name; const char* tag; const char* desc; ImVec4 col; };
+            static const KitCard kKits[4] = {
+                { "FPS Arena", "3D", "Cover arena, target orbs, crosshair HUD & InputMap.", StudioColors::kSky },
+                { "Third-Person Action", "3D", "Hero character, follow camera, braziers & combo HUD.", StudioColors::kAmber },
+                { "2D Platformer", "2D", "Tilemap2D, Light2D torches, coins & 2D physics.", StudioColors::kEmerald },
+                { "Top-Down RPG", "3D", "Isometric shrines, AI/NavMesh, quest & minimap HUD.", StudioColors::kPurple },
+            };
+            ImGui::Columns(2, "hub_kits_grid", false);
+            for (int k = 0; k < 4; ++k) {
+                char cid[16];
+                std::snprintf(cid, sizeof(cid), "kit_card_%d", k);
+                BeginCard(cid, kKits[k].tag, kKits[k].col);
+                ImGui::PushID(k);
+                if (g_font_bold) ImGui::PushFont(g_font_bold);
+                ImGui::TextColored(kKits[k].col, "%s", kKits[k].name);
+                if (g_font_bold) ImGui::PopFont();
+                ImGui::TextWrapped("%s", kKits[k].desc);
+                ImGui::Spacing();
+                if (AccentButton("Launch", kKits[k].col, kKits[k].col, kKits[k].col, ImVec2(96.0f, 0.0f))) {
+                    RequestLaunchKit(static_cast<uint8_t>(k), static_cast<uint8_t>(k + 1));
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Scaffold", ImVec2(96.0f, 0.0f))) {
+                    g_hub_sdk_ui.selected_kit = static_cast<uint8_t>(k);
+                    g_m7_ui_pending.dirty_selected_kit = true;
+                    g_m7_ui_pending.selected_kit = static_cast<uint8_t>(k);
+                    g_m7_ui_pending.act_scaffold_kit = static_cast<uint8_t>(k + 1);
+                }
+                ImGui::PopID();
+                EndCard();
+                if (k == 1) ImGui::NextColumn();
+            }
+            ImGui::Columns(1);
+        } else {
+            BeginCard("hub_inst_card", "TOOLCHAIN & DOCS", StudioColors::kEmerald);
+            ImGui::Text("Installed Toolchains: %u", g_hub_sdk_ui.install_count);
+            ImGui::Text("Summary: %s", (inst_buf[0] != '\0') ? inst_buf : "Blood 0.0.26 ready (DX12 + Linux + Wasm32)");
+            ImGui::TextColored(StudioColors::kMuted, "Offline Documentation: docs/index.html");
+            EndCard();
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+
+    if (!hub_open) {
+        g_hub_sdk_ui.show_hub_modal = 0u;
+        g_m7_ui_pending.dirty_show_hub_modal = true;
+        g_m7_ui_pending.show_hub_modal = 0u;
     }
 }
 
@@ -3045,17 +4896,23 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
                   const ConsoleEntry* logs, size_t log_count,
                   EditorUiState* ui,
                   AudioMixerState* audio_ui,
-                  ScriptStudioState* script_ui) {
+                  ScriptStudioState* script_ui,
+                  const StudioLayout& lay) {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
-    DrawGameUiQuadsImGui();
-
-    if (audio_ui) {
-        audio_ui->act_trigger_sfx = 0u;
+    if (!g_workspace_auto_synced) {
+        g_workspace_auto_synced = true;
+        if (g_has_net_ui && g_net_ui.show_frustums != 0u && g_has_world_ui && g_world_ui.world_mode != 0u) {
+            g_workspace = StudioWorkspace::Ship;
+            g_ship_right_tab = 1;
+        }
     }
+
+    DrawGameUiQuadsImGui(lay);
+
+    if (audio_ui) audio_ui->act_trigger_sfx = 0u;
     if (script_ui) {
         script_ui->act_bp_run = 0u;
         script_ui->act_lua_reload = 0u;
@@ -3067,7 +4924,7 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
         return;
     }
 
-    // Reset all one-shot actions before rendering new UI events.
+    // Reset one-shot actions before collecting this frame's UI interactions.
     ui->sel_changed = 0u;
     ui->act_spawn_mesh = 0u;
     ui->act_duplicate = 0u;
@@ -3082,934 +4939,6 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
     ui->act_reparent_root = 0u;
     ui->act_toggle_seq = 0u;
 
-    // 1. Top Toolbar (M1 + M2 Render/Post/2D/Sequencer controls)
-    if (ImGui::Begin("Toolbar", nullptr, ImGuiWindowFlags_NoScrollbar)) {
-        auto toggle_btn = [&](const char* label, bool active, const ImVec4& col) -> bool {
-            if (active) ImGui::PushStyleColor(ImGuiCol_Button, col);
-            const bool pressed = ImGui::Button(label);
-            if (active) ImGui::PopStyleColor();
-            return pressed;
-        };
-
-        const ImVec4 active_blue(0.24f, 0.45f, 0.78f, 1.0f);
-        const ImVec4 active_teal(0.14f, 0.56f, 0.62f, 1.0f);
-
-        if (toggle_btn("Select (Q)", ui->gizmo_mode == 0u, active_blue)) ui->gizmo_mode = 0u;
-        ImGui::SameLine();
-        if (toggle_btn("Move (W)", ui->gizmo_mode == 1u, active_blue)) ui->gizmo_mode = 1u;
-        ImGui::SameLine();
-        if (toggle_btn("Rotate (E)", ui->gizmo_mode == 2u, active_blue)) ui->gizmo_mode = 2u;
-        ImGui::SameLine();
-        if (toggle_btn("Scale (R)", ui->gizmo_mode == 3u, active_blue)) ui->gizmo_mode = 3u;
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-
-        if (ui->is_playing != 0u) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.20f, 0.26f, 1.0f));
-            if (ImGui::Button("Stop")) ui->act_toggle_play = 1u;
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            if (ImGui::Button(ui->is_paused != 0u ? "Resume" : "Pause")) ui->act_toggle_pause = 1u;
-            ImGui::SameLine();
-            if (ImGui::Button("Step")) ui->act_step_frame = 1u;
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.34f, 1.0f));
-            if (ImGui::Button("Play")) ui->act_toggle_play = 1u;
-            ImGui::PopStyleColor();
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-
-        ImGui::BeginDisabled(ui->can_undo == 0u || ui->is_playing != 0u);
-        if (ImGui::Button("Undo")) ui->act_undo = 1u;
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(ui->can_redo == 0u || ui->is_playing != 0u);
-        if (ImGui::Button("Redo")) ui->act_redo = 1u;
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-
-        ImGui::BeginDisabled(ui->is_playing != 0u);
-        if (ImGui::Button("Save")) ui->act_save = 1u;
-        ImGui::SameLine();
-        if (ImGui::Button("Load")) ui->act_load = 1u;
-        ImGui::EndDisabled();
-
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-        const bool zero_alloc = (ui->frame_heap_allocs == 0u);
-        const ImVec4 alloc_col = zero_alloc
-            ? ImVec4(0.18f, 0.80f, 0.44f, 1.0f)
-            : ImVec4(0.96f, 0.65f, 0.14f, 1.0f);
-        ImGui::TextColored(alloc_col, "Alloc/f: %llu", static_cast<unsigned long long>(ui->frame_heap_allocs));
-
-        // Second row: M2 Render Path, Shading Modes, 2D Toggle, Post Flags, Sequencer.
-        if (toggle_btn("Fwd+", ui->render_path == 0u, active_blue)) ui->render_path = 0u;
-        ImGui::SameLine();
-        if (toggle_btn("Deferred", ui->render_path == 1u, active_blue)) ui->render_path = 1u;
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-
-        if (toggle_btn("Lit", ui->shading_mode == 0u, active_blue)) ui->shading_mode = 0u;
-        ImGui::SameLine();
-        if (toggle_btn("Normals", ui->shading_mode == 1u, active_blue)) ui->shading_mode = 1u;
-        ImGui::SameLine();
-        if (toggle_btn("Wire", ui->shading_mode == 2u, active_blue)) ui->shading_mode = 2u;
-        ImGui::SameLine();
-        if (toggle_btn("Clusters", ui->shading_mode == 3u, active_blue)) ui->shading_mode = 3u;
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-
-        if (toggle_btn("2D", ui->mode_2d != 0u, active_teal)) {
-            ui->mode_2d = (ui->mode_2d != 0u) ? 0u : 1u;
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-
-        if (toggle_btn("Shadows", ui->enable_shadows != 0u, active_teal)) {
-            ui->enable_shadows = (ui->enable_shadows != 0u) ? 0u : 1u;
-        }
-        ImGui::SameLine();
-        if (toggle_btn("SSAO", ui->enable_ssao != 0u, active_teal)) {
-            ui->enable_ssao = (ui->enable_ssao != 0u) ? 0u : 1u;
-        }
-        ImGui::SameLine();
-        if (toggle_btn("Bloom", ui->enable_bloom != 0u, active_teal)) {
-            ui->enable_bloom = (ui->enable_bloom != 0u) ? 0u : 1u;
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-
-        if (ImGui::Button(ui->seq_playing != 0u ? "Seq Pause" : "Seq Play")) {
-            ui->act_toggle_seq = 1u;
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%.1f/%.1fs | %.1f FPS  %.2f ms  %u dc  %u tris",
-                            static_cast<double>(ui->seq_time),
-                            static_cast<double>(ui->seq_duration),
-                            static_cast<double>(ui->fps),
-                            static_cast<double>(ui->frame_ms),
-                            ui->draw_calls,
-                            ui->tri_count);
-    }
-    ImGui::End();
-
-    // 2. Outliner Panel
-    if (ImGui::Begin("Outliner")) {
-        ImGui::Text("Entities: %u  Lights: %u  Sprites: %u",
-                    ui->entity_count, ui->active_light_count, ui->active_sprite_count);
-        ImGui::Separator();
-
-        ImGui::BeginDisabled(ui->is_playing != 0u);
-        if (ImGui::Button("+ Spawn")) {
-            ImGui::OpenPopup("SpawnMeshPopup");
-        }
-        if (ImGui::BeginPopup("SpawnMeshPopup")) {
-            if (ImGui::MenuItem("Cube"))     ui->act_spawn_mesh = 1u;
-            if (ImGui::MenuItem("Sphere"))   ui->act_spawn_mesh = 2u;
-            if (ImGui::MenuItem("Cylinder")) ui->act_spawn_mesh = 4u;
-            if (ImGui::MenuItem("Capsule"))  ui->act_spawn_mesh = 5u;
-            if (ImGui::MenuItem("Torus"))    ui->act_spawn_mesh = 6u;
-            ImGui::EndPopup();
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(ui->selected_entity_id == kNoEntityId);
-        if (ImGui::Button("Dup")) ui->act_duplicate = 1u;
-        ImGui::SameLine();
-        if (ImGui::Button("Del")) ui->act_delete = 1u;
-        ImGui::SameLine();
-        if (ImGui::Button("Unparent")) ui->act_reparent_root = 1u;
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
-
-        ImGui::Separator();
-        if (hierarchy && hier_count > 0u) {
-            for (size_t i = 0u; i < hier_count; ++i) {
-                const HierarchyItem& item = hierarchy[i];
-                char name_buf[33];
-                CopyBoundedString(name_buf, sizeof(name_buf), item.name, sizeof(item.name));
-                if (name_buf[0] == '\0') {
-                    std::snprintf(name_buf, sizeof(name_buf), "Entity_%u", item.entity_id);
-                }
-                const float indent = static_cast<float>(item.depth) * 14.0f;
-                if (indent > 0.0f) ImGui::Indent(indent);
-                ImGui::PushID(static_cast<int>(item.entity_id));
-                const bool is_sel = (item.entity_id == ui->selected_entity_id);
-                if (ImGui::Selectable(name_buf, is_sel)) {
-                    ui->selected_entity_id = item.entity_id;
-                }
-                for (const CollaboratorBadge& badge : g_collab_badges) {
-                    if (badge.active != 0u &&
-                        badge.locked_entity_id != 0u &&
-                        badge.locked_entity_id != kNoEntityId &&
-                        badge.locked_entity_id == item.entity_id) {
-                        char badge_name[25];
-                        CopyBoundedString(badge_name, sizeof(badge_name), badge.name, sizeof(badge.name));
-                        if (badge_name[0] == '\0') {
-                            std::snprintf(badge_name, sizeof(badge_name), "Peer%u", badge.peer_id);
-                        }
-                        const float br = std::isfinite(badge.color_r) ? std::clamp(badge.color_r, 0.0f, 1.0f) : 0.4f;
-                        const float bg = std::isfinite(badge.color_g) ? std::clamp(badge.color_g, 0.0f, 1.0f) : 0.8f;
-                        const float bb = std::isfinite(badge.color_b) ? std::clamp(badge.color_b, 0.0f, 1.0f) : 1.0f;
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(br, bg, bb, 1.0f), "[%s]", badge_name);
-                    }
-                }
-                ImGui::PopID();
-                if (indent > 0.0f) ImGui::Unindent(indent);
-            }
-        } else {
-            ImGui::TextDisabled("Empty scene.");
-        }
-    }
-    ImGui::End();
-
-    // 3. Inspector Panel
-    if (ImGui::Begin("Inspector")) {
-        if (ui->is_playing != 0u) {
-            ImGui::TextColored(ImVec4(0.28f, 0.86f, 0.52f, 1.0f),
-                               ui->is_paused != 0u ? "PIE Paused" : "Play-In-Editor Active");
-            ImGui::TextDisabled("Press Stop to restore editor scene.");
-        } else if (ui->selected_entity_id != kNoEntityId) {
-            ImGui::Text("Entity #%u  (Preset %u, Brush %u)",
-                        ui->selected_entity_id,
-                        static_cast<unsigned>(ui->active_material_preset),
-                        static_cast<unsigned>(ui->tilemap_brush));
-            ImGui::Separator();
-
-            float pos[3] = { ui->sel_px, ui->sel_py, ui->sel_pz };
-            float rot[3] = { ui->sel_rx, ui->sel_ry, ui->sel_rz };
-            float scale[3] = { ui->sel_sx, ui->sel_sy, ui->sel_sz };
-            float albedo[3] = { ui->sel_r, ui->sel_g, ui->sel_b };
-
-            if (ImGui::DragFloat3("Position", pos, 0.05f)) {
-                ui->sel_px = pos[0]; ui->sel_py = pos[1]; ui->sel_pz = pos[2];
-                ui->sel_changed = 1u;
-            }
-            if (ImGui::DragFloat3("Rotation", rot, 0.5f)) {
-                ui->sel_rx = rot[0]; ui->sel_ry = rot[1]; ui->sel_rz = rot[2];
-                ui->sel_changed = 1u;
-            }
-            if (ImGui::DragFloat3("Scale", scale, 0.02f, 0.05f, 100.0f)) {
-                ui->sel_sx = scale[0]; ui->sel_sy = scale[1]; ui->sel_sz = scale[2];
-                ui->sel_changed = 1u;
-            }
-
-            ImGui::Separator();
-            ImGui::Text("OpenPBR Material");
-            if (ImGui::ColorEdit3("Albedo", albedo)) {
-                ui->sel_r = albedo[0]; ui->sel_g = albedo[1]; ui->sel_b = albedo[2];
-                ui->sel_changed = 1u;
-            }
-            if (ImGui::SliderFloat("Metallic", &ui->sel_metallic, 0.0f, 1.0f)) {
-                ui->sel_changed = 1u;
-            }
-            if (ImGui::SliderFloat("Roughness", &ui->sel_roughness, 0.04f, 1.0f)) {
-                ui->sel_changed = 1u;
-            }
-            if (ImGui::SliderFloat("Emissive", &ui->sel_emissive, 0.0f, 10.0f)) {
-                ui->sel_changed = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("Select an entity in the viewport\nor Outliner to inspect.");
-        }
-    }
-    ImGui::End();
-
-    // 4. Content Browser Panel
-    if (ImGui::Begin("Content Browser")) {
-        if (assets && asset_count > 0u) {
-            for (size_t i = 0u; i < asset_count; ++i) {
-                const AssetEntry& a = assets[i];
-                char label_buf[73];
-                CopyBoundedString(label_buf, sizeof(label_buf), a.label, sizeof(a.label));
-                ImVec4 badge_col{};
-                const char* badge = AssetKindBadge(a.kind, badge_col);
-                ImGui::TextColored(badge_col, "[%s]", badge);
-                ImGui::SameLine();
-                ImGui::Text("%s (#%u)", label_buf, a.id);
-            }
-        } else {
-            ImGui::TextDisabled("No assets indexed.");
-        }
-    }
-    ImGui::End();
-
-    // 5. Console Panel
-    if (ImGui::Begin("Console")) {
-        if (logs && log_count > 0u) {
-            for (size_t i = 0u; i < log_count; ++i) {
-                const ConsoleEntry& entry = logs[i];
-                char text_buf[129];
-                CopyBoundedString(text_buf, sizeof(text_buf), entry.text, sizeof(entry.text));
-                ImVec4 col(0.84f, 0.87f, 0.92f, 1.0f);
-                const char* tag = "INFO";
-                if (entry.level == 1u) {
-                    col = ImVec4(0.96f, 0.72f, 0.22f, 1.0f);
-                    tag = "WARN";
-                } else if (entry.level >= 2u) {
-                    col = ImVec4(0.95f, 0.34f, 0.38f, 1.0f);
-                    tag = "ERR ";
-                }
-                ImGui::TextColored(col, "[%s] %s", tag, text_buf);
-            }
-        } else {
-            ImGui::TextDisabled("Console clean.");
-        }
-    }
-    ImGui::End();
-
-    // 6. Shader / Material Graph Panel
-    if (ImGui::Begin("Shader / Material Graph")) {
-        static const char* kPresets[] = {
-            "0: Studio Terrazzo",
-            "1: Honed Marble",
-            "2: Brushed Brass",
-            "3: Matte Ceramic",
-            "4: Anodized Slate",
-            "5: Emissive Beacon",
-        };
-        int preset_idx = std::clamp(static_cast<int>(ui->active_material_preset), 0, 5);
-        if (ImGui::Combo("Material Preset", &preset_idx, kPresets, 6)) {
-            ui->active_material_preset = static_cast<uint8_t>(preset_idx);
-        }
-        ImGui::Separator();
-        ImGui::TextDisabled("OpenPBR Graph Nodes");
-        ImGui::BulletText("Albedo RGB: (%.2f, %.2f, %.2f)",
-                          static_cast<double>(ui->sel_r),
-                          static_cast<double>(ui->sel_g),
-                          static_cast<double>(ui->sel_b));
-        ImGui::BulletText("Metallic:   %.2f  -> Fresnel F0", static_cast<double>(ui->sel_metallic));
-        ImGui::BulletText("Roughness:  %.2f  -> GGX NDF", static_cast<double>(ui->sel_roughness));
-        ImGui::BulletText("Emissive:   %.2f  -> HDR Bloom", static_cast<double>(ui->sel_emissive));
-        if (ui->selected_entity_id != kNoEntityId && ui->is_playing == 0u) {
-            ImGui::Separator();
-            if (ImGui::SliderFloat("Graph Metallic", &ui->sel_metallic, 0.0f, 1.0f)) ui->sel_changed = 1u;
-            if (ImGui::SliderFloat("Graph Roughness", &ui->sel_roughness, 0.04f, 1.0f)) ui->sel_changed = 1u;
-            if (ImGui::SliderFloat("Graph Emissive", &ui->sel_emissive, 0.0f, 10.0f)) ui->sel_changed = 1u;
-        }
-    }
-    ImGui::End();
-
-    // 7. Sequencer Panel
-    if (ImGui::Begin("Sequencer")) {
-        if (ImGui::Button(ui->seq_playing != 0u ? "Pause##seq" : "Play##seq")) {
-            ui->act_toggle_seq = 1u;
-        }
-        ImGui::SameLine();
-        const float max_dur = std::max(ui->seq_duration, 0.1f);
-        ImGui::Text("%.2f / %.2f s", static_cast<double>(ui->seq_time), static_cast<double>(max_dur));
-        const float frac = std::clamp(ui->seq_time / max_dur, 0.0f, 1.0f);
-        ImGui::ProgressBar(frac, ImVec2(-1.0f, 14.0f));
-        ImGui::SliderFloat("Scrub (s)", &ui->seq_time, 0.0f, max_dur);
-        ImGui::Separator();
-        ImGui::TextDisabled("Tracks: Transform | Camera | Light | Audio Cue");
-    }
-    ImGui::End();
-
-    // 8. Tilemap Painter Panel
-    if (ImGui::Begin("Tilemap Painter")) {
-        bool is_2d = (ui->mode_2d != 0u);
-        if (ImGui::Checkbox("2D Viewport Mode", &is_2d)) {
-            ui->mode_2d = is_2d ? 1u : 0u;
-        }
-        static const char* kBrushes[] = { "Erase (0)", "Turf Block (1)", "Stone (2)", "Brick (3)", "Platform (4)" };
-        int brush = std::clamp(static_cast<int>(ui->tilemap_brush), 0, 4);
-        if (ImGui::Combo("Tile Brush", &brush, kBrushes, 5)) {
-            ui->tilemap_brush = static_cast<uint8_t>(brush);
-        }
-        ImGui::Separator();
-        ImGui::Text("Active Sprites: %u", ui->active_sprite_count);
-        ImGui::TextDisabled("4-bit NESW auto-tiling bevel + Light2D active.");
-    }
-    ImGui::End();
-
-    // 9. Blueprints Panel
-    if (ImGui::Begin("Blueprints")) {
-        if (script_ui) {
-            ImGui::Text("Nodes: %u  |  VM Ops: %u", script_ui->bp_node_count, script_ui->bp_op_count);
-            const uint32_t budget = std::max(script_ui->bp_step_budget, 1u);
-            const float step_frac = std::clamp(
-                static_cast<float>(script_ui->bp_last_steps) / static_cast<float>(budget), 0.0f, 1.0f);
-            ImGui::Text("Last Steps: %u / %u", script_ui->bp_last_steps, script_ui->bp_step_budget);
-            ImGui::ProgressBar(step_frac, ImVec2(-1.0f, 12.0f));
-            if (ImGui::Button("Run Blueprint Tick")) {
-                script_ui->act_bp_run = 1u;
-            }
-            ImGui::SameLine();
-            bool hud = (script_ui->hud_overlay_mode != 0u);
-            if (ImGui::Checkbox("Studio HUD Overlay", &hud)) {
-                script_ui->hud_overlay_mode = hud
-                    ? ((g_has_world_ui && g_world_ui.world_mode != 0u) ? 2u : 1u)
-                    : 0u;
-            }
-        } else {
-            ImGui::TextDisabled("Blueprint state unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 10. Script Editor Panel (Lua 5.1)
-    if (ImGui::Begin("Script Editor")) {
-        if (script_ui) {
-            ImGui::Text("Lua 5.1 Scripts: %u", script_ui->lua_script_count);
-            ImGui::Text("Last Calls: %u  |  Reloads: %u",
-                        script_ui->lua_last_steps, script_ui->lua_reload_count);
-            const bool clean = (script_ui->lua_error_count == 0u);
-            ImGui::TextColored(
-                clean ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.95f, 0.34f, 0.38f, 1.0f),
-                "Errors: %u", script_ui->lua_error_count);
-            if (ImGui::Button("Reload Lua")) {
-                script_ui->act_lua_reload = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("Lua runtime state unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 11. Audio Mixer & Bus DSP Rack Panel
-    if (ImGui::Begin("Audio Mixer & Bus DSP Rack")) {
-        if (audio_ui) {
-            static const char* kDspPresets[] = {
-                "Studio Flat",
-                "Cathedral Hall",
-                "Radio Lo-Fi",
-                "Underwater Muffled",
-            };
-            int dsp_idx = std::clamp(static_cast<int>(audio_ui->dsp_preset), 0, 3);
-            if (ImGui::Combo("DSP Preset", &dsp_idx, kDspPresets, 4)) {
-                audio_ui->dsp_preset = static_cast<uint8_t>(dsp_idx);
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Trigger SFX")) {
-                audio_ui->act_trigger_sfx = 1u;
-            }
-
-            ImGui::Text("Voices: %u  |  Captured: %u fr  |  LUFS: %.1f  |  dBTP: %.1f",
-                        audio_ui->active_voices,
-                        audio_ui->captured_frames,
-                        static_cast<double>(std::isfinite(audio_ui->integrated_lufs) ? audio_ui->integrated_lufs : -99.9f),
-                        static_cast<double>(std::isfinite(audio_ui->true_peak_dbtp) ? audio_ui->true_peak_dbtp : -99.9f));
-            ImGui::Separator();
-
-            static const char* kBusLabels[4] = { "Master", "SFX", "Music", "UI" };
-            for (int bi = 0; bi < 4; ++bi) {
-                ImGui::PushID(bi);
-                const uint8_t bit = static_cast<uint8_t>(1u << bi);
-                const bool muted = (audio_ui->bus_mute_mask & bit) != 0u;
-                const bool solo = (audio_ui->bus_solo_mask & bit) != 0u;
-
-                ImGui::Text("%-6s", kBusLabels[bi]);
-                ImGui::SameLine(72.0f);
-                ImGui::SetNextItemWidth(110.0f);
-                ImGui::SliderFloat("##gain", &audio_ui->bus_gain[bi], 0.0f, 2.0f, "%.2f");
-                ImGui::SameLine();
-                if (muted) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.22f, 0.26f, 1.0f));
-                if (ImGui::Button("M")) audio_ui->bus_mute_mask = static_cast<uint8_t>(audio_ui->bus_mute_mask ^ bit);
-                if (muted) ImGui::PopStyleColor();
-                ImGui::SameLine();
-                if (solo) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.62f, 0.16f, 1.0f));
-                if (ImGui::Button("S")) audio_ui->bus_solo_mask = static_cast<uint8_t>(audio_ui->bus_solo_mask ^ bit);
-                if (solo) ImGui::PopStyleColor();
-
-                const float peak = std::isfinite(audio_ui->bus_peak[bi])
-                    ? std::clamp(audio_ui->bus_peak[bi], 0.0f, 1.0f) : 0.0f;
-                const float rms = std::isfinite(audio_ui->bus_rms[bi])
-                    ? std::clamp(audio_ui->bus_rms[bi], 0.0f, peak) : 0.0f;
-                ImVec4 meter_col(0.18f, 0.84f, 0.52f, 1.0f);
-                if (peak >= 0.84f) meter_col = ImVec4(0.93f, 0.28f, 0.34f, 1.0f);
-                else if (peak >= 0.58f) meter_col = ImVec4(0.96f, 0.73f, 0.19f, 1.0f);
-
-                char overlay[32];
-                std::snprintf(overlay, sizeof(overlay), "PK %.0f%%  RMS %.0f%%",
-                              static_cast<double>(peak * 100.0f),
-                              static_cast<double>(rms * 100.0f));
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, meter_col);
-                ImGui::ProgressBar(peak, ImVec2(-1.0f, 10.0f), overlay);
-                ImGui::PopStyleColor();
-                ImGui::PopID();
-            }
-
-            ImGui::Separator();
-            ImGui::TextDisabled("3-Band EQ / LPF / FDN Reverb");
-            ImGui::SliderFloat("EQ Low (dB)", &audio_ui->eq_low_db, -12.0f, 12.0f);
-            ImGui::SliderFloat("EQ Mid (dB)", &audio_ui->eq_mid_db, -12.0f, 12.0f);
-            ImGui::SliderFloat("EQ High (dB)", &audio_ui->eq_high_db, -12.0f, 12.0f);
-            ImGui::SliderFloat("LPF Cutoff (Hz)", &audio_ui->lpf_cutoff_hz, 120.0f, 20000.0f);
-            ImGui::SliderFloat("LPF Resonance", &audio_ui->lpf_resonance, 0.1f, 4.0f);
-            ImGui::SliderFloat("Reverb Wet", &audio_ui->reverb_wet, 0.0f, 1.0f);
-            ImGui::SliderFloat("Reverb Decay (s)", &audio_ui->reverb_decay_s, 0.1f, 6.0f);
-        } else {
-            ImGui::TextDisabled("Audio mixer state unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 12. Plugins Panel
-    if (ImGui::Begin("Plugins")) {
-        if (script_ui) {
-            const bool loaded = (script_ui->plugin_loaded != 0u);
-            ImGui::TextColored(
-                loaded ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.74f, 0.78f, 0.86f, 1.0f),
-                "Status: %s  (ABI v%u)", loaded ? "Loaded" : "Unloaded", script_ui->plugin_abi_version);
-            ImGui::Text("Reloads: %u  |  Snapshot: %u bytes",
-                        script_ui->plugin_reload_count, script_ui->plugin_snapshot_bytes);
-            if (ImGui::Button("Reload Plugin")) {
-                script_ui->act_plugin_reload = 1u;
-            }
-            ImGui::Separator();
-            ImGui::TextDisabled("Physics Telemetry");
-            ImGui::Text("3D Bodies: %u  |  Contacts: %u  |  2D Bodies: %u",
-                        script_ui->physics_body_count,
-                        script_ui->physics_contact_count,
-                        script_ui->physics_2d_body_count);
-        } else {
-            ImGui::TextDisabled("Plugin state unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 13. Terrain & World Panel (M4)
-    if (ImGui::Begin("Terrain & World")) {
-        if (g_has_world_ui) {
-            bool wmode = (g_world_ui.world_mode != 0u);
-            if (ImGui::Checkbox("Open-World Mode", &wmode)) {
-                g_world_ui.world_mode = wmode ? 1u : 0u;
-                g_world_ui_pending.dirty_world_mode = true;
-                g_world_ui_pending.world_mode = g_world_ui.world_mode;
-            }
-            ImGui::Text("Terrain Res: %ux%u  |  Erosion Iters: %u",
-                        g_world_ui.terrain_res, g_world_ui.terrain_res, g_world_ui.erosion_iters);
-            ImGui::Text("Voxel Tris: %u  |  Foliage: %u",
-                        g_world_ui.voxel_tris, g_world_ui.foliage_count);
-            ImGui::Text("Partition Cells: %u / %u  |  Spline Pts: %u",
-                        g_world_ui.loaded_cells, g_world_ui.total_cells, g_world_ui.spline_points);
-            ImGui::Separator();
-            static const char* kTerrainBrushes[] = { "Raise (0)", "Lower (1)", "Smooth (2)", "Flatten (3)", "Splat (4)" };
-            int tbrush = std::clamp(static_cast<int>(g_world_ui.brush_mode), 0, 4);
-            if (ImGui::Combo("Sculpt Brush", &tbrush, kTerrainBrushes, 5)) {
-                g_world_ui.brush_mode = static_cast<uint8_t>(tbrush);
-                g_world_ui_pending.dirty_brush_mode = true;
-                g_world_ui_pending.brush_mode = g_world_ui.brush_mode;
-            }
-            if (ImGui::SliderFloat("Brush Radius", &g_world_ui.brush_radius, 0.5f, 12.0f)) {
-                g_world_ui_pending.dirty_brush_radius = true;
-                g_world_ui_pending.brush_radius = g_world_ui.brush_radius;
-            }
-            if (ImGui::SliderFloat("Wind Strength", &g_world_ui.wind_strength, 0.0f, 3.0f)) {
-                g_world_ui_pending.dirty_wind_strength = true;
-                g_world_ui_pending.wind_strength = g_world_ui.wind_strength;
-            }
-            if (ImGui::Button("Run Hydraulic Erosion")) {
-                g_world_ui.act_erode = 1u;
-                g_world_ui_pending.act_erode = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("World telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 14. Blood FX Panel (M4)
-    if (ImGui::Begin("Blood FX")) {
-        if (g_has_world_ui) {
-            bool show_pt = (g_world_ui.show_particles != 0u);
-            if (ImGui::Checkbox("Show Particles", &show_pt)) {
-                g_world_ui.show_particles = show_pt ? 1u : 0u;
-                g_world_ui_pending.dirty_show_particles = true;
-                g_world_ui_pending.show_particles = g_world_ui.show_particles;
-            }
-            ImGui::Text("Emitters: %u  |  Active Particles: %u",
-                        g_world_ui.particle_emitters, g_world_ui.active_particles);
-            ImGui::TextDisabled("GPU Compute Shader: cs_5_0 [numthreads(64,1,1)]");
-            ImGui::TextDisabled("Additive radial glow billboards active.");
-        } else {
-            ImGui::TextDisabled("Blood FX telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 15. AI & NavMesh Panel (M4)
-    if (ImGui::Begin("AI & NavMesh")) {
-        if (g_has_world_ui) {
-            bool show_nav = (g_world_ui.show_navmesh != 0u);
-            if (ImGui::Checkbox("Show NavMesh Overlay", &show_nav)) {
-                g_world_ui.show_navmesh = show_nav ? 1u : 0u;
-                g_world_ui_pending.dirty_show_navmesh = true;
-                g_world_ui_pending.show_navmesh = g_world_ui.show_navmesh;
-            }
-            ImGui::Text("Walkable Cells: %u  |  Path Pts: %u",
-                        g_world_ui.nav_walkable_cells, g_world_ui.nav_path_points);
-            ImGui::Text("Crowd Agents: %u  |  BT Ticks: %u",
-                        g_world_ui.crowd_agents, g_world_ui.ai_bt_ticks);
-            ImGui::TextColored(ImVec4(0.24f, 0.84f, 0.52f, 1.0f), "FSM State Machine: Proved");
-            if (ImGui::Button("Bake NavMesh")) {
-                g_world_ui.act_bake_nav = 1u;
-                g_world_ui_pending.act_bake_nav = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("AI & NavMesh telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 16. UI Designer Panel (M4)
-    if (ImGui::Begin("UI Designer")) {
-        if (g_has_world_ui) {
-            bool show_ui = (g_world_ui.show_game_ui != 0u);
-            if (ImGui::Checkbox("Show Game HUD", &show_ui)) {
-                g_world_ui.show_game_ui = show_ui ? 1u : 0u;
-                g_world_ui_pending.dirty_show_game_ui = true;
-                g_world_ui_pending.show_game_ui = g_world_ui.show_game_ui;
-            }
-            ImGui::Text("Retained Nodes: %u", g_world_ui.ui_node_count);
-            ImGui::TextDisabled("Schema: .bui.json (v1) via BackgroundDrawList");
-        } else {
-            ImGui::TextDisabled("UI Designer telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 17. Input Map Panel (M4)
-    if (ImGui::Begin("Input Map")) {
-        if (g_has_world_ui) {
-            ImGui::Text("Actions: %u", g_world_ui.input_action_count);
-            const bool clean = (g_world_ui.input_conflict_count == 0u);
-            ImGui::TextColored(
-                clean ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.95f, 0.34f, 0.38f, 1.0f),
-                "Conflicts: %u", g_world_ui.input_conflict_count);
-            if (ImGui::Button("Rebind Demo")) {
-                g_world_ui.act_rebind_demo = 1u;
-                g_world_ui_pending.act_rebind_demo = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("Input Map telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 18. Profiler & Flamegraph Panel (M5)
-    if (ImGui::Begin("Profiler & Flamegraph")) {
-        if (g_has_prof_ui) {
-            bool rec = (g_prof_ui.recording != 0u);
-            if (ImGui::Checkbox("Recording", &rec)) {
-                g_prof_ui.recording = rec ? 1u : 0u;
-                g_m5_ui_pending.dirty_recording = true;
-                g_m5_ui_pending.recording = g_prof_ui.recording;
-            }
-            ImGui::SameLine();
-            const bool zero_ok = (g_prof_ui.zero_alloc_violations == 0u);
-            if (zero_ok) {
-                ImGui::TextColored(ImVec4(0.24f, 0.84f, 0.52f, 1.0f), "ZERO-ALLOC OK");
-            } else {
-                ImGui::TextColored(ImVec4(0.96f, 0.73f, 0.19f, 1.0f), "VIOL: %llu",
-                                   static_cast<unsigned long long>(g_prof_ui.zero_alloc_violations));
-            }
-
-            float fallback_hist[8] = {};
-            const float* hist_ptr = nullptr;
-            int hist_count = 0;
-            if (!g_frame_history_ms.empty()) {
-                hist_ptr = g_frame_history_ms.data();
-                hist_count = static_cast<int>(std::min<size_t>(g_frame_history_ms.size(), kMaxFrameHistory));
-            } else {
-                for (int i = 0; i < 8; ++i) {
-                    fallback_hist[i] = std::isfinite(g_prof_ui.history_ms[i]) ? std::max(0.0f, g_prof_ui.history_ms[i]) : 0.0f;
-                }
-                hist_ptr = fallback_hist;
-                hist_count = 8;
-            }
-            float hist_max = 20.0f;
-            for (int i = 0; i < hist_count; ++i) {
-                if (std::isfinite(hist_ptr[i]) && hist_ptr[i] > hist_max) {
-                    hist_max = hist_ptr[i];
-                }
-            }
-            ImGui::PlotHistogram("##frame_history", hist_ptr, hist_count, 0,
-                                 "Frame ms (16.67 ms = 60 FPS)", 0.0f, hist_max, ImVec2(-1.0f, 68.0f));
-
-            const float cpu_ms = std::isfinite(g_prof_ui.cpu_frame_us) ? (g_prof_ui.cpu_frame_us * 0.001f) : 0.0f;
-            const float gpu_ms = std::isfinite(g_prof_ui.gpu_frame_us) ? (g_prof_ui.gpu_frame_us * 0.001f) : 0.0f;
-            const float p50 = std::isfinite(g_prof_ui.p50_frame_ms) ? g_prof_ui.p50_frame_ms : 0.0f;
-            const float p95 = std::isfinite(g_prof_ui.p95_frame_ms) ? g_prof_ui.p95_frame_ms : 0.0f;
-            const float p99 = std::isfinite(g_prof_ui.p99_frame_ms) ? g_prof_ui.p99_frame_ms : 0.0f;
-            ImGui::Text("CPU: %.2f ms  |  GPU: %.2f ms", static_cast<double>(cpu_ms), static_cast<double>(gpu_ms));
-            ImGui::Text("P50: %.2f  |  P95: %.2f  |  P99: %.2f ms",
-                        static_cast<double>(p50), static_cast<double>(p95), static_cast<double>(p99));
-
-            const bool all_zero = (g_prof_ui.frame_heap_allocs == 0u) &&
-                                  (g_prof_ui.frame_heap_bytes == 0u) &&
-                                  (g_prof_ui.frame_buffer_copies == 0u);
-            ImGui::TextColored(
-                all_zero ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
-                "Alloc/f: %llu  |  Bytes/f: %llu  |  Copies/f: %llu",
-                static_cast<unsigned long long>(g_prof_ui.frame_heap_allocs),
-                static_cast<unsigned long long>(g_prof_ui.frame_heap_bytes),
-                static_cast<unsigned long long>(g_prof_ui.frame_buffer_copies));
-
-            ImGui::Separator();
-            static const char* kSpanLabels[8] = { "PHYS", "AI", "FX", "AUD", "SCR", "EXT", "PBR", "POST" };
-            static const ImVec4 kSpanColors[8] = {
-                ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
-                ImVec4(0.34f, 0.88f, 0.77f, 1.0f),
-                ImVec4(0.97f, 0.73f, 0.31f, 1.0f),
-                ImVec4(0.58f, 0.83f, 0.53f, 1.0f),
-                ImVec4(0.77f, 0.60f, 0.97f, 1.0f),
-                ImVec4(0.97f, 0.57f, 0.70f, 1.0f),
-                ImVec4(0.38f, 0.65f, 0.98f, 1.0f),
-                ImVec4(0.98f, 0.57f, 0.24f, 1.0f),
-            };
-            float max_span_us = 1000.0f;
-            for (int i = 0; i < 8; ++i) {
-                if (std::isfinite(g_prof_ui.span_us[i]) && g_prof_ui.span_us[i] > max_span_us) {
-                    max_span_us = g_prof_ui.span_us[i];
-                }
-            }
-            for (int i = 0; i < 8; ++i) {
-                const float us = (std::isfinite(g_prof_ui.span_us[i]) && g_prof_ui.span_us[i] >= 0.0f)
-                    ? g_prof_ui.span_us[i] : 0.0f;
-                const float frac = std::clamp(us / max_span_us, 0.0f, 1.0f);
-                char overlay[48];
-                std::snprintf(overlay, sizeof(overlay), "%s  %.0f us  [%uA]",
-                              kSpanLabels[i], static_cast<double>(us), g_prof_ui.span_allocs[i]);
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kSpanColors[i]);
-                ImGui::ProgressBar(frac, ImVec2(-1.0f, 13.0f), overlay);
-                ImGui::PopStyleColor();
-            }
-
-            if (ImGui::Button("Export Trace")) {
-                g_prof_ui.act_export_trace = 1u;
-                g_m5_ui_pending.act_export_trace = 1u;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Reset Stats")) {
-                g_prof_ui.act_reset_stats = 1u;
-                g_m5_ui_pending.act_reset_stats = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("Profiler telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 19. Export & .bpak Inspector Panel (M5)
-    if (ImGui::Begin("Export & .bpak Inspector")) {
-        if (g_has_export_ui) {
-            char bundle_buf[49];
-            CopyBoundedString(bundle_buf, sizeof(bundle_buf),
-                              g_export_ui.last_bundle_name, sizeof(g_export_ui.last_bundle_name));
-            ImGui::Text("Bundle: %s", (bundle_buf[0] != '\0') ? bundle_buf : "(none)");
-
-            static const char* kTargetItems[] = {
-                "Windows x64 (DX12)",
-                "Linux x64",
-                "macOS arm64",
-                "Wasm32 WebGPU",
-            };
-            int tgt_idx = std::clamp(static_cast<int>(g_export_ui.target_platform), 0, 3);
-            if (ImGui::Combo("Target Platform", &tgt_idx, kTargetItems, 4)) {
-                g_export_ui.target_platform = static_cast<uint8_t>(tgt_idx);
-                g_m5_ui_pending.dirty_target_platform = true;
-                g_m5_ui_pending.target_platform = g_export_ui.target_platform;
-            }
-
-            static const char* kCodecItems[] = { "Store", "LZ4", "Zstd" };
-            int codec_idx = std::clamp(static_cast<int>(g_export_ui.codec_mode), 0, 2);
-            if (ImGui::Combo("Compression Codec", &codec_idx, kCodecItems, 3)) {
-                g_export_ui.codec_mode = static_cast<uint8_t>(codec_idx);
-                g_m5_ui_pending.dirty_codec_mode = true;
-                g_m5_ui_pending.codec_mode = g_export_ui.codec_mode;
-            }
-
-            const double raw_kb = static_cast<double>(g_export_ui.pak_total_raw_bytes) / 1024.0;
-            const double packed_kb = static_cast<double>(g_export_ui.pak_total_packed_bytes) / 1024.0;
-            const double ratio_pct = std::isfinite(g_export_ui.compression_ratio)
-                ? (static_cast<double>(g_export_ui.compression_ratio) * 100.0) : 100.0;
-            const float export_ms = std::isfinite(g_export_ui.last_export_ms) ? g_export_ui.last_export_ms : 0.0f;
-
-            ImGui::Text("Entries: %u  |  Exports: %u  |  Time: %.2f ms",
-                        g_export_ui.pak_entry_count, g_export_ui.export_count, static_cast<double>(export_ms));
-            ImGui::Text("Size: %.1f KB -> %.1f KB (%.1f%%)", raw_kb, packed_kb, ratio_pct);
-
-            const bool crc_ok = (g_export_ui.pak_crc_ok != 0u);
-            ImGui::TextColored(
-                crc_ok ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.95f, 0.34f, 0.38f, 1.0f),
-                crc_ok ? "CRC32: OK" : "CRC32: ERR");
-            ImGui::SameLine();
-            const bool mmap_on = (g_export_ui.pak_mmap_active != 0u);
-            ImGui::TextColored(
-                mmap_on ? ImVec4(0.22f, 0.74f, 0.97f, 1.0f) : ImVec4(0.68f, 0.72f, 0.80f, 1.0f),
-                mmap_on ? "  |  mmap_ro: ZERO-COPY" : "  |  buffer: COPY");
-
-            ImGui::Separator();
-            auto draw_ready_badge = [](const char* label, uint8_t ready_flag) {
-                const bool ready = (ready_flag != 0u);
-                ImGui::TextColored(
-                    ready ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.62f, 0.66f, 0.74f, 1.0f),
-                    "[%s] %s", ready ? "READY" : "PEND ", label);
-            };
-            draw_ready_badge("WIN11 X64 DX12", g_export_ui.win_ir_ready);
-            draw_ready_badge("LINUX X64", g_export_ui.linux_ready);
-            draw_ready_badge("MACOS ARM64", g_export_ui.mac_ir_ready);
-            draw_ready_badge("WASM32 WEBGPU", g_export_ui.wasm_ir_ready);
-
-            if (ImGui::Button("Export Bundle")) {
-                g_export_ui.act_run_export = 1u;
-                g_m5_ui_pending.act_run_export = 1u;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Verify .bpak")) {
-                g_export_ui.act_verify_pak = 1u;
-                g_m5_ui_pending.act_verify_pak = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("Export & .bpak telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 20. Net & Co-Dev Lab Panel (M6)
-    if (ImGui::Begin("Net & Co-Dev Lab")) {
-        if (g_has_net_ui) {
-            const bool proved = (g_net_ui.codev_proved != 0u);
-            ImGui::TextColored(
-                proved ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
-                proved ? "CRDT PROVED" : "SYNCING");
-            ImGui::SameLine();
-            ImGui::Text("  |  Peers: %u  |  Lamport: %llu",
-                        g_net_ui.peer_count,
-                        static_cast<unsigned long long>(g_net_ui.lamport_clock));
-
-            ImGui::Separator();
-            const float rtt = std::isfinite(g_net_ui.rtt_ms) ? std::max(0.0f, g_net_ui.rtt_ms) : 0.0f;
-            const float rto = std::isfinite(g_net_ui.rto_ms) ? std::max(0.0f, g_net_ui.rto_ms) : 0.0f;
-            const float loss = std::isfinite(g_net_ui.packet_loss_pct)
-                ? std::clamp(g_net_ui.packet_loss_pct, 0.0f, 100.0f) : 0.0f;
-            ImGui::Text("BNET: RTT %.1f ms  |  RTO %.1f ms  |  Loss %.1f%%",
-                        static_cast<double>(rtt), static_cast<double>(rto), static_cast<double>(loss));
-            ImGui::Text("TX: %llu pkts  |  RX: %llu pkts  |  Delta: %u B",
-                        static_cast<unsigned long long>(g_net_ui.bnet_packets_sent),
-                        static_cast<unsigned long long>(g_net_ui.bnet_packets_recv),
-                        g_net_ui.delta_bytes_last);
-            const bool relay_on = (g_net_ui.relay_active != 0u);
-            ImGui::Text("NAT: %s  |  Mapped Port: %u",
-                        relay_on ? "RELAY" : "STUN", g_net_ui.stun_mapped_port);
-
-            const bool crypto_ok = (g_net_ui.wan_crypto_ok != 0u);
-            const bool replay_ok = (g_net_ui.replay_window_ok != 0u);
-            ImGui::TextColored(
-                crypto_ok ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
-                crypto_ok ? "SHA256+HMAC+ChaCha20: OK" : "SHA256+HMAC+ChaCha20: WARN");
-            ImGui::SameLine();
-            ImGui::TextColored(
-                replay_ok ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
-                replay_ok ? "  |  Replay-64: OK" : "  |  Replay-64: ERR");
-
-            ImGui::Separator();
-            const float rewind_ms = std::isfinite(g_net_ui.lag_comp_rewind_ms)
-                ? std::max(0.0f, g_net_ui.lag_comp_rewind_ms) : 0.0f;
-            ImGui::Text("Mispredicts: %u  |  Rewind: %.1f ms  |  Ring: %uF",
-                        g_net_ui.prediction_mispredicts,
-                        static_cast<double>(rewind_ms),
-                        g_net_ui.lag_comp_frames);
-            ImGui::Text("Multi-PIE Clients: %u (%s)  |  Locks: %u  |  Pins: %u",
-                        g_net_ui.multi_pie_clients,
-                        (g_net_ui.multi_pie_active != 0u) ? "ON" : "OFF",
-                        g_net_ui.active_soft_locks,
-                        g_net_ui.pin_count);
-
-            ImGui::Separator();
-            ImGui::Text("Collaborators:");
-            bool any_active = false;
-            for (size_t i = 0u; i < g_collab_badges.size(); ++i) {
-                const CollaboratorBadge& b = g_collab_badges[i];
-                if (b.active == 0u) continue;
-                any_active = true;
-                const float br = std::isfinite(b.color_r) ? std::clamp(b.color_r, 0.0f, 1.0f) : 0.4f;
-                const float bg = std::isfinite(b.color_g) ? std::clamp(b.color_g, 0.0f, 1.0f) : 0.8f;
-                const float bb = std::isfinite(b.color_b) ? std::clamp(b.color_b, 0.0f, 1.0f) : 1.0f;
-                char peer_name[25];
-                CopyBoundedString(peer_name, sizeof(peer_name), b.name, sizeof(b.name));
-                if (peer_name[0] == '\0') {
-                    std::snprintf(peer_name, sizeof(peer_name), "Peer_%u", b.peer_id);
-                }
-                ImGui::PushID(static_cast<int>(i));
-                ImGui::ColorButton("##peer_swatch", ImVec4(br, bg, bb, 1.0f),
-                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
-                                   ImVec2(12.0f, 12.0f));
-                ImGui::PopID();
-                ImGui::SameLine();
-                const bool locked = (b.locked_entity_id != 0u && b.locked_entity_id != kNoEntityId);
-                if (locked) {
-                    ImGui::Text("%s  (Lock:#%u)", peer_name, b.locked_entity_id);
-                } else {
-                    ImGui::Text("%s  (Free)", peer_name);
-                }
-            }
-            if (!any_active) {
-                ImGui::TextDisabled("No active collaborators.");
-            }
-
-            ImGui::Separator();
-            char chat_buf[49];
-            CopyBoundedString(chat_buf, sizeof(chat_buf),
-                              g_net_ui.last_chat_msg, sizeof(g_net_ui.last_chat_msg));
-            ImGui::Text("Team Chat (%u): %s", g_net_ui.chat_count,
-                        (chat_buf[0] != '\0') ? chat_buf : "(none)");
-
-            bool show_frustums = (g_net_ui.show_frustums != 0u);
-            if (ImGui::Checkbox("Show Frustums", &show_frustums)) {
-                g_net_ui.show_frustums = show_frustums ? 1u : 0u;
-                g_m6_ui_pending.dirty_show_frustums = true;
-                g_m6_ui_pending.show_frustums = g_net_ui.show_frustums;
-            }
-            ImGui::SameLine();
-            bool show_pins = (g_net_ui.show_pins != 0u);
-            if (ImGui::Checkbox("Show 3D Pins", &show_pins)) {
-                g_net_ui.show_pins = show_pins ? 1u : 0u;
-                g_m6_ui_pending.dirty_show_pins = true;
-                g_m6_ui_pending.show_pins = g_net_ui.show_pins;
-            }
-            bool mpie_active = (g_net_ui.multi_pie_active != 0u);
-            if (ImGui::Checkbox("Multi-Client PIE", &mpie_active)) {
-                g_net_ui.multi_pie_active = mpie_active ? 1u : 0u;
-                g_m6_ui_pending.dirty_multi_pie_active = true;
-                g_m6_ui_pending.multi_pie_active = g_net_ui.multi_pie_active;
-            }
-
-            if (ImGui::Button("Simulate WAN Burst")) {
-                g_net_ui.act_simulate_wan = 1u;
-                g_m6_ui_pending.act_simulate_wan = 1u;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Drop 3D Pin")) {
-                g_net_ui.act_spawn_pin = 1u;
-                g_m6_ui_pending.act_spawn_pin = 1u;
-            }
-            if (ImGui::Button("Send Chat")) {
-                g_net_ui.act_send_chat = 1u;
-                g_m6_ui_pending.act_send_chat = 1u;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Open Quick Guide (F1)")) {
-                g_net_ui.show_quick_guide = 1u;
-                g_m6_ui_pending.dirty_show_quick_guide = true;
-                g_m6_ui_pending.show_quick_guide = 1u;
-            }
-        } else {
-            ImGui::TextDisabled("Net & Co-Dev telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
     if (ImGui::IsKeyPressed(ImGuiKey_F1)) {
         const uint8_t next_show = (g_net_ui.show_quick_guide == 0u) ? 1u : 0u;
         g_net_ui.show_quick_guide = next_show;
@@ -4017,308 +4946,13 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
         g_m6_ui_pending.show_quick_guide = next_show;
     }
 
-    // 21. Quick Start Guide (F1) Panel (M6)
-    if (g_net_ui.show_quick_guide != 0u) {
-        bool guide_open = true;
-        ImGui::SetNextWindowSize(ImVec2(760.0f, 440.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Quick Start Guide (F1)", &guide_open)) {
-            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
-                ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                guide_open = false;
-            }
-            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
-                               "Blood Engine Studio  |  v0.0.26  |  Press F1 or Esc to close");
-            ImGui::Separator();
-            ImGui::Columns(2, "QuickGuideCols", true);
-
-            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "VIEWPORT & GIZMOS");
-            ImGui::BulletText("RMB+WASD Fly Camera");
-            ImGui::BulletText("Q/W/E/R Transform Gizmos");
-            ImGui::BulletText("F Focus  |  LMB Entity Pick");
-            ImGui::Spacing();
-
-            ImGui::TextColored(ImVec4(0.24f, 0.84f, 0.52f, 1.0f), "PLAY-IN-EDITOR & PHYSICS");
-            ImGui::BulletText("Ctrl+P PIE  |  Multi-PIE");
-            ImGui::BulletText("0-Alloc SoA + SIMD Core");
-            ImGui::BulletText("BVH / GJK-EPA / PGS Solver");
-            ImGui::Spacing();
-
-            ImGui::TextColored(ImVec4(0.34f, 0.88f, 0.77f, 1.0f), "WORLD, AI & RETAINED UI");
-            ImGui::BulletText("1-4 Terrain Sculpt Brushes");
-            ImGui::BulletText("NavMesh A* + Funnel Path");
-            ImGui::BulletText("FSM Proved (verify)");
-
-            ImGui::NextColumn();
-
-            ImGui::TextColored(ImVec4(0.97f, 0.73f, 0.31f, 1.0f), "AUDIO DSP & SCRIPTING");
-            ImGui::BulletText("4-Bus DSP Rack + LUFS");
-            ImGui::BulletText("Blueprints Bytecode VM");
-            ImGui::BulletText("Lua 5.1 + Hot dylib");
-            ImGui::Spacing();
-
-            ImGui::TextColored(ImVec4(0.77f, 0.60f, 0.97f, 1.0f), "PROFILER & .BPAK EXPORT");
-            ImGui::BulletText("120F CPU/GPU Flamegraph");
-            ImGui::BulletText("0 Alloc/F Proof HUD");
-            ImGui::BulletText("Win / Lin / Mac / Wasm32");
-            ImGui::Spacing();
-
-            ImGui::TextColored(ImVec4(0.97f, 0.57f, 0.70f, 1.0f), "MULTIPLAYER & LIVE CO-DEV");
-            ImGui::BulletText("BNET + ChaCha20 / HMAC");
-            ImGui::BulletText("STUN + NAT + Relay");
-            ImGui::BulletText("LWW CRDT + Soft Locks");
-
-            ImGui::Columns(1);
-            ImGui::Separator();
-            ImGui::TextDisabled("CLI: --net-overlay  --quick-guide  --profiler-overlay  --export-overlay  --world-qa  --net-qa");
-            if (ImGui::Button("Close (F1)")) {
-                guide_open = false;
-            }
-        }
-        ImGui::End();
-        if (!guide_open) {
-            g_net_ui.show_quick_guide = 0u;
-            g_m6_ui_pending.dirty_show_quick_guide = true;
-            g_m6_ui_pending.show_quick_guide = 0u;
-        }
-    }
-
-    // 22. Extensions SDK Panel (M7)
-    if (ImGui::Begin("Extensions SDK")) {
-        if (g_has_hub_sdk_ui) {
-            ImGui::Text("Loaded: %u  Enabled: %u  Gizmo Lines: %u",
-                        g_hub_sdk_ui.ext_total,
-                        g_hub_sdk_ui.ext_enabled,
-                        g_hub_sdk_ui.ext_gizmo_lines);
-
-            bool show_gizmos = (g_hub_sdk_ui.show_ext_gizmos != 0u);
-            if (ImGui::Checkbox("Show SDK Gizmos", &show_gizmos)) {
-                g_hub_sdk_ui.show_ext_gizmos = show_gizmos ? 1u : 0u;
-                g_m7_ui_pending.dirty_show_ext_gizmos = true;
-                g_m7_ui_pending.show_ext_gizmos = g_hub_sdk_ui.show_ext_gizmos;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Open Blood Hub")) {
-                g_hub_sdk_ui.show_hub_modal = 1u;
-                g_m7_ui_pending.dirty_show_hub_modal = true;
-                g_m7_ui_pending.show_hub_modal = 1u;
-            }
-
-            char status_buf[33];
-            CopyBoundedString(status_buf, sizeof(status_buf),
-                              g_hub_sdk_ui.last_status_msg, sizeof(g_hub_sdk_ui.last_status_msg));
-            if (status_buf[0] != '\0') {
-                ImGui::TextDisabled("Status: %s", status_buf);
-            }
-            ImGui::Separator();
-
-            if (g_ext_infos.empty()) {
-                ImGui::TextDisabled("No .bext.json extensions loaded.");
-            } else {
-                for (size_t i = 0u; i < g_ext_infos.size(); ++i) {
-                    ExtensionInfo& ext = g_ext_infos[i];
-                    ImGui::PushID(static_cast<int>(i));
-                    bool ext_on = (ext.enabled != 0u);
-                    if (ImGui::Checkbox("##enabled", &ext_on)) {
-                        ext.enabled = ext_on ? 1u : 0u;
-                        if (ext.ext_index < 255u) {
-                            g_m7_ui_pending.act_toggle_ext_idx = static_cast<uint8_t>(ext.ext_index);
-                        }
-                    }
-                    ImGui::SameLine();
-                    char title_buf[29];
-                    char id_buf[25];
-                    CopyBoundedString(title_buf, sizeof(title_buf), ext.title, sizeof(ext.title));
-                    CopyBoundedString(id_buf, sizeof(id_buf), ext.id, sizeof(ext.id));
-                    if (title_buf[0] == '\0') {
-                        std::snprintf(title_buf, sizeof(title_buf), "%s",
-                                      (id_buf[0] != '\0') ? id_buf : "extension");
-                    }
-                    ImGui::Text("%s", title_buf);
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("v%u.%u",
-                                        static_cast<unsigned>(ext.api_major),
-                                        static_cast<unsigned>(ext.api_minor));
-                    if (ext.has_panel != 0u) {
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "[PANEL]");
-                    }
-                    if (ext.has_gizmo != 0u) {
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.97f, 0.73f, 0.31f, 1.0f), "[GIZMO]");
-                    }
-                    if (ext.has_importer != 0u) {
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.77f, 0.60f, 0.97f, 1.0f), "[IMPORT]");
-                    }
-                    if (id_buf[0] != '\0') {
-                        ImGui::Indent(28.0f);
-                        ImGui::TextDisabled("%s", id_buf);
-                        ImGui::Unindent(28.0f);
-                    }
-                    ImGui::PopID();
-                }
-            }
-        } else {
-            ImGui::TextDisabled("Extensions SDK telemetry unavailable.");
-        }
-    }
-    ImGui::End();
-
-    // 23. Blood Hub Launcher Modal (M7)
-    if (g_hub_sdk_ui.show_hub_modal != 0u) {
-        bool hub_open = true;
-        ImGui::SetNextWindowSize(ImVec2(920.0f, 540.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Blood Hub Launcher", &hub_open)) {
-            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
-                ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                hub_open = false;
-            }
-            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
-                               "Blood Hub v1.0  |  Blood 0.0.26  |  25 pkgs  |  0 alloc/f");
-            ImGui::Separator();
-
-            const char* kTabs[3] = { "Projects", "Starter Kits", "Installs" };
-            for (int t = 0; t < 3; ++t) {
-                if (t > 0) ImGui::SameLine();
-                const bool active = (g_hub_sdk_ui.hub_tab == static_cast<uint8_t>(t));
-                if (active) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.36f, 0.56f, 1.0f));
-                }
-                if (ImGui::Button(kTabs[t])) {
-                    g_hub_sdk_ui.hub_tab = static_cast<uint8_t>(t);
-                    g_m7_ui_pending.dirty_hub_tab = true;
-                    g_m7_ui_pending.hub_tab = static_cast<uint8_t>(t);
-                }
-                if (active) {
-                    ImGui::PopStyleColor();
-                }
-            }
-            ImGui::Separator();
-
-            char proj_buf[33];
-            char inst_buf[33];
-            char status_buf[33];
-            CopyBoundedString(proj_buf, sizeof(proj_buf),
-                              g_hub_sdk_ui.active_project_name, sizeof(g_hub_sdk_ui.active_project_name));
-            CopyBoundedString(inst_buf, sizeof(inst_buf),
-                              g_hub_sdk_ui.install_summary, sizeof(g_hub_sdk_ui.install_summary));
-            CopyBoundedString(status_buf, sizeof(status_buf),
-                              g_hub_sdk_ui.last_status_msg, sizeof(g_hub_sdk_ui.last_status_msg));
-
-            if (g_hub_sdk_ui.hub_tab == 0u) {
-                ImGui::Text("Active Project: %s", (proj_buf[0] != '\0') ? proj_buf : "Untitled");
-                ImGui::Text("Projects: %u  |  Templates: %u  |  Extensions: %u/%u ON",
-                            g_hub_sdk_ui.project_count,
-                            (g_hub_sdk_ui.kit_count > 0u) ? g_hub_sdk_ui.kit_count : 5u,
-                            g_hub_sdk_ui.ext_enabled,
-                            g_hub_sdk_ui.ext_total);
-                ImGui::Spacing();
-                if (ImGui::Button("New Blank Project")) {
-                    g_hub_sdk_ui.selected_kit = 4u;
-                    g_m7_ui_pending.dirty_selected_kit = true;
-                    g_m7_ui_pending.selected_kit = 4u;
-                    g_m7_ui_pending.act_launch_kit = 5u;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Browse Starter Kits")) {
-                    g_hub_sdk_ui.hub_tab = 1u;
-                    g_m7_ui_pending.dirty_hub_tab = true;
-                    g_m7_ui_pending.hub_tab = 1u;
-                }
-            } else if (g_hub_sdk_ui.hub_tab == 1u) {
-                ImGui::PushID(4);
-                const bool blank_active = (g_hub_sdk_ui.active_starter_kit == 5u);
-                const bool blank_selected = (g_hub_sdk_ui.selected_kit == 4u);
-                ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.96f, 1.0f), "Blank Project [EMPTY]%s",
-                                   blank_active ? "  (ACTIVE)" : (blank_selected ? "  (Selected)" : ""));
-                ImGui::SameLine();
-                ImGui::TextDisabled("  Clean empty scene - 0 preset entities, 0 preset HUD");
-                if (ImGui::Button("Launch Blank")) {
-                    g_hub_sdk_ui.selected_kit = 4u;
-                    g_m7_ui_pending.dirty_selected_kit = true;
-                    g_m7_ui_pending.selected_kit = 4u;
-                    g_m7_ui_pending.act_launch_kit = 5u;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Scaffold Blank")) {
-                    g_hub_sdk_ui.selected_kit = 4u;
-                    g_m7_ui_pending.dirty_selected_kit = true;
-                    g_m7_ui_pending.selected_kit = 4u;
-                    g_m7_ui_pending.act_scaffold_kit = 5u;
-                }
-                ImGui::PopID();
-                ImGui::Separator();
-
-                struct StarterKitCard {
-                    const char* name;
-                    const char* genre;
-                    const char* line1;
-                    const char* line2;
-                    float r;
-                    float g;
-                    float b;
-                };
-                static const StarterKitCard kKits[4] = {
-                    { "FPS Arena", "3D", "Cover Arena | Crosshair HUD", "Lua + Blueprints + InputMap", 0.22f, 0.74f, 0.97f },
-                    { "Third-Person Action", "3D", "Hero Biped | Follow Camera", "Combo + Stamina + Objective HUD", 0.97f, 0.73f, 0.31f },
-                    { "2D Platformer", "2D", "Tilemap2D | Light2D Torches", "Coins + Lives + 2D Physics", 0.25f, 0.84f, 0.57f },
-                    { "Top-Down RPG", "3D", "Arcane Shrines | Isometric", "HP/MP/XP + Quest + Minimap", 0.77f, 0.60f, 0.97f },
-                };
-                ImGui::Columns(2, "HubStarterKitCols", true);
-                for (int k = 0; k < 4; ++k) {
-                    const StarterKitCard& kit = kKits[k];
-                    const bool is_selected = (g_hub_sdk_ui.selected_kit == static_cast<uint8_t>(k));
-                    const bool is_active = (g_hub_sdk_ui.active_starter_kit == static_cast<uint8_t>(k + 1));
-                    ImGui::PushID(k);
-                    ImGui::TextColored(ImVec4(kit.r, kit.g, kit.b, 1.0f), "%s [%s]%s",
-                                       kit.name, kit.genre, is_active ? "  (ACTIVE)" : "");
-                    ImGui::BulletText("%s", kit.line1);
-                    ImGui::BulletText("%s", kit.line2);
-                    if (is_selected) {
-                        ImGui::TextDisabled("Selected");
-                    }
-                    if (ImGui::Button("Launch")) {
-                        g_hub_sdk_ui.selected_kit = static_cast<uint8_t>(k);
-                        g_m7_ui_pending.dirty_selected_kit = true;
-                        g_m7_ui_pending.selected_kit = static_cast<uint8_t>(k);
-                        g_m7_ui_pending.act_launch_kit = static_cast<uint8_t>(k + 1);
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Scaffold")) {
-                        g_hub_sdk_ui.selected_kit = static_cast<uint8_t>(k);
-                        g_m7_ui_pending.dirty_selected_kit = true;
-                        g_m7_ui_pending.selected_kit = static_cast<uint8_t>(k);
-                        g_m7_ui_pending.act_scaffold_kit = static_cast<uint8_t>(k + 1);
-                    }
-                    ImGui::Spacing();
-                    ImGui::PopID();
-                    if (k < 3) ImGui::NextColumn();
-                }
-                ImGui::Columns(1);
-            } else {
-                ImGui::Text("Installed Toolchains: %u", g_hub_sdk_ui.install_count);
-                ImGui::Text("Summary: %s", (inst_buf[0] != '\0') ? inst_buf : "Blood 0.0.26 ready");
-                ImGui::Text("Offline Docs: docs/index.html");
-            }
-
-            ImGui::Separator();
-            ImGui::TextDisabled("Project: %s  |  Exts: %u/%u ON  |  %s",
-                                (proj_buf[0] != '\0') ? proj_buf : "Untitled",
-                                g_hub_sdk_ui.ext_enabled,
-                                g_hub_sdk_ui.ext_total,
-                                (status_buf[0] != '\0') ? status_buf : "docs/index.html (offline)");
-            ImGui::SameLine();
-            if (ImGui::Button("Close")) {
-                hub_open = false;
-            }
-        }
-        ImGui::End();
-        if (!hub_open) {
-            g_hub_sdk_ui.show_hub_modal = 0u;
-            g_m7_ui_pending.dirty_show_hub_modal = true;
-            g_m7_ui_pending.show_hub_modal = 0u;
-        }
-    }
+    DrawHeaderBar(lay, ui);
+    DrawLeftSidebar(lay, hierarchy, hier_count, ui, audio_ui, script_ui);
+    DrawRightSidebar(lay, hierarchy, hier_count, ui, audio_ui);
+    DrawViewportChrome(lay, hier_count, ui);
+    DrawBottomDrawer(lay, assets, asset_count, logs, log_count, ui);
+    DrawQuickGuideModal(lay);
+    DrawHubModal(lay);
 
     ImGui::Render();
 }
@@ -4329,26 +4963,75 @@ extern "C" {
 
 int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     if (width <= 0 || height <= 0) return -1;
-    g_width = width;
-    g_height = height;
+
+    // Dynamically enable Per-Monitor V2 DPI awareness on Windows 10/11 without extra link libs.
+    if (HMODULE user32 = GetModuleHandleA("user32.dll")) {
+        using SetDpiCtxFn = BOOL(WINAPI*)(void*);
+        auto set_dpi = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (set_dpi) {
+            set_dpi(reinterpret_cast<void*>(static_cast<intptr_t>(-4))); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        }
+    }
+
+    int32_t desired_w = width;
+    int32_t desired_h = height;
+    if (desired_w == 1280 && desired_h == 720) {
+        desired_w = 1440;
+        desired_h = 900;
+    }
+
+    RECT work_rc = { 0, 0, 1920, 1080 };
+    SystemParametersInfoA(SPI_GETWORKAREA, 0u, &work_rc, 0u);
+    const int32_t work_w = std::max<int32_t>(work_rc.right - work_rc.left - 48, 800);
+    const int32_t work_h = std::max<int32_t>(work_rc.bottom - work_rc.top - 48, 600);
+    desired_w = std::min(desired_w, work_w);
+    desired_h = std::min(desired_h, work_h);
+
     g_should_close = false;
     g_minimized = false;
     g_needs_resize = false;
     g_has_mouse = false;
     g_scroll_accum = 0.0f;
+    g_viewport_rmb_dragging = false;
+    g_workspace_auto_synced = false;
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleA(nullptr);
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
     wc.lpszClassName = "BloodEngineWnd";
     RegisterClassA(&wc);
 
+    RECT win_rc = { 0, 0, desired_w, desired_h };
+    AdjustWindowRect(&win_rc, WS_OVERLAPPEDWINDOW, FALSE);
+    const int32_t outer_w = win_rc.right - win_rc.left;
+    const int32_t outer_h = win_rc.bottom - win_rc.top;
+    const int32_t pos_x = work_rc.left + std::max<int32_t>(0, (work_rc.right - work_rc.left - outer_w) / 2);
+    const int32_t pos_y = work_rc.top + std::max<int32_t>(0, (work_rc.bottom - work_rc.top - outer_h) / 2);
+
     g_hwnd = CreateWindowExA(
-        0u, wc.lpszClassName, title ? title : "Blood Engine Studio",
+        0u, wc.lpszClassName, title ? title : "Blood Studio",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, width, height,
+        pos_x, pos_y, outer_w, outer_h,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_hwnd) return -1;
+
+    // Dynamically enable Windows 11 native dark title bar via dwmapi.dll (zero extra .lib).
+    if (HMODULE dwm = LoadLibraryA("dwmapi.dll")) {
+        using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        auto dwm_set = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        if (dwm_set) {
+            BOOL dark = TRUE;
+            dwm_set(g_hwnd, 20u, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        }
+    }
+
+    RECT client_rc = {};
+    GetClientRect(g_hwnd, &client_rc);
+    g_width = std::max<int32_t>(client_rc.right, 320);
+    g_height = std::max<int32_t>(client_rc.bottom, 240);
+    width = g_width;
+    height = g_height;
 
     IDXGIFactory4* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return -2;
@@ -4466,9 +5149,11 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_sprite_order.reserve(kMaxSprites);
     g_particles.reserve(kMaxParticles);
     g_debug_lines.reserve(kMaxDebugLines);
+    g_frame_lines.reserve(kMaxDebugLines);
     g_ui_quads.reserve(kMaxUiQuads);
     g_particles.clear();
     g_debug_lines.clear();
+    g_frame_lines.clear();
     g_ui_quads.clear();
     g_world_ui = WorldStudioState{};
     g_has_world_ui = false;
@@ -4537,7 +5222,8 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.IniFilename = nullptr;
+    LoadStudioFonts();
     ApplyStudioTheme();
 
     ImGui_ImplWin32_Init(g_hwnd);
@@ -4671,6 +5357,20 @@ void gfx_poll_input(InputSnapshot* out) {
     };
 
     const ImGuiIO& io = ImGui::GetIO();
+    const int32_t client_w = (rc.right > 0) ? rc.right : g_width;
+    const int32_t client_h = (rc.bottom > 0) ? rc.bottom : g_height;
+    const StudioLayout lay = ComputeStudioLayout(client_w, client_h);
+    const bool in_viewport =
+        (client_pt.x >= static_cast<int32_t>(lay.vp_x)) &&
+        (client_pt.x < static_cast<int32_t>(lay.vp_x + lay.vp_w)) &&
+        (client_pt.y >= static_cast<int32_t>(lay.vp_y)) &&
+        (client_pt.y < static_cast<int32_t>(lay.vp_y + lay.vp_h));
+    const uint8_t rmb_down = key_down(VK_RBUTTON);
+    if (rmb_down == 0u) {
+        g_viewport_rmb_dragging = false;
+    } else if (in_viewport && !io.WantCaptureMouse) {
+        g_viewport_rmb_dragging = true;
+    }
 
     out->should_close = g_should_close ? 1u : 0u;
     out->key_esc = key_down(VK_ESCAPE);
@@ -4695,9 +5395,9 @@ void gfx_poll_input(InputSnapshot* out) {
     out->key_left = key_down(VK_LEFT);
     out->key_right = key_down(VK_RIGHT);
     out->mouse_lmb = key_down(VK_LBUTTON);
-    out->mouse_rmb = key_down(VK_RBUTTON);
+    out->mouse_rmb = rmb_down;
     out->mouse_mmb = key_down(VK_MBUTTON);
-    out->ui_wants_mouse = io.WantCaptureMouse ? 1u : 0u;
+    out->ui_wants_mouse = g_viewport_rmb_dragging ? 0u : ((io.WantCaptureMouse || !in_viewport) ? 1u : 0u);
     out->ui_wants_keyboard = io.WantCaptureKeyboard ? 1u : 0u;
     out->pad0 = 0u;
     out->scroll_delta = g_scroll_accum;
@@ -4706,8 +5406,8 @@ void gfx_poll_input(InputSnapshot* out) {
     out->mouse_dy = dy;
     out->mouse_x = client_pt.x;
     out->mouse_y = client_pt.y;
-    out->viewport_w = (rc.right > 0) ? rc.right : g_width;
-    out->viewport_h = (rc.bottom > 0) ? rc.bottom : g_height;
+    out->viewport_w = std::max<int32_t>(static_cast<int32_t>(lay.vp_w), 120);
+    out->viewport_h = std::max<int32_t>(static_cast<int32_t>(lay.vp_h), 120);
     out->hovered_entity_id = kNoEntityId;
 }
 
@@ -4831,23 +5531,26 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         std::memcpy(fc.light2d_mapped, lights2d, clamped_lights2d * sizeof(Light2DInstance));
     }
 
+    const bool is_2d = (cfg.flags & kPostFlagMode2D) != 0u;
+    const StudioLayout ui_lay = ComputeStudioLayout(g_width, g_height);
+    DrawEditorUi(hierarchy, hier_count, assets, asset_count, logs, log_count, ui, audio_ui, script_ui, ui_lay);
+    const StudioLayout lay = ComputeStudioLayout(g_width, g_height);
+
     const size_t clamped_particles = (!g_particles.empty() && (!g_has_world_ui || g_world_ui.show_particles != 0u))
         ? std::min<size_t>(g_particles.size(), kMaxParticles) : 0u;
-    const size_t clamped_lines = std::min<size_t>(g_debug_lines.size(), kMaxDebugLines);
+    BuildStudioFrameLines(is_2d);
+    const size_t clamped_lines = std::min<size_t>(g_frame_lines.size(), kMaxDebugLines);
     const size_t clamped_ui_quads = std::min<size_t>(g_ui_quads.size(), kMaxUiQuads);
     if (clamped_particles > 0u && fc.particle_mapped) {
         std::memcpy(fc.particle_mapped, g_particles.data(), clamped_particles * sizeof(ParticleInstance));
     }
     if (clamped_lines > 0u && fc.line_mapped) {
-        std::memcpy(fc.line_mapped, g_debug_lines.data(), clamped_lines * sizeof(DebugLine3D));
+        std::memcpy(fc.line_mapped, g_frame_lines.data(), clamped_lines * sizeof(DebugLine3D));
     }
     if (clamped_ui_quads > 0u && fc.ui_quad_mapped) {
         std::memcpy(fc.ui_quad_mapped, g_ui_quads.data(), clamped_ui_quads * sizeof(UiQuad2D));
     }
 
-    DrawEditorUi(hierarchy, hier_count, assets, asset_count, logs, log_count, ui, audio_ui, script_ui);
-
-    const bool is_2d = (cfg.flags & kPostFlagMode2D) != 0u;
     const bool is_deferred = (!is_2d && cfg.render_path == 1u);
     ID3D12PipelineState* start_pso = is_2d
         ? g_pso_2d
@@ -4879,8 +5582,23 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     ID3D12DescriptorHeap* heaps[] = { g_srv_heap };
     g_cmd->SetDescriptorHeaps(1u, heaps);
 
-    D3D12_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(g_width), static_cast<float>(g_height), 0.0f, 1.0f };
-    D3D12_RECT scissor = { 0, 0, g_width, g_height };
+    // Clear full swapchain backbuffer to obsidian shell color before scissoring to the center viewport.
+    const float shell_clear[4] = { 0.051f, 0.059f, 0.078f, 1.0f };
+    g_cmd->ClearRenderTargetView(color_rtv, shell_clear, 0u, nullptr);
+
+    const LONG vp_l = std::clamp<LONG>(static_cast<LONG>(lay.vp_x), 0, g_width);
+    const LONG vp_t = std::clamp<LONG>(static_cast<LONG>(lay.vp_y), 0, g_height);
+    const LONG vp_r = std::clamp<LONG>(static_cast<LONG>(lay.vp_x + lay.vp_w), vp_l, g_width);
+    const LONG vp_b = std::clamp<LONG>(static_cast<LONG>(lay.vp_y + lay.vp_h), vp_t, g_height);
+    D3D12_VIEWPORT vp = {
+        static_cast<float>(vp_l),
+        static_cast<float>(vp_t),
+        static_cast<float>(std::max<LONG>(vp_r - vp_l, 1)),
+        static_cast<float>(std::max<LONG>(vp_b - vp_t, 1)),
+        0.0f,
+        1.0f,
+    };
+    D3D12_RECT scissor = { vp_l, vp_t, vp_r, vp_b };
     g_cmd->RSSetViewports(1u, &vp);
     g_cmd->RSSetScissorRects(1u, &scissor);
 
@@ -4900,7 +5618,7 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             (fog_sum > 0.05f) ? std::clamp(cfg.fog_b, 0.0f, 1.0f) : 0.96f,
             1.0f,
         };
-        g_cmd->ClearRenderTargetView(color_rtv, clear_2d, 0u, nullptr);
+        g_cmd->ClearRenderTargetView(color_rtv, clear_2d, 1u, &scissor);
         g_cmd->OMSetRenderTargets(1u, &color_rtv, FALSE, nullptr);
 
         g_cmd->SetGraphicsRootSignature(g_root_sig_2d);
@@ -5039,7 +5757,7 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             world_sky ? 0.88f : 0.09f,
             1.0f,
         };
-        g_cmd->ClearRenderTargetView(color_rtv, clear_color, 0u, nullptr);
+        g_cmd->ClearRenderTargetView(color_rtv, clear_color, 1u, &scissor);
         g_cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
 
         if (world_sky && g_root_sig_fwd_sky && g_pso_fwd_sky) {
@@ -5559,6 +6277,7 @@ void gfx_shutdown(void) {
     g_sprite_order.clear();
     g_particles.clear();
     g_debug_lines.clear();
+    g_frame_lines.clear();
     g_ui_quads.clear();
     g_world_ui = WorldStudioState{};
     g_has_world_ui = false;
