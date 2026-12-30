@@ -1,0 +1,360 @@
+/// Unit tests, `std.sys.MemFs` integration tests, and 256-seed `verify.property` tests for `blood_hub`.
+namespace blood_hub
+
+priv fn make_entry(
+    name: str,
+    path: str,
+    kit_slug: str,
+    pinned: bool,
+    epoch: u64,
+) -> ProjectEntry {
+    ProjectEntry {
+        name: name.clone()
+        path: path.clone()
+        kit_slug: kit_slug.clone()
+        engine_version: HUB_ENGINE_VERSION
+        pinned
+        last_opened_epoch: epoch
+    }
+}
+
+priv fn write_dummy_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = parent_dir(path)
+    if dir.len() > 0u64 && dir != "." {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let buf = std.bytes.Bytes.with_capacity(content.len())
+    buf.push_str(content)
+    std.sys.Fs.write(path, buf.into_vec())?
+}
+
+priv fn kit_slug_by_idx(idx: u64) -> str {
+    match idx % 4u64 {
+        0u64 => "fps_arena"
+        1u64 => "third_person_action"
+        2u64 => "platformer_2d"
+        _ => "top_down_rpg"
+    }
+}
+
+test "serialize_projects_json and parse_projects_json roundtrip and reject invalid input" {
+    // Empty array roundtrip.
+    let empty: Vec<ProjectEntry> = Vec.new()
+    let empty_json = serialize_projects_json(empty.view_of())
+    assert empty_json == "[]"
+    match parse_projects_json(empty_json) {
+        .Some(parsed) => assert parsed.len() == 0u64
+        .None => assert false
+    }
+
+    // Multiple projects with quotes, backslashes, pin states, and large epochs.
+    let entries: Vec<ProjectEntry> = [
+        make_entry("Neon \"Arena\" \\ 1", "projects/neon_arena", "fps_arena", true, 1735536000u64)
+        make_entry("Sunlit Hop", "/opt/games/sunlit_hop", "platformer_2d", false, 0u64)
+        make_entry("ShrineKeeper", "C:\\Games\\ShrineKeeper", "top_down_rpg", true, 9007199254740991u64)
+    ]
+    let encoded = serialize_projects_json(entries.view_of())
+    match parse_projects_json(encoded) {
+        .Some(rt) => {
+            assert rt.len() == 3u64
+            assert rt[0u64] == entries[0u64]
+            assert rt[1u64] == entries[1u64]
+            assert rt[2u64] == entries[2u64]
+        }
+        .None => assert false
+    }
+
+    // Reject malformed, non-array, wrong-type, missing-field, blank-field, and trailing-garbage payloads.
+    assert parse_projects_json("").is_none()
+    assert parse_projects_json("not json").is_none()
+    assert parse_projects_json("{}").is_none()
+    assert parse_projects_json("null").is_none()
+    assert parse_projects_json("[1, 2]").is_none()
+    assert parse_projects_json("[] trailing").is_none()
+    assert parse_projects_json("[{\"name\":\"OnlyName\"}]").is_none()
+    assert parse_projects_json("[{\"name\":\"   \",\"path\":\"p\",\"kit_slug\":\"fps_arena\",\"engine_version\":\"1.0.0\",\"pinned\":false,\"last_opened_epoch\":1}]").is_none()
+    assert parse_projects_json("[{\"name\":\"A\",\"path\":\"\",\"kit_slug\":\"fps_arena\",\"engine_version\":\"1.0.0\",\"pinned\":false,\"last_opened_epoch\":1}]").is_none()
+    assert parse_projects_json("[{\"name\":\"A\",\"path\":\"p\",\"kit_slug\":\"fps_arena\",\"engine_version\":\"1.0.0\",\"pinned\":\"yes\",\"last_opened_epoch\":1}]").is_none()
+    assert parse_projects_json("[{\"name\":\"A\",\"path\":\"p\",\"kit_slug\":\"fps_arena\",\"engine_version\":\"1.0.0\",\"pinned\":false,\"last_opened_epoch\":-5}]").is_none()
+}
+
+test "HubWorkspace pin, remove, and case-insensitive filter preserve invariants" {
+    let hub = HubWorkspace.new()
+    assert hub.projects.len() == 0u64
+    assert hub.installs.len() == 0u64
+    assert hub.registry.entries.len() == 4u64
+    assert hub.registry.enabled_count() == 4u32
+
+    hub.projects.push(make_entry("NeonArena", "out/fps", "fps_arena", false, 100u64))
+    hub.projects.push(make_entry("TempleVanguard", "out/tpa", "third_person_action", false, 200u64))
+    hub.projects.push(make_entry("SunlitHop", "out/plat", "platformer_2d", false, 300u64))
+    hub.projects.push(make_entry("ShrineKeeper", "out/rpg", "top_down_rpg", false, 400u64))
+
+    // Pin and unpin existing vs missing projects.
+    assert hub.pin_project("SunlitHop", true)
+    assert hub.projects[2u64].pinned
+    assert hub.pin_project("SunlitHop", false)
+    assert !hub.projects[2u64].pinned
+    assert hub.pin_project("NeonArena", true)
+    assert hub.projects[0u64].pinned
+    assert !hub.pin_project("DoesNotExist", true)
+
+    // Filter by empty query, name substring (mixed case), kit_slug substring, and non-match.
+    assert hub.filter_projects("").len() == 4u64
+    let by_name = hub.filter_projects("vAnGuArD")
+    assert by_name.len() == 1u64
+    assert by_name[0u64].name == "TempleVanguard"
+
+    let by_slug = hub.filter_projects("PLATFORMER")
+    assert by_slug.len() == 1u64
+    assert by_slug[0u64].name == "SunlitHop"
+
+    let by_rpg = hub.filter_projects("rpg")
+    assert by_rpg.len() == 1u64
+    assert by_rpg[0u64].name == "ShrineKeeper"
+
+    assert hub.filter_projects("nonexistent_xyz").len() == 0u64
+
+    // Remove preserves order of remaining projects.
+    assert !hub.remove_project("MissingProject")
+    assert hub.projects.len() == 4u64
+    assert hub.remove_project("TempleVanguard")
+    assert hub.projects.len() == 3u64
+    assert hub.projects[0u64].name == "NeonArena"
+    assert hub.projects[1u64].name == "SunlitHop"
+    assert hub.projects[2u64].name == "ShrineKeeper"
+}
+
+test "parse_hub_args handles all valid flags and rejects malformed invocations" {
+    let empty: Vec<str> = Vec.new()
+    let c_empty = parse_hub_args(empty)
+    assert c_empty.error_msg.is_none()
+    assert c_empty.command == .Help
+
+    let c_help = parse_hub_args(["--help"])
+    assert c_help.error_msg.is_none()
+    assert c_help.command == .Help
+
+    let c_h = parse_hub_args(["-h"])
+    assert c_h.error_msg.is_none()
+    assert c_h.command == .Help
+
+    let c_kits = parse_hub_args(["--list-kits"])
+    assert c_kits.error_msg.is_none()
+    assert c_kits.command == .ListKits
+
+    let c_exts = parse_hub_args(["--list-extensions"])
+    assert c_exts.error_msg.is_none()
+    assert c_exts.command == .ListExtensions
+
+    let c_scaf = parse_hub_args(["--scaffold", "fps_arena", "MyArena", "out/arena"])
+    assert c_scaf.error_msg.is_none()
+    assert c_scaf.command == .Scaffold
+    assert c_scaf.kit_slug == "fps_arena"
+    assert c_scaf.project_name == "MyArena"
+    assert c_scaf.out_dir == "out/arena"
+
+    let c_disc = parse_hub_args(["--discover", "/opt/blood"])
+    assert c_disc.error_msg.is_none()
+    assert c_disc.command == .Discover
+    assert c_disc.discover_root == "/opt/blood"
+
+    let c_qa = parse_hub_args(["--hub-qa", "/tmp/hub_qa"])
+    assert c_qa.error_msg.is_none()
+    assert c_qa.command == .HubQa
+    assert c_qa.out_dir == "/tmp/hub_qa"
+
+    // Error cases.
+    assert parse_hub_args(["--unknown"]).error_msg.is_some()
+    assert parse_hub_args(["--scaffold", "fps"]).error_msg.is_some()
+    assert parse_hub_args(["--scaffold", "fps", "Name", "dir", "extra"]).error_msg.is_some()
+    assert parse_hub_args(["--discover"]).error_msg.is_some()
+    assert parse_hub_args(["--discover", "a", "b"]).error_msg.is_some()
+    assert parse_hub_args(["--hub-qa"]).error_msg.is_some()
+    assert parse_hub_args(["--hub-qa", "a", "b"]).error_msg.is_some()
+    assert parse_hub_args(["--list-kits", "extra"]).error_msg.is_some()
+    assert parse_hub_args(["--list-extensions", "extra"]).error_msg.is_some()
+    assert parse_hub_args(["--help", "extra"]).error_msg.is_some()
+}
+
+@tag("native")
+test "MemFs discover_installs, create_project for all 4 kits, projects.json persistence, and run_hub_qa" {
+    provide { std.sys.MemFs() } {
+        // 1. Empty directory produces unavailable workspace entry.
+        let empty_installs = discover_installs("empty_root")
+        assert empty_installs.len() == 1u64
+        assert !empty_installs[0u64].available
+        assert empty_installs[0u64].editor_path == ""
+        assert empty_installs[0u64].docs_path == ""
+
+        // 2. Linux workspace artifacts + offline docs.
+        write_dummy_file("packages/editor/vendor/lib/liblinux_backend.a", "ar")?
+        write_dummy_file("docs/index.html", "<!doctype html><title>Blood Docs</title>")?
+        let ws_installs = discover_installs(".")
+        assert ws_installs.len() == 1u64
+        assert ws_installs[0u64].available
+        assert ws_installs[0u64].editor_path == "packages/editor/vendor/lib/liblinux_backend.a"
+        assert ws_installs[0u64].docs_path == "docs/index.html"
+
+        // 3. Portable Windows bundle + D3D12 native lib.
+        write_dummy_file("win_bundle/blood-editor.exe", "MZ")?
+        write_dummy_file("win_bundle/blood-runtime.exe", "MZ")?
+        write_dummy_file("win_bundle/native/d3d12_backend.lib", "LIB")?
+        write_dummy_file("win_bundle/docs/index.html", "<html></html>")?
+        let win_installs = discover_installs("win_bundle")
+        assert win_installs.len() == 2u64
+        assert win_installs[0u64].available
+        assert win_installs[0u64].editor_path == "win_bundle/blood-editor.exe"
+        assert win_installs[0u64].runtime_path == "win_bundle/blood-runtime.exe"
+        assert win_installs[0u64].docs_path == "win_bundle/docs/index.html"
+        assert win_installs[1u64].available
+
+        // 4. Bundled Linux executables.
+        write_dummy_file("lin_bundle/blood-editor", "ELF")?
+        write_dummy_file("lin_bundle/blood-runtime", "ELF")?
+        let lin_installs = discover_installs("lin_bundle")
+        assert lin_installs.len() == 1u64
+        assert lin_installs[0u64].available
+        assert lin_installs[0u64].editor_path == "lin_bundle/blood-editor"
+        assert lin_installs[0u64].runtime_path == "lin_bundle/blood-runtime"
+
+        // 5. Missing and corrupted projects.json files degrade safely to empty Vec.
+        assert load_projects_file("missing/projects.json").len() == 0u64
+        assert load_projects_file("../evil/projects.json").len() == 0u64
+        write_dummy_file("broken/projects.json", "{not_an_array}")?
+        assert load_projects_file("broken/projects.json").len() == 0u64
+
+        // 6. HubWorkspace.create_project across all 4 kits + unsafe path rejection.
+        let hub = HubWorkspace.new()
+        match try hub.create_project(.FpsArena, "Bad", "proj/../escape", 10u64) {
+            .Err(std.sys.IoError { kind, path: _ }) => assert kind == .Invalid
+            .Ok(_) => assert false
+        }
+        assert hub.projects.len() == 0u64
+
+        let kits: [blood_templates.StarterKitId; 4] = [
+            .FpsArena
+            .ThirdPersonAction
+            .Platformer2D
+            .TopDownRpg
+        ]
+        let out_dirs: [str; 4] = ["p/fps", "p/tpa", "p/plat", "p/rpg"]
+        let proj_names: [str; 4] = ["ArenaOne", "VanguardTwo", "HopThree", "ShrineFour"]
+        for i in 0u64..4u64 {
+            let rep = hub.create_project(kits[i], proj_names[i], out_dirs[i], 1700000000u64 + i)?
+            assert rep.files_written == 6u32
+            assert rep.total_bytes > 500u64
+        }
+        assert hub.projects.len() == 4u64
+        assert hub.pin_project("HopThree", true)
+
+        // Save and reload projects.json.
+        save_projects_file("hub_state/projects.json", hub.projects.view_of())?
+        let loaded = load_projects_file("hub_state/projects.json")
+        assert loaded.len() == 4u64
+        for i in 0u64..4u64 {
+            assert loaded[i] == hub.projects[i]
+        }
+
+        // 7. Full end-to-end run_hub_qa under MemFs.
+        match run_hub_qa(".", "qa_out", 1735536000u64) {
+            .Ok(summary) => {
+                assert summary.kits == 4u32
+                assert summary.scaffolded_files == 24u32
+                assert summary.extensions == 4u32
+                assert summary.installs == 1u32
+                assert summary.projects == 4u32
+                assert summary.palette_colors == 4u32
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "property project registry add, pin, filter, and json roundtrip invariants" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "hub_project_registry_invariants") { mut t =>
+        let hub = HubWorkspace.new()
+        let count = t.uint_span(1u64, 8u64)
+        let alpha: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+        let alen = alpha.len()
+
+        for i in 0u64..count {
+            let name_buf = std.bytes.Bytes.with_capacity(20u64)
+            name_buf.push_str("Proj_")
+            name_buf.push_byte((0x30u8 + i.to_u8()) & 127u8)
+            name_buf.push_byte(0x5Fu8)
+            let extra = t.uint_span(2u64, 10u64)
+            for _k in 0u64..extra {
+                name_buf.push_byte(alpha.byte(t.uint_span(0u64, alen - 1u64)) & 127u8)
+            }
+            let pname = name_buf.into_str_lossy()
+            let slug = kit_slug_by_idx(t.uint_span(0u64, 3u64))
+            let epoch = t.uint_span(0u64, 2_000_000_000u64)
+            let ppath = join_path("projects", pname)
+            hub.projects.push(ProjectEntry {
+                name: pname
+                path: ppath
+                kit_slug: slug
+                engine_version: HUB_ENGINE_VERSION
+                pinned: false
+                last_opened_epoch: epoch
+            })
+        }
+
+        // Pin a chosen project and verify state transition.
+        let target_idx = t.uint_span(0u64, count - 1u64)
+        let target_name = hub.projects[target_idx].name.clone()
+        let want_pin = (t.uint_span(0u64, 1u64) == 1u64)
+        if !hub.pin_project(target_name, want_pin) {
+            return false
+        }
+        if hub.projects[target_idx].pinned != want_pin {
+            return false
+        }
+
+        // Empty query returns every project in order.
+        let all_filtered = hub.filter_projects("")
+        if all_filtered.len() != count {
+            return false
+        }
+
+        // Case-insensitive query by target name always finds at least the target project.
+        let name_hits = hub.filter_projects(target_name)
+        if name_hits.len() == 0u64 {
+            return false
+        }
+        let saw_target = false
+        for i in 0u64..name_hits.len() {
+            if name_hits[i].name == target_name {
+                saw_target = true
+            }
+        }
+        if !saw_target {
+            return false
+        }
+
+        // JSON serialize -> parse exact roundtrip.
+        let json = serialize_projects_json(hub.projects.view_of())
+        let parsed = match parse_projects_json(json) {
+            .Some(v) => v
+            .None => return false
+        }
+        if parsed.len() != hub.projects.len() {
+            return false
+        }
+        for i in 0u64..parsed.len() {
+            if parsed[i] != hub.projects[i] {
+                return false
+            }
+        }
+
+        // Removing the target decreases length by 1 and removes it from future lookups.
+        if !hub.remove_project(target_name) {
+            return false
+        }
+        if hub.projects.len() + 1u64 != count {
+            return false
+        }
+        !hub.pin_project(target_name, true)
+    }
+}

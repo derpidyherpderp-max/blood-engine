@@ -1,0 +1,246 @@
+/// `.bext.json` extension manifest schema, strict SemVer parsing and compatibility checks,
+/// and JSON serialization/validation for `blood_sdk`.
+namespace blood_sdk
+
+/// Host SDK semantic major version.
+pub const SDK_HOST_MAJOR: u16 = 1u16
+
+/// Host SDK semantic minor version.
+pub const SDK_HOST_MINOR: u16 = 0u16
+
+/// Host SDK semantic patch version.
+pub const SDK_HOST_PATCH: u16 = 0u16
+
+priv const MAX_U16_VAL: u64 = 65535u64
+priv const ASCII_ZERO: u8 = 48u8
+priv const ASCII_NINE: u8 = 57u8
+priv const ASCII_DOT: u8 = 46u8
+priv const ASCII_SPACE: u8 = 32u8
+priv const ASCII_TAB: u8 = 9u8
+priv const ASCII_CR: u8 = 13u8
+priv const ASCII_LF: u8 = 10u8
+
+/// Semantic version triple (`MAJOR.MINOR.PATCH`) bounded to `u16` components.
+@derive(Copy, Eq)
+pub struct SemVer {
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+}
+
+/// Extension manifest payload serialized in `.bext.json` sidecar files.
+pub struct ExtensionManifest {
+    pub id: str,
+    pub title: str,
+    pub author: str,
+    pub version: SemVer,
+    pub min_engine: SemVer,
+    pub api_major: u16,
+    pub api_minor: u16,
+    pub has_panel: bool,
+    pub has_gizmo: bool,
+    pub has_importer: bool,
+    pub importer_ext: str,
+    pub description: str,
+}
+
+priv fn parse_u16_part(s: str, start: u64, end: u64) -> Option<u16> {
+    if end <= start {
+        return Option.None
+    }
+    if end - start > 1u64 && s.byte(start) == ASCII_ZERO {
+        return Option.None
+    }
+    let acc = 0u64
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            return Option.None
+        }
+        acc = acc * 10u64 + (b - ASCII_ZERO).to_u64()
+        if acc > MAX_U16_VAL {
+            return Option.None
+        }
+        i = i + 1u64
+    }
+    Option.Some(acc.to_u16())
+}
+
+/// Strictly parses a `MAJOR.MINOR.PATCH` semantic version using ASCII digits only.
+///
+/// Rejects empty parts, leading zeros on multi-digit components, extra separators,
+/// whitespace, prefixes/suffixes, and values exceeding `u16` range.
+pub fn parse_semver(s: str) -> Option<SemVer> {
+    let n = s.len()
+    let dot_count = 0u64
+    let dot1 = 0u64
+    let dot2 = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == ASCII_DOT {
+            if dot_count == 0u64 {
+                dot1 = i
+            } else if dot_count == 1u64 {
+                dot2 = i
+            } else {
+                return Option.None
+            }
+            dot_count = dot_count + 1u64
+        }
+        i = i + 1u64
+    }
+    if dot_count != 2u64 {
+        return Option.None
+    }
+    let major = match parse_u16_part(s, 0u64, dot1) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let minor = match parse_u16_part(s, dot1 + 1u64, dot2) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let patch = match parse_u16_part(s, dot2 + 1u64, n) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    Option.Some(SemVer {
+        major,
+        minor,
+        patch,
+    })
+}
+
+priv fn push_u16_decimal(mut out: str, val: u16) {
+    if val == 0u16 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: [u8; 5] = [0u8; 5]
+    let cur = val.to_u64()
+    let len = 0u64
+    while cur > 0u64 {
+        let d = (cur % 10u64).to_u8()
+        digits[len] = ASCII_ZERO + d
+        cur = cur / 10u64
+        len = len + 1u64
+    }
+    let k = len
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(digits[k] & 127u8)
+    }
+}
+
+/// Formats a `SemVer` as canonical `"MAJOR.MINOR.PATCH"`.
+pub fn format_semver(v: SemVer) -> str {
+    let out: str = ""
+    push_u16_decimal(mut out, v.major)
+    out.push(".")
+    push_u16_decimal(mut out, v.minor)
+    out.push(".")
+    push_u16_decimal(mut out, v.patch)
+    out
+}
+
+/// Returns true when `host` satisfies required version `req` under strict major compatibility.
+pub fn semver_compatible(req: SemVer, host: SemVer) -> bool {
+    req.major == host.major && (req.minor < host.minor || (req.minor == host.minor && req.patch <= host.patch))
+}
+
+priv fn has_non_ws_byte(s: str) -> bool {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b != ASCII_SPACE && b != ASCII_TAB && b != ASCII_CR && b != ASCII_LF {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Serializes an `ExtensionManifest` to a `.bext.json` document string.
+pub fn serialize_bext_json(m: ExtensionManifest) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("id", m.id)
+    w.field_str("title", m.title)
+    w.field_str("author", m.author)
+    w.field_str("version", format_semver(m.version))
+    w.field_str("min_engine", format_semver(m.min_engine))
+    w.field_u64("api_major", m.api_major.to_u64())
+    w.field_u64("api_minor", m.api_minor.to_u64())
+    w.field_bool("has_panel", m.has_panel)
+    w.field_bool("has_gizmo", m.has_gizmo)
+    w.field_bool("has_importer", m.has_importer)
+    w.field_str("importer_ext", m.importer_ext)
+    w.field_str("description", m.description)
+    w.end_object()
+    w.finish()
+}
+
+/// Parses and strictly validates a `.bext.json` extension manifest.
+///
+/// Rejects malformed JSON, non-object roots, blank `id` or `title`, invalid `version` or
+/// `min_engine` semver strings, out-of-range API versions, and manifests that declare none
+/// of `has_panel`, `has_gizmo`, or `has_importer`.
+pub fn parse_bext_json(json: str) -> Option<ExtensionManifest> {
+    let bytes: [u8] = json
+    let root = std.json.Cursor.new(bytes)
+    let parsed = try {
+        match root.kind()? {
+            .Object => (),
+            _ => return Option.None,
+        }
+        let id = root.field("id")?.as_str()?
+        let title = root.field("title")?.as_str()?
+        let author = root.str_or("author", "")?
+        let version_s = root.field("version")?.as_str()?
+        let min_engine_s = root.field("min_engine")?.as_str()?
+        let api_major_u64 = root.field("api_major")?.as_u64()?
+        let api_minor_u64 = root.field("api_minor")?.as_u64()?
+        let has_panel = root.field("has_panel")?.as_bool()?
+        let has_gizmo = root.field("has_gizmo")?.as_bool()?
+        let has_importer = root.field("has_importer")?.as_bool()?
+        let importer_ext = root.str_or("importer_ext", "")?
+        let description = root.str_or("description", "")?
+
+        if !has_non_ws_byte(id) || !has_non_ws_byte(title) {
+            return Option.None
+        }
+        if api_major_u64 > MAX_U16_VAL || api_minor_u64 > MAX_U16_VAL {
+            return Option.None
+        }
+        if !has_panel && !has_gizmo && !has_importer {
+            return Option.None
+        }
+        let version = match parse_semver(version_s) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        let min_engine = match parse_semver(min_engine_s) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        Option.Some(ExtensionManifest {
+            id: id.clone(),
+            title: title.clone(),
+            author: author.clone(),
+            version,
+            min_engine,
+            api_major: api_major_u64.to_u16(),
+            api_minor: api_minor_u64.to_u16(),
+            has_panel,
+            has_gizmo,
+            has_importer,
+            importer_ext: importer_ext.clone(),
+            description: description.clone(),
+        })
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    parsed
+}

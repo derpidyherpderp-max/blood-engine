@@ -1,4 +1,4 @@
-/// Unit, property, and zero-allocation budget tests for `blood_editor` (Milestone 5).
+/// Unit, property, and zero-allocation budget tests for `blood_editor` (Milestone 7).
 namespace blood_editor
 
 priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -814,7 +814,7 @@ test "M6 sync_m6_to_ui, apply_m6_ui, and hud_overlay_mode 5/6 round-trip actions
     s_ui.hud_overlay_mode = 6u8
     apply_m3_ui(mut bufs, a_ui, s_ui)
     assert bufs.hud_overlay_mode == 6u8
-    s_ui.hud_overlay_mode = 7u8
+    s_ui.hud_overlay_mode = 9u8
     apply_m3_ui(mut bufs, a_ui, s_ui)
     assert bufs.hud_overlay_mode == 0u8
 
@@ -907,4 +907,211 @@ test "M6 zero-allocation hot frame proof: M4 world + Co-Dev debug lines + Multi-
     assert bufs.debug_lines.len() >= 84u64
     assert bufs.instances.len() > 20u64
 }
+
+test "parse_cli_args supports M7 --hub-overlay, --extensions-overlay, and --starter-kit flags" {
+    let args_hub: Vec<str> = [
+        "--headless-screenshot", "/tmp/hub.png",
+        "--mode", "world",
+        "--hub-overlay",
+        "--frames", "4",
+    ]
+    let hcfg = parse_cli_args(args_hub)
+    assert hcfg.error_msg.is_none()
+    assert hcfg.hub_overlay
+    assert !hcfg.extensions_overlay
+    assert hcfg.starter_kit.is_none()
+    assert hcfg.world_mode == 1u8
+
+    let args_ext: Vec<str> = [
+        "--headless-screenshot", "/tmp/ext.png",
+        "--mode", "world",
+        "--extensions-overlay",
+        "--frames", "6",
+    ]
+    let ecfg = parse_cli_args(args_ext)
+    assert ecfg.error_msg.is_none()
+    assert ecfg.extensions_overlay
+    assert !ecfg.hub_overlay
+
+    let k1 = parse_cli_args(["--starter-kit", "fps"])
+    assert k1.error_msg.is_none() && k1.starter_kit == .Some(.FpsArena)
+    let k1b = parse_cli_args(["--starter-kit", "fps_arena"])
+    assert k1b.error_msg.is_none() && k1b.starter_kit == .Some(.FpsArena)
+
+    let k2 = parse_cli_args(["--starter-kit", "third_person"])
+    assert k2.error_msg.is_none() && k2.starter_kit == .Some(.ThirdPersonAction)
+    let k2b = parse_cli_args(["--starter-kit", "third_person_action"])
+    assert k2b.error_msg.is_none() && k2b.starter_kit == .Some(.ThirdPersonAction)
+
+    let k3 = parse_cli_args(["--starter-kit", "platformer_2d"])
+    assert k3.error_msg.is_none() && k3.starter_kit == .Some(.Platformer2D)
+    let k3b = parse_cli_args(["--starter-kit", "2d_platformer"])
+    assert k3b.error_msg.is_none() && k3b.starter_kit == .Some(.Platformer2D)
+
+    let k4 = parse_cli_args(["--starter-kit", "top_down_rpg"])
+    assert k4.error_msg.is_none() && k4.starter_kit == .Some(.TopDownRpg)
+    let k4b = parse_cli_args(["--starter-kit", "rpg"])
+    assert k4b.error_msg.is_none() && k4b.starter_kit == .Some(.TopDownRpg)
+
+    assert parse_cli_args(["--starter-kit"]).error_msg.is_some()
+    assert parse_cli_args(["--starter-kit", "battle_royale"]).error_msg.is_some()
+}
+
+test "M7 EditorBuffers initializes SDK registry, ExtensionInfo ABI, SDK gizmos, and HubSdkState toggles" {
+    assert std.mem.size_of<blood_abi.ExtensionInfo>() == 64u64
+    assert std.mem.size_of<blood_abi.HubSdkState>() == 128u64
+
+    let bufs = EditorBuffers.with_audio_config(false)
+    assert bufs.m7.ext_infos.len() == 4u64
+    assert bufs.m7.hub_sdk_ui.project_count == 4u32
+    assert bufs.m7.hub_sdk_ui.kit_count == 4u32
+    assert bufs.m7.hub_sdk_ui.install_count == 1u32
+    assert bufs.m7.hub_sdk_ui.ext_total == 4u32
+    assert bufs.m7.hub_sdk_ui.ext_enabled == 4u32
+    assert bufs.m7.hub_sdk_ui.hub_tab == 1u8
+    assert bufs.m7.hub_sdk_ui.show_ext_gizmos == 1u8
+    assert bufs.m7.active_kit_u8 == 0u8
+    assert count_cstr_bytes(bufs.m7.hub_sdk_ui.active_project_name) > 0u64
+    assert count_cstr_bytes(bufs.m7.hub_sdk_ui.install_summary) > 0u64
+    assert count_cstr_bytes(bufs.m7.hub_sdk_ui.last_status_msg) > 0u64
+
+    // Overlay modes 7 and 8 are accepted by apply_m3_ui, while 9 clamps to 0.
+    let a_ui = sync_audio_to_ui(bufs)
+    let s_ui = sync_script_to_ui(bufs)
+    s_ui.hud_overlay_mode = 7u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 7u8
+    s_ui.hud_overlay_mode = 8u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 8u8
+
+    // In Extensions SDK mode (8), step_m4_ui_nav emits 54 SDK gizmo lines on top of 84 Co-Dev lines.
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 0u8
+    step_m4_ui_nav(mut bufs, 1280.0, 720.0)
+    assert bufs.m7.hub_sdk_ui.ext_gizmo_lines == 54u32
+    assert bufs.debug_lines.len() == 138u64
+
+    // Toggle extension #0 off via apply_m7_ui and verify enabled count & gizmo lines drop.
+    bufs.m7.hub_sdk_ui.act_toggle_ext_idx = 0u8
+    bufs.m7.hub_sdk_ui.hub_tab = 3u8
+    bufs.m7.hub_sdk_ui.selected_kit = 2u8
+    apply_m7_ui(mut bufs)
+    assert bufs.m7.hub_sdk_ui.ext_enabled == 3u32
+    assert bufs.m7.ext_infos[0u64].enabled == 0u8
+    assert bufs.m7.hub_sdk_ui.hub_tab == 3u8
+    assert bufs.m7.hub_sdk_ui.selected_kit == 2u8
+    assert bufs.m7.hub_sdk_ui.act_toggle_ext_idx == 255u8
+
+    step_m4_ui_nav(mut bufs, 1280.0, 720.0)
+    assert bufs.m7.hub_sdk_ui.ext_gizmo_lines == 40u32
+
+    // Disabling show_ext_gizmos zeroes SDK gizmo lines cleanly.
+    bufs.m7.hub_sdk_ui.show_ext_gizmos = 0u8
+    apply_m7_ui(mut bufs)
+    step_m4_ui_nav(mut bufs, 1280.0, 720.0)
+    assert bufs.m7.hub_sdk_ui.ext_gizmo_lines == 0u32
+    assert bufs.debug_lines.len() == 84u64
+}
+
+test "M7 activate_starter_kit and build_starter_kit_frame render all 4 kits with HUD quads" {
+    let kits: [blood_templates.StarterKitId; 4] = [
+        .FpsArena,
+        .ThirdPersonAction,
+        .Platformer2D,
+        .TopDownRpg,
+    ]
+    for ki in 0u64..4u64 {
+        let kit_id = kits[ki]
+        let scene = create_showcase_scene()
+        let bufs = EditorBuffers.with_audio_config(false)
+        activate_starter_kit(mut scene, mut bufs, kit_id)
+
+        let expected_u8 = blood_templates.kit_to_u8(kit_id)
+        assert bufs.m7.active_kit_u8 == expected_u8
+        assert bufs.m7.hub_sdk_ui.active_starter_kit == expected_u8
+        assert bufs.world_mode == 0u8
+        assert count_cstr_bytes(bufs.m7.hub_sdk_ui.active_project_name) > 0u64
+
+        for _ in 0u32..4u32 {
+            step_m7_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT)
+        }
+        let cam = build_starter_kit_frame(mut bufs, 16.0 / 9.0, 1280.0, 720.0)
+        let vp = cols_array_to_mat4(cam.view_proj)
+        assert vp.is_finite()
+        assert bufs.m7.kit_hud_quads.len() >= 5u64
+        assert active_entity_count(scene, bufs) >= 4u64
+
+        if kit_id == .Platformer2D {
+            assert bufs.mode_2d == 1u8
+            assert bufs.sprites.len() >= 60u64
+            assert bufs.lights2d.len() == 4u64
+            let post2d = build_active_post_config(bufs)
+            assert (post2d.flags & blood_render.POST_FLAG_MODE_2D) != 0u32
+        } else {
+            assert bufs.mode_2d == 0u8
+            assert bufs.instances.len() >= 18u64
+            assert bufs.lights.len() == 5u64
+            assert bufs.cluster_grid.total_assignments() > 0u64
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_m7_sdk_and_kit_frames(
+    mut bufs_world: EditorBuffers,
+    mut bufs_kit_3d: EditorBuffers,
+    mut bufs_kit_2d: EditorBuffers,
+    input: blood_abi.InputSnapshot,
+) {
+    for _ in 0..5u64 {
+        step_m4_hot_sim(mut bufs_world, blood_scene.DEFAULT_FIXED_DT, input, 1280.0, 720.0)
+        step_m6_hot_sim(mut bufs_world, blood_scene.DEFAULT_FIXED_DT)
+        step_m7_hot_sim(mut bufs_world, blood_scene.DEFAULT_FIXED_DT)
+        let _wcam = build_open_world_frame(mut bufs_world, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+        sync_m7_to_ui(mut bufs_world)
+
+        step_m7_hot_sim(mut bufs_kit_3d, blood_scene.DEFAULT_FIXED_DT)
+        let _k3cam = build_starter_kit_frame(mut bufs_kit_3d, 16.0 / 9.0, 1280.0, 720.0)
+        sync_m7_to_ui(mut bufs_kit_3d)
+
+        step_m7_hot_sim(mut bufs_kit_2d, blood_scene.DEFAULT_FIXED_DT)
+        let _k2cam = build_starter_kit_frame(mut bufs_kit_2d, 16.0 / 9.0, 1280.0, 720.0)
+        sync_m7_to_ui(mut bufs_kit_2d)
+    }
+}
+
+test "M7 zero-allocation hot frame proof with SDK and Starter Kit" {
+    let inp = default_input()
+
+    let bufs_world = EditorBuffers.with_audio_config(false)
+    bufs_world.world_mode = 1u8
+    bufs_world.hud_overlay_mode = 8u8
+    bufs_world.m7.hub_sdk_ui.show_ext_gizmos = 1u8
+    step_m4_hot_sim(mut bufs_world, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    step_m6_hot_sim(mut bufs_world, blood_scene.DEFAULT_FIXED_DT)
+    step_m7_hot_sim(mut bufs_world, blood_scene.DEFAULT_FIXED_DT)
+    let _warm_w = build_open_world_frame(mut bufs_world, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+
+    let scene_3d = create_showcase_scene()
+    let bufs_kit_3d = EditorBuffers.with_audio_config(false)
+    activate_starter_kit(mut scene_3d, mut bufs_kit_3d, .FpsArena)
+    step_m7_hot_sim(mut bufs_kit_3d, blood_scene.DEFAULT_FIXED_DT)
+    let _warm_3d = build_starter_kit_frame(mut bufs_kit_3d, 16.0 / 9.0, 1280.0, 720.0)
+
+    let scene_2d = create_showcase_scene()
+    let bufs_kit_2d = EditorBuffers.with_audio_config(false)
+    activate_starter_kit(mut scene_2d, mut bufs_kit_2d, .Platformer2D)
+    step_m7_hot_sim(mut bufs_kit_2d, blood_scene.DEFAULT_FIXED_DT)
+    let _warm_2d = build_starter_kit_frame(mut bufs_kit_2d, 16.0 / 9.0, 1280.0, 720.0)
+
+    run_hot_m7_sdk_and_kit_frames(mut bufs_world, mut bufs_kit_3d, mut bufs_kit_2d, inp)
+    assert bufs_world.m7.ext_infos.len() == 4u64
+    assert bufs_world.m7.hub_sdk_ui.ext_gizmo_lines == 54u32
+    assert bufs_kit_3d.instances.len() >= 18u64
+    assert bufs_kit_3d.m7.kit_hud_quads.len() >= 8u64
+    assert bufs_kit_2d.sprites.len() >= 60u64
+    assert bufs_kit_2d.m7.kit_hud_quads.len() >= 5u64
+}
+
 

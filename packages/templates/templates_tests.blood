@@ -1,0 +1,381 @@
+/// Unit tests, `@budget(max_heap_allocs: 0)` hot-path proofs, and 256-seed `verify.property`
+/// tests for `blood_templates`.
+namespace blood_templates
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && (a - b).abs() <= eps
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    let limit = hlen - nlen + 1u64
+    for i in 0..limit {
+        let matched = true
+        for j in 0..nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn is_safe_project_char(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x2Du8
+        || b == 0x5Fu8
+        || b == 0x20u8
+}
+
+priv fn kit_by_idx(idx: u64) -> StarterKitId {
+    match idx % 4u64 {
+        0u64 => .FpsArena
+        1u64 => .ThirdPersonAction
+        2u64 => .Platformer2D
+        _ => .TopDownRpg
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_kit_step_budget(mut rt: StarterKitRuntime) {
+    for _ in 0..8u32 {
+        step_starter_kit_hot(mut rt, 1.0 / 60.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_kit_hud_budget(
+    rt: StarterKitRuntime,
+    mut quads: Vec<blood_abi.UiQuad2D>,
+    max_quads: u64,
+) -> u64 {
+    let last = 0u64
+    for _ in 0..8u32 {
+        last = extract_kit_hud_quads(rt, 1280.0, 720.0, mut quads, max_quads)
+    }
+    last
+}
+
+test "kit id wire mapping and slug parser cover all 4 kits" {
+    assert kit_to_u8(.FpsArena) == 1u8
+    assert kit_to_u8(.ThirdPersonAction) == 2u8
+    assert kit_to_u8(.Platformer2D) == 3u8
+    assert kit_to_u8(.TopDownRpg) == 4u8
+
+    assert kit_from_u8(0u8) == .None
+    assert kit_from_u8(1u8) == .Some(.FpsArena)
+    assert kit_from_u8(2u8) == .Some(.ThirdPersonAction)
+    assert kit_from_u8(3u8) == .Some(.Platformer2D)
+    assert kit_from_u8(4u8) == .Some(.TopDownRpg)
+    assert kit_from_u8(5u8) == .None
+
+    assert parse_starter_kit_slug("fps") == .Some(.FpsArena)
+    assert parse_starter_kit_slug("fps_arena") == .Some(.FpsArena)
+    assert parse_starter_kit_slug("third_person") == .Some(.ThirdPersonAction)
+    assert parse_starter_kit_slug("third_person_action") == .Some(.ThirdPersonAction)
+    assert parse_starter_kit_slug("platformer_2d") == .Some(.Platformer2D)
+    assert parse_starter_kit_slug("2d_platformer") == .Some(.Platformer2D)
+    assert parse_starter_kit_slug("top_down_rpg") == .Some(.TopDownRpg)
+    assert parse_starter_kit_slug("rpg") == .Some(.TopDownRpg)
+    assert parse_starter_kit_slug("unknown") == .None
+
+    let meta = all_starter_kits()
+    assert meta.len() == 4u64
+    assert !meta[0u64].is_2d
+    assert !meta[1u64].is_2d
+    assert meta[2u64].is_2d
+    assert !meta[3u64].is_2d
+}
+
+test "all 4 starter kits build rich scenes, conflict-free input maps, valid UI, and matching HUD quads" {
+    let kits: [StarterKitId; 4] = [.FpsArena, .ThirdPersonAction, .Platformer2D, .TopDownRpg]
+    for ki in 0..4u64 {
+        let id = kits[ki]
+        let rt = build_starter_kit(id)
+        assert rt.id == id
+        assert rt.input_map.action_count() >= 10u64
+        assert rt.input_map.conflict_count() == 0u32
+        assert rt.input_map.detect_conflicts().len() == 0u64
+        assert rt.lights.len() >= 1u64
+        assert rt.lua_source.len() > 20u64
+        assert rt.bp_program.code.len() >= 4u64
+        assert std.f32.is_finite(rt.cam_fov_deg) && rt.cam_fov_deg >= 40.0
+
+        // Valid `.bui.json` document and identical layout vs `blood_ui_game.UiTree`.
+        blood_ui_game.validate_ui_document(rt.ui_doc)?
+        let tree = blood_ui_game.UiTree.from_doc(rt.ui_doc)
+        tree.compute_layout(1280.0, 720.0)
+        let ref_quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(tree.quad_capacity_hint())
+        tree.extract_quads(mut ref_quads)
+
+        let hot_quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(64u64)
+        let emitted = extract_kit_hud_quads(rt, 1280.0, 720.0, mut hot_quads, 64u64)
+        assert emitted == ref_quads.len()
+        assert emitted >= 5u64
+        for q_i in 0..emitted {
+            assert approx_f32(hot_quads[q_i].x, ref_quads[q_i].x, 0.001)
+            assert approx_f32(hot_quads[q_i].y, ref_quads[q_i].y, 0.001)
+            assert approx_f32(hot_quads[q_i].w, ref_quads[q_i].w, 0.001)
+            assert approx_f32(hot_quads[q_i].h, ref_quads[q_i].h, 0.001)
+            assert hot_quads[q_i].kind == ref_quads[q_i].kind
+        }
+
+        // Verify `max_quads` cap is strictly respected.
+        let cap_quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(3u64)
+        let capped = extract_kit_hud_quads(rt, 1280.0, 720.0, mut cap_quads, 3u64)
+        assert capped == 3u64
+
+        // Scene meshes use only valid uploaded IDs 0..=5 (never gizmo axis 6).
+        let mc_len = rt.scene.world.meshes.len()
+        for m_i in 0..mc_len {
+            let mc = rt.scene.world.meshes.get_at(m_i)
+            assert mc.mesh_id <= 5u32
+        }
+
+        if id == .FpsArena {
+            assert !rt.is_2d
+            assert rt.scene.world.meshes.len() >= 18u64
+            assert rt.lights.len() == 5u64
+            assert rt.primary_entity_ids.len() == 4u64
+        } else if id == .ThirdPersonAction {
+            assert !rt.is_2d
+            assert rt.scene.world.meshes.len() >= 18u64
+            assert rt.lights.len() == 5u64
+            assert rt.primary_entity_ids.len() == 4u64
+        } else if id == .Platformer2D {
+            assert rt.is_2d
+            assert rt.tilemap.width == 24u32
+            assert rt.tilemap.height == 12u32
+            assert rt.sprites.len() >= 60u64
+            assert rt.lights_2d.len() == 4u64
+            assert rt.animated_sprite_indices.len() == 7u64
+        } else {
+            assert !rt.is_2d
+            assert rt.scene.world.meshes.len() >= 25u64
+            assert rt.lights.len() == 5u64
+            assert rt.primary_entity_ids.len() == 3u64
+        }
+
+        // Blueprint executes deterministically and emits finite commands.
+        let vm = blood_script.BpVm.new(64u64, 8u64, 16u64, 1024u32)
+        vm.exec_tick(rt.bp_program, 1.0 / 60.0, 0.75, 1u32)?
+        assert vm.command_count() >= 1u64
+        for ci in 0..vm.command_count() {
+            match vm.command_view(ci) {
+                .Some(cmd) => assert cmd.is_finite()
+                .None => assert false
+            }
+        }
+    }
+}
+
+test "deterministic stepping animates 3D props and 2D coins and platform" {
+    let fps_a = build_starter_kit(.FpsArena)
+    let fps_b = build_starter_kit(.FpsArena)
+    for _ in 0..30u32 {
+        step_starter_kit_hot(mut fps_a, 1.0 / 60.0)
+        step_starter_kit_hot(mut fps_b, 1.0 / 60.0)
+    }
+    assert approx_f32(fps_a.sim_time, 0.5, 0.001)
+    assert approx_f32(fps_a.sim_time, fps_b.sim_time, 0.0)
+    let orb = fps_a.primary_entity_ids[0u64]
+    let orb_b = fps_b.primary_entity_ids[0u64]
+    match (fps_a.scene.world.locals.get(orb), fps_b.scene.world.locals.get(orb_b)) {
+        (.Some(la), .Some(lb)) => {
+            assert approx_f32(la.py, lb.py, 0.0)
+            assert (la.py - fps_a.animated_base_y[0u64]).abs() > 0.05
+        }
+        _ => assert false
+    }
+
+    let plat = build_starter_kit(.Platformer2D)
+    let init_coin_y = plat.sprites[plat.animated_sprite_indices[0u64]].y
+    let init_mp_x = plat.sprites[plat.animated_sprite_indices[6u64]].x
+    for _ in 0..30u32 {
+        step_starter_kit_hot(mut plat, 1.0 / 60.0)
+    }
+    assert (plat.sprites[plat.animated_sprite_indices[0u64]].y - init_coin_y).abs() > 0.05
+    assert (plat.sprites[plat.animated_sprite_indices[6u64]].x - init_mp_x).abs() > 0.25
+}
+
+@tag("native")
+test "all 4 starter kit Lua scripts run cleanly inside LuaScriptManager" {
+    let kits: [StarterKitId; 4] = [.FpsArena, .ThirdPersonAction, .Platformer2D, .TopDownRpg]
+    for ki in 0..4u64 {
+        let rt = build_starter_kit(kits[ki])
+        let mgr = blood_script.LuaScriptManager.new(0xB700_0001u64 + ki, 40_000u64)?
+        assert mgr.load_or_reload("main.lua", rt.lua_source)
+        let cmds: Vec<blood_script.ScriptCommand> = Vec.new()
+        assert mgr.run_tick(1u32, 2.0, 0.5, mut cmds)
+        assert cmds.len() >= 2u64
+        for ci in 0..cmds.len() {
+            assert cmds[ci].is_finite()
+        }
+    }
+}
+
+test "validate_safe_out_dir rejects traversal, empty, and control paths" {
+    assert !validate_safe_out_dir("")
+    assert !validate_safe_out_dir("..")
+    assert !validate_safe_out_dir("../escape")
+    assert !validate_safe_out_dir("projects/../escape")
+    assert !validate_safe_out_dir("projects/..")
+    assert !validate_safe_out_dir("a\\..\\b")
+    assert !validate_safe_out_dir("bad\0dir")
+    assert !validate_safe_out_dir("bad\ndir")
+
+    assert validate_safe_out_dir("projects/my_game")
+    assert validate_safe_out_dir("./sandbox/fps")
+    assert validate_safe_out_dir("projects/my..game")
+    assert validate_safe_out_dir("/tmp/blood_starter_kit")
+}
+
+@tag("native")
+test "scaffold_project writes 6 valid files for all 4 kits under MemFs and rejects traversal" {
+    let kits: [StarterKitId; 4] = [.FpsArena, .ThirdPersonAction, .Platformer2D, .TopDownRpg]
+    let dirs: [str; 4] = ["out/fps", "out/tpa", "out/plat", "out/rpg"]
+    provide { std.sys.MemFs() } {
+        // Traversal must fail before creating any directory or file.
+        match try scaffold_project(.FpsArena, "Bad", "out/../evil") {
+            .Err(std.sys.IoError { kind, path: _ }) => assert kind == .Invalid
+            .Ok(_) => assert false
+        }
+        assert !std.sys.Fs.exists("out/../evil")?
+
+        for ki in 0..4u64 {
+            let report = scaffold_project(kits[ki], "My*Hero Game!!", dirs[ki])?
+            assert report.files_written == 6u32
+            assert report.total_bytes > 500u64
+            assert report.project_name == "MyHero Game"
+
+            let manifest_raw = std.sys.Fs.read_text(join_path(dirs[ki], "blood_project.json"))?
+            let manifest = std.json.decode<ProjectManifest>(manifest_raw)?
+            assert manifest.version == 1u32
+            assert manifest.name == "MyHero Game"
+            assert manifest.starter_kit == report.kit_slug
+
+            let scene_raw = std.sys.Fs.read_text(join_path(dirs[ki], "scenes/main.bscene.json"))?
+            let decoded_scene = blood_scene.decode_scene_json(scene_raw)?
+            assert decoded_scene.world.meshes.len() >= 3u64
+
+            let hud_raw = std.sys.Fs.read_text(join_path(dirs[ki], "ui/hud.bui.json"))?
+            let decoded_hud = blood_ui_game.decode_bui_json(hud_raw)?
+            assert decoded_hud.nodes.len() >= 5u64
+
+            let input_raw = std.sys.Fs.read_text(join_path(dirs[ki], "config/input_map.json"))?
+            let decoded_input = blood_ui_game.decode_input_map_json(input_raw)?
+            assert blood_ui_game.InputMap.from_doc(decoded_input).conflict_count() == 0u32
+
+            let lua_raw = std.sys.Fs.read_text(join_path(dirs[ki], "scripts/main.lua"))?
+            assert str_contains(lua_raw, "blood_set_pos_y")
+
+            let readme_raw = std.sys.Fs.read_text(join_path(dirs[ki], "README.md"))?
+            assert str_contains(readme_raw, "MyHero Game")
+            assert str_contains(readme_raw, report.kit_slug)
+        }
+    }
+}
+
+test "budget_zero_alloc_kit_step proves zero heap allocations for 3D and 2D kits" {
+    let fps = build_starter_kit(.FpsArena)
+    step_starter_kit_hot(mut fps, 1.0 / 60.0)
+    run_kit_step_budget(mut fps)
+    assert fps.sim_time > 0.1
+
+    let plat = build_starter_kit(.Platformer2D)
+    step_starter_kit_hot(mut plat, 1.0 / 60.0)
+    run_kit_step_budget(mut plat)
+    assert plat.sim_time > 0.1
+}
+
+test "budget_zero_alloc_kit_hud proves zero heap allocations across all 4 kits" {
+    let kits: [StarterKitId; 4] = [.FpsArena, .ThirdPersonAction, .Platformer2D, .TopDownRpg]
+    let quads: Vec<blood_abi.UiQuad2D> = Vec.with_capacity(64u64)
+    for ki in 0..4u64 {
+        let rt = build_starter_kit(kits[ki])
+        let _warmup = extract_kit_hud_quads(rt, 1280.0, 720.0, mut quads, 64u64)
+        let count = run_kit_hud_budget(rt, mut quads, 64u64)
+        assert count >= 5u64
+        assert count <= 64u64
+    }
+}
+
+test "property sanitize_project_name preserves safety, non-emptiness, and idempotence" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "sanitize_project_name_invariants") { mut t =>
+        let raw_len = t.uint_span(0u64, 96u64)
+        let buf = std.bytes.Bytes.with_capacity(raw_len)
+        for _ in 0u64..raw_len {
+            let b = t.uint_span(1u64, 127u64).to_u8()
+            buf.push_byte(b)
+        }
+        let raw = buf.into_str_lossy()
+        let clean = sanitize_project_name(raw)
+        if clean.len() == 0u64 || clean.len() > 64u64 {
+            return false
+        }
+        if clean.byte(0u64) == 0x20u8 || clean.byte(clean.len() - 1u64) == 0x20u8 {
+            return false
+        }
+        for i in 0..clean.len() {
+            if !is_safe_project_char(clean.byte(i)) {
+                return false
+            }
+        }
+        sanitize_project_name(clean) == clean
+    }
+}
+
+test "property deterministic multi-step stability holds across all 4 starter kits" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "starter_kit_multistep_determinism") { mut t =>
+        let id = kit_by_idx(t.uint_span(0u64, 3u64))
+        let steps = t.uint_span(1u64, 12u64)
+        let dt_ms = t.uint_span(1u64, 50u64)
+        let dt = dt_ms.to_f32() * 0.001
+
+        let a = build_starter_kit(id)
+        let b = build_starter_kit(id)
+        for _ in 0u64..steps {
+            step_starter_kit_hot(mut a, dt)
+            step_starter_kit_hot(mut b, dt)
+        }
+        if !std.f32.is_finite(a.sim_time) || !approx_f32(a.sim_time, b.sim_time, 0.0) {
+            return false
+        }
+        for i in 0..a.primary_entity_ids.len() {
+            let ea = a.primary_entity_ids[i]
+            let eb = b.primary_entity_ids[i]
+            match (a.scene.world.locals.get(ea), b.scene.world.locals.get(eb)) {
+                (.Some(la), .Some(lb)) => {
+                    if !std.f32.is_finite(la.py) || !approx_f32(la.py, lb.py, 0.0) {
+                        return false
+                    }
+                    if (la.py - a.animated_base_y[i]).abs() > 0.25 {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        if a.is_2d {
+            for i in 0..a.animated_sprite_indices.len() {
+                let s_idx = a.animated_sprite_indices[i]
+                if !std.f32.is_finite(a.sprites[s_idx].x) || !std.f32.is_finite(a.sprites[s_idx].y) {
+                    return false
+                }
+                if !approx_f32(a.sprites[s_idx].x, b.sprites[s_idx].x, 0.0)
+                    || !approx_f32(a.sprites[s_idx].y, b.sprites[s_idx].y, 0.0)
+                {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}

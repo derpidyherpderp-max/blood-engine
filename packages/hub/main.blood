@@ -1,0 +1,426 @@
+/// Standalone Blood Hub v1.0 launcher CLI (`Projects`, `Starter Kits`, `Installs`,
+/// SDK extension inspection, CLI scaffolding, and end-to-end `--hub-qa`).
+namespace blood_hub
+
+/// Parsed top-level command mode for `blood-hub`.
+@derive(Copy, Eq, Show)
+pub enum HubCommand {
+    Help
+    ListKits
+    ListExtensions
+    Scaffold
+    Discover
+    HubQa
+}
+
+/// Parsed CLI configuration produced by [[parse_hub_args]].
+pub struct HubCliConfig {
+    pub command: HubCommand
+    pub kit_slug: str
+    pub project_name: str
+    pub out_dir: str
+    pub discover_root: str
+    pub error_msg: Option<str>
+}
+
+/// Metrics returned by [[run_hub_qa]] after verifying discovery, scaffolding, JSON persistence, and SDK manifests.
+@derive(Copy, Eq, Show)
+pub struct HubQaSummary {
+    pub kits: u32
+    pub scaffolded_files: u32
+    pub extensions: u32
+    pub installs: u32
+    pub projects: u32
+    pub palette_colors: u32
+}
+
+priv fn default_cli_cfg(command: HubCommand) -> HubCliConfig {
+    HubCliConfig {
+        command
+        kit_slug: ""
+        project_name: ""
+        out_dir: ""
+        discover_root: ""
+        error_msg: .None
+    }
+}
+
+priv fn cli_err(msg: str) -> HubCliConfig {
+    HubCliConfig {
+        command: .Help
+        kit_slug: ""
+        project_name: ""
+        out_dir: ""
+        discover_root: ""
+        error_msg: .Some(msg.clone())
+    }
+}
+
+/// Parses `blood-hub` command-line arguments into a structured [[HubCliConfig]].
+pub fn parse_hub_args(args: Vec<str>) -> HubCliConfig {
+    let n = args.len()
+    if n == 0u64 {
+        return default_cli_cfg(.Help)
+    }
+
+    let flag = args[0u64]
+    if flag == "--help" || flag == "-h" {
+        if n > 1u64 {
+            return cli_err("unexpected argument after $flag")
+        }
+        return default_cli_cfg(.Help)
+    }
+    if flag == "--list-kits" {
+        if n > 1u64 {
+            return cli_err("unexpected argument after --list-kits")
+        }
+        return default_cli_cfg(.ListKits)
+    }
+    if flag == "--list-extensions" {
+        if n > 1u64 {
+            return cli_err("unexpected argument after --list-extensions")
+        }
+        return default_cli_cfg(.ListExtensions)
+    }
+    if flag == "--scaffold" {
+        if n < 4u64 {
+            return cli_err("missing arguments: --scaffold <kit_slug> <project_name> <out_dir>")
+        }
+        if n > 4u64 {
+            return cli_err("too many arguments for --scaffold")
+        }
+        return HubCliConfig {
+            command: .Scaffold
+            kit_slug: args[1u64].clone()
+            project_name: args[2u64].clone()
+            out_dir: args[3u64].clone()
+            discover_root: ""
+            error_msg: .None
+        }
+    }
+    if flag == "--discover" {
+        if n < 2u64 {
+            return cli_err("missing <root_dir> after --discover")
+        }
+        if n > 2u64 {
+            return cli_err("too many arguments for --discover")
+        }
+        return HubCliConfig {
+            command: .Discover
+            kit_slug: ""
+            project_name: ""
+            out_dir: ""
+            discover_root: args[1u64].clone()
+            error_msg: .None
+        }
+    }
+    if flag == "--hub-qa" {
+        if n < 2u64 {
+            return cli_err("missing <out_dir> after --hub-qa")
+        }
+        if n > 2u64 {
+            return cli_err("too many arguments for --hub-qa")
+        }
+        return HubCliConfig {
+            command: .HubQa
+            kit_slug: ""
+            project_name: ""
+            out_dir: args[1u64].clone()
+            discover_root: ""
+            error_msg: .None
+        }
+    }
+    cli_err("unknown flag: $flag")
+}
+
+priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 1u64)
+    b.push_str(msg)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("blood-hub: stdout write failed ($kind on $path)")
+        }
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_stdout_line("Blood Hub v1.0 — Standalone Project Launcher & Starter Kit CLI")
+    write_stdout_line("usage:")
+    write_stdout_line("  blood-hub --list-kits")
+    write_stdout_line("  blood-hub --list-extensions")
+    write_stdout_line("  blood-hub --scaffold <kit_slug> <project_name> <out_dir>")
+    write_stdout_line("  blood-hub --discover <root_dir>")
+    write_stdout_line("  blood-hub --hub-qa <out_dir>")
+    write_stdout_line("  blood-hub --help | -h")
+}
+
+priv fn print_kits() needs { std.sys.Stdio } {
+    let kits = blood_templates.all_starter_kits()
+    write_stdout_line("Blood Engine Starter Kits (v1.0):")
+    for i in 0u64..kits.len() {
+        let k = kits[i]
+        let slug = k.slug
+        let title = k.title
+        let genre = k.genre
+        let dim = if k.is_2d { "2D" } else { "3D" }
+        write_stdout_line("  $slug | $title | $genre | $dim")
+    }
+}
+
+priv fn print_extensions() needs { std.sys.Stdio } {
+    let reg = blood_sdk.build_default_registry()
+    write_stdout_line("Blood Engine Built-In SDK Extensions (.bext.json):")
+    for i in 0u64..reg.entries.len() {
+        let m = reg.entries[i].manifest
+        let id = m.id
+        let title = m.title
+        let ver = blood_sdk.format_semver(m.version)
+        let panel_tag = if m.has_panel { "panel" } else { "-" }
+        let gizmo_tag = if m.has_gizmo { "gizmo" } else { "-" }
+        let imp_tag = if m.has_importer { "importer" } else { "-" }
+        write_stdout_line("  $id | $title | v$ver | caps=$panel_tag,$gizmo_tag,$imp_tag")
+    }
+}
+
+priv fn print_discovered_installs(root_dir: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let installs = discover_installs(root_dir)
+    let count = installs.len()
+    write_stdout_line("Blood Engine Installs in '$root_dir' ($count found):")
+    for i in 0u64..count {
+        let inst = installs[i]
+        let label = inst.label
+        let version = inst.version
+        let avail = if inst.available { "available" } else { "missing" }
+        let ed = inst.editor_path
+        let rt = inst.runtime_path
+        let docs = inst.docs_path
+        write_stdout_line("  $label | v$version | $avail | editor=$ed | runtime=$rt | docs=$docs")
+    }
+}
+
+/// Runs the end-to-end Milestone 7 Hub QA pipeline against `install_root` and `out_dir`:
+/// install discovery, scaffolding all 4 Starter Kits (24 files), `projects.json` roundtrip,
+/// all 4 `.bext.json` manifest serialization/SemVer checks, and `#RRGGBB` palette import.
+pub fn run_hub_qa(
+    install_root: str,
+    out_dir: str,
+    now_epoch: u64,
+) -> Result<HubQaSummary, str> needs { std.sys.Fs } {
+    if !blood_templates.validate_safe_out_dir(out_dir) {
+        return .Err("unsafe output directory: $out_dir")
+    }
+    let clean_out = trim_trailing_slashes(out_dir)
+
+    let catalog = blood_templates.all_starter_kits()
+    if catalog.len() != 4u64 {
+        return .Err("expected 4 starter kits in catalog")
+    }
+
+    let hub = HubWorkspace.new()
+    hub.installs = discover_installs(install_root)
+    if hub.installs.len() == 0u64 {
+        return .Err("discover_installs returned zero entries")
+    }
+
+    let kit_ids: [blood_templates.StarterKitId; 4] = [
+        .FpsArena
+        .ThirdPersonAction
+        .Platformer2D
+        .TopDownRpg
+    ]
+    let subdirs: [str; 4] = [
+        "fps_arena"
+        "third_person"
+        "platformer_2d"
+        "top_down_rpg"
+    ]
+    let names: [str; 4] = [
+        "FpsArenaDemo"
+        "ThirdPersonDemo"
+        "Platformer2DDemo"
+        "TopDownRpgDemo"
+    ]
+
+    let total_files = 0u32
+    for i in 0u64..4u64 {
+        let target_dir = join_path(clean_out, subdirs[i])
+        let report = try {
+            hub.create_project(kit_ids[i], names[i], target_dir, now_epoch + i)?
+        } catch {
+            std.sys.IoError { kind, path, .. } => {
+                return .Err("failed to scaffold '$target_dir': $kind on $path")
+            }
+        }
+        if report.files_written != 6u32 {
+            return .Err("expected 6 scaffolded files for kit index $i")
+        }
+        total_files = total_files + report.files_written
+    }
+
+    if total_files != 24u32 || hub.projects.len() != 4u64 {
+        return .Err("unexpected scaffold totals")
+    }
+
+    if !hub.pin_project("FpsArenaDemo", true) {
+        return .Err("failed to pin FpsArenaDemo during hub QA")
+    }
+    let filtered = hub.filter_projects("fps")
+    if filtered.len() != 1u64 || filtered[0u64].name != "FpsArenaDemo" || !filtered[0u64].pinned {
+        return .Err("filter_projects did not match pinned FpsArenaDemo")
+    }
+
+    let projects_path = join_path(clean_out, "projects.json")
+    try {
+        save_projects_file(projects_path, hub.projects.view_of())?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            return .Err("failed to save projects.json: $kind on $path")
+        }
+    }
+
+    let reloaded = load_projects_file(projects_path)
+    if reloaded.len() != 4u64 {
+        return .Err("projects.json reload count mismatch")
+    }
+    for i in 0u64..4u64 {
+        if reloaded[i] != hub.projects[i] {
+            return .Err("projects.json roundtrip mismatch at index $i")
+        }
+    }
+
+    let scratch = HubWorkspace.new()
+    scratch.projects = load_projects_file(projects_path)
+    if !scratch.remove_project("TopDownRpgDemo") || scratch.projects.len() != 3u64 {
+        return .Err("remove_project verification failed during hub QA")
+    }
+
+    let ext_count = hub.registry.entries.len()
+    if ext_count != 4u64 {
+        return .Err("expected 4 built-in SDK extensions")
+    }
+    let host = blood_sdk.SemVer {
+        major: blood_sdk.SDK_HOST_MAJOR
+        minor: blood_sdk.SDK_HOST_MINOR
+        patch: blood_sdk.SDK_HOST_PATCH
+    }
+    for i in 0u64..ext_count {
+        let orig = hub.registry.entries[i].manifest
+        let json = blood_sdk.serialize_bext_json(orig)
+        let parsed = match blood_sdk.parse_bext_json(json) {
+            .Some(m) => m
+            .None => return .Err("failed to re-parse .bext.json manifest at index $i")
+        }
+        if parsed.id != orig.id
+            || parsed.title != orig.title
+            || parsed.version != orig.version
+            || parsed.min_engine != orig.min_engine
+            || parsed.api_major != orig.api_major
+            || parsed.api_minor != orig.api_minor
+        {
+            return .Err(".bext.json manifest roundtrip mismatch at index $i")
+        }
+        if !blood_sdk.semver_compatible(parsed.min_engine, host) {
+            return .Err("extension '${orig.id}' failed semver_compatible against host")
+        }
+    }
+
+    let palette_sample = "# Blood Hub QA Palette\n#FF5500\n#00CC88\n#3366FF\n#F0E040\n"
+    let pal = match blood_sdk.import_hex_palette("HubQaPalette", palette_sample) {
+        .Some(p) => p
+        .None => return .Err("import_hex_palette failed on sample #RRGGBB palette")
+    }
+    if pal.colors.len() != 4u64 {
+        return .Err("expected 4 imported palette colors")
+    }
+
+    .Ok(HubQaSummary {
+        kits: catalog.len().to_u32()
+        scaffolded_files: total_files
+        extensions: ext_count.to_u32()
+        installs: hub.installs.len().to_u32()
+        projects: reloaded.len().to_u32()
+        palette_colors: pal.colors.len().to_u32()
+    })
+}
+
+priv fn current_epoch_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        0u64
+    } else {
+        ns.to_u64() / 1_000_000_000u64
+    }
+}
+
+/// Standalone `blood-hub` executable entrypoint.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let cfg = parse_hub_args(args)
+    if cfg.error_msg is .Some(msg) {
+        std.sys.Stdio.eprintln("blood-hub: $msg")
+        return 2u8
+    }
+
+    match cfg.command {
+        .Help => {
+            print_usage()
+            0u8
+        }
+        .ListKits => {
+            print_kits()
+            0u8
+        }
+        .ListExtensions => {
+            print_extensions()
+            0u8
+        }
+        .Discover => {
+            print_discovered_installs(cfg.discover_root)
+            0u8
+        }
+        .Scaffold => {
+            let kit_id = match blood_templates.parse_starter_kit_slug(cfg.kit_slug) {
+                .Some(id) => id
+                .None => {
+                    let bad = cfg.kit_slug
+                    std.sys.Stdio.eprintln("blood-hub: unknown starter kit slug '$bad'")
+                    return 2u8
+                }
+            }
+            let report = try {
+                blood_templates.scaffold_project(kit_id, cfg.project_name, cfg.out_dir)?
+            } catch {
+                std.sys.IoError { kind, path, .. } => {
+                    std.sys.Stdio.eprintln("blood-hub: scaffold failed ($kind on $path)")
+                    return 1u8
+                }
+            }
+            let kit = report.kit_slug
+            let files = report.files_written
+            let dir = report.out_dir
+            write_stdout_line("SCAFFOLD_OK kit=$kit files=$files dir=$dir")
+            0u8
+        }
+        .HubQa => {
+            let now_epoch = current_epoch_seconds()
+            match run_hub_qa(".", cfg.out_dir, now_epoch) {
+                .Ok(s) => {
+                    let kits = s.kits
+                    let scaffolded = s.scaffolded_files
+                    let extensions = s.extensions
+                    let installs = s.installs
+                    let projects = s.projects
+                    write_stdout_line("HUB_QA_OK kits=$kits scaffolded=$scaffolded extensions=$extensions installs=$installs projects=$projects")
+                    0u8
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("blood-hub: hub-qa failed: $msg")
+                    1u8
+                }
+            }
+        }
+    }
+}

@@ -5,19 +5,19 @@ export PATH="$HOME/.local/blood:$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SHOT_CODEV_WORLD="/tmp/blood_m6_codev_world.png"
-SHOT_NET_LAB="/tmp/blood_m6_net_lab.png"
-SHOT_QUICK_GUIDE="/tmp/blood_m6_quick_guide.png"
-EXPORT_DIR="/tmp/blood_m5_export"
+EXPORT_DIR="/tmp/blood_m7_export"
+HUB_QA_DIR="/tmp/blood_m7_hub_qa"
+VR_DIR="/tmp/blood_m7_visual_regression"
 PLUGIN_SO="/tmp/libblood_plugin_sample.so"
 PLUGIN_SO_ABI="/tmp/libblood_plugin_sample.so.state-abi.json"
 PLUGIN_DYLIB="/tmp/blood_plugin_sample.dylib"
 PLUGIN_DYLIB_ABI="/tmp/blood_plugin_sample.dylib.state-abi.json"
-WIN_IR_PATH="/tmp/blood_m6_win_ir"
-MAC_IR_PATH="/tmp/blood_m6_mac_ir"
-WASM_IR_PATH="/tmp/blood_m6_wasm_ir"
+WIN_IR_PATH="/tmp/blood_m7_win_ir"
+HUB_WIN_IR_PATH="/tmp/blood_m7_hub_win_ir"
+MAC_IR_PATH="/tmp/blood_m7_mac_ir"
+WASM_IR_PATH="/tmp/blood_m7_wasm_ir"
 
-echo "=== [1/7] blood check --all-errors (all 22 packages) ==="
+echo "=== [1/7] blood check --all-errors (all 25 packages) ==="
 blood check --all-errors
 
 echo "=== [2/7] blood lint ==="
@@ -63,12 +63,8 @@ if not so_abi.get("hash") or so_abi.get("hash") != dy_abi.get("hash"):
 print(f"STATE_ABI_OK schema={so_abi['schema']} hash={so_abi['hash']}")
 PY
 
-echo "=== [6/7] Headless M6 screenshots, QA suites, standalone runtime & pixel checks ==="
-rm -f "$SHOT_CODEV_WORLD" "$SHOT_NET_LAB" "$SHOT_QUICK_GUIDE"
-rm -rf "$EXPORT_DIR"
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_CODEV_WORLD" --mode world --render-path deferred --shading lit --frames 6
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_NET_LAB" --mode world --render-path deferred --shading lit --net-overlay --frames 12
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_QUICK_GUIDE" --mode world --render-path deferred --shading lit --quick-guide --frames 4
+echo "=== [6/7] M7 v1.0 QA suites, Blood Hub QA, 8-Case Visual Regression & Offline Docs Validation ==="
+rm -rf "$EXPORT_DIR" "$HUB_QA_DIR" "$VR_DIR"
 
 PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
 echo "$PICK_OUT"
@@ -102,125 +98,60 @@ RUNTIME_OUT="$(blood run blood_runtime.main --release -- --pak "$EXPORT_DIR/linu
 echo "$RUNTIME_OUT"
 echo "$RUNTIME_OUT" | grep -q '^RUNTIME_PAK_OK '
 
-python3 - "$SHOT_CODEV_WORLD" "$SHOT_NET_LAB" "$SHOT_QUICK_GUIDE" <<'PY'
-import math
-import struct
+HUB_OUT="$(blood run blood_hub.main --release -- --hub-qa "$HUB_QA_DIR")"
+echo "$HUB_OUT"
+echo "$HUB_OUT" | grep -q '^HUB_QA_OK '
+
+VR_OUT="$(./scripts/visual_regression.sh "$VR_DIR")"
+echo "$VR_OUT"
+echo "$VR_OUT" | grep -q '^VISUAL_REGRESSION_OK cases=8/8'
+
+test -s docs/index.html
+python3 - docs/index.html <<'PY'
+import re
 import sys
-import zlib
 
-def paeth(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa = abs(p - a)
-    pb = abs(p - b)
-    pc = abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    html = f.read()
 
-def check_png(path: str, min_mean: float, min_stddev: float, min_unique: int) -> None:
-    with open(path, "rb") as f:
-        data = f.read()
-    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise SystemExit(f"FAIL: {path} is not a valid PNG file")
+if len(html.strip()) < 1000:
+    raise SystemExit(f"FAIL: {path} unexpectedly small ({len(html)} bytes)")
 
-    pos = 8
-    width = height = bit_depth = color_type = None
-    idat = bytearray()
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        ctype = data[pos + 4:pos + 8]
-        chunk = data[pos + 8:pos + 8 + length]
-        pos += 12 + length
-        if ctype == b"IHDR":
-            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk)
-            if comp != 0 or flt != 0 or interlace != 0:
-                raise SystemExit(f"FAIL: unsupported PNG flags in {path}: comp={comp} flt={flt} interlace={interlace}")
-        elif ctype == b"IDAT":
-            idat.extend(chunk)
-        elif ctype == b"IEND":
-            break
+checks = [
+    ("external <script src>", re.compile(r"<script\b[^>]*\bsrc\s*=\s*['\"]?\s*https?://", re.I)),
+    ("external <link href>", re.compile(r"<link\b[^>]*\bhref\s*=\s*['\"]?\s*https?://", re.I)),
+    ("external @import", re.compile(r"@import\s+(?:url\s*\(\s*)?['\"]?\s*https?://", re.I)),
+]
+for label, pat in checks:
+    m = pat.search(html)
+    if m:
+        raise SystemExit(f"FAIL: {path} contains forbidden {label}: {m.group(0)}")
 
-    if width != 1280 or height != 720:
-        raise SystemExit(f"FAIL: {path} expected 1280x720, got {width}x{height}")
-    if bit_depth != 8 or color_type not in (2, 6):
-        raise SystemExit(f"FAIL: {path} expected 8-bit RGB/RGBA, got bit_depth={bit_depth} color_type={color_type}")
-
-    bpp = 3 if color_type == 2 else 4
-    stride = width * bpp
-    raw = zlib.decompress(bytes(idat))
-    if len(raw) != (stride + 1) * height:
-        raise SystemExit(f"FAIL: {path} unexpected decompressed byte len {len(raw)}")
-
-    recon = bytearray(stride * height)
-    for y in range(height):
-        flt = raw[y * (stride + 1)]
-        src = y * (stride + 1) + 1
-        dst = y * stride
-        prev = dst - stride
-        for x in range(stride):
-            val = raw[src + x]
-            a = recon[dst + x - bpp] if x >= bpp else 0
-            b = recon[prev + x] if y > 0 else 0
-            c = recon[prev + x - bpp] if (y > 0 and x >= bpp) else 0
-            if flt == 0:
-                recon[dst + x] = val
-            elif flt == 1:
-                recon[dst + x] = (val + a) & 0xFF
-            elif flt == 2:
-                recon[dst + x] = (val + b) & 0xFF
-            elif flt == 3:
-                recon[dst + x] = (val + ((a + b) >> 1)) & 0xFF
-            elif flt == 4:
-                recon[dst + x] = (val + paeth(a, b, c)) & 0xFF
-            else:
-                raise SystemExit(f"FAIL: {path} unknown PNG filter {flt}")
-
-    sum_lum = 0.0
-    sum_lum_sq = 0.0
-    unique_colors = set()
-    pixel_count = width * height
-    for i in range(0, len(recon), bpp):
-        r, g, b = recon[i], recon[i + 1], recon[i + 2]
-        lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        sum_lum += lum
-        sum_lum_sq += lum * lum
-        if len(unique_colors) < 1024:
-            unique_colors.add((r, g, b))
-
-    mean_lum = sum_lum / pixel_count
-    var_lum = max(0.0, (sum_lum_sq / pixel_count) - (mean_lum * mean_lum))
-    stddev_lum = math.sqrt(var_lum)
-    print(
-        f"PNG OK: {path} ({len(data)} bytes) {width}x{height} color_type={color_type} "
-        f"mean_lum={mean_lum:.2f} stddev_lum={stddev_lum:.2f} unique_rgb_capped={len(unique_colors)}"
-    )
-    if mean_lum <= min_mean or stddev_lum <= min_stddev or len(unique_colors) < min_unique:
-        raise SystemExit(
-            f"FAIL: {path} failed thresholds (mean>{min_mean}, stddev>{min_stddev}, unique>={min_unique})"
-        )
-
-check_png(sys.argv[1], 10.0, 10.0, 64)
-check_png(sys.argv[2], 10.0, 10.0, 64)
-check_png(sys.argv[3], 10.0, 10.0, 64)
+print(f"OFFLINE_DOCS_OK path={path} bytes={len(html)}")
 PY
 
-echo "=== [7/7] 3-Target LLVM IR Matrix (Win11 x64, macOS arm64, Wasm32 WebGPU) ==="
-rm -rf "$WIN_IR_PATH" "${WIN_IR_PATH}.ll" "$MAC_IR_PATH" "${MAC_IR_PATH}.ll" "$WASM_IR_PATH" "${WASM_IR_PATH}.ll"
+echo "=== [7/7] 4-Binary / 3-Platform LLVM IR Matrix (Win11 Editor+Hub, macOS arm64, Wasm32 WebGPU) ==="
+rm -rf "$WIN_IR_PATH" "${WIN_IR_PATH}.ll" "$HUB_WIN_IR_PATH" "${HUB_WIN_IR_PATH}.ll" "$MAC_IR_PATH" "${MAC_IR_PATH}.ll" "$WASM_IR_PATH" "${WASM_IR_PATH}.ll"
+
 blood build blood_editor.main --emit ir --target x86_64-pc-windows-msvc -o "$WIN_IR_PATH"
 test -s "$WIN_IR_PATH/MANIFEST.txt"
 ls -lh "$WIN_IR_PATH/MANIFEST.txt"
-ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows x64 IR files:", $1}'
+ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows x64 Editor IR files:", $1}'
+
+blood build blood_hub.main --emit ir --target x86_64-pc-windows-msvc -o "$HUB_WIN_IR_PATH"
+test -s "$HUB_WIN_IR_PATH/MANIFEST.txt"
+ls -lh "$HUB_WIN_IR_PATH/MANIFEST.txt"
+ls -1 "$HUB_WIN_IR_PATH" | wc -l | awk '{print "Windows x64 Hub IR files:", $1}'
 
 blood build blood_runtime.main --emit ir --target aarch64-apple-darwin -o "$MAC_IR_PATH"
 test -s "$MAC_IR_PATH/MANIFEST.txt"
 ls -lh "$MAC_IR_PATH/MANIFEST.txt"
-ls -1 "$MAC_IR_PATH" | wc -l | awk '{print "macOS arm64 IR files:", $1}'
+ls -1 "$MAC_IR_PATH" | wc -l | awk '{print "macOS arm64 Runtime IR files:", $1}'
 
 blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o "$WASM_IR_PATH"
 test -s "$WASM_IR_PATH/MANIFEST.txt"
 ls -lh "$WASM_IR_PATH/MANIFEST.txt"
-ls -1 "$WASM_IR_PATH" | wc -l | awk '{print "Wasm32 WebGPU IR files:", $1}'
+ls -1 "$WASM_IR_PATH" | wc -l | awk '{print "Wasm32 WebGPU Runtime IR files:", $1}'
 
-echo "=== ALL 7 MILESTONE 6 AUDIT GATES PASSED ==="
+echo "=== ALL 7 MILESTONE 7 (v1.0) AUDIT GATES PASSED ==="

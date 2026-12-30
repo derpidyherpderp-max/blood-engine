@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 22 M6 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 24 M7 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -52,6 +52,34 @@ static_assert(offsetof(NetCoDevState, peer_count) == 40, "NetCoDevState.peer_cou
 static_assert(offsetof(NetCoDevState, relay_active) == 76, "NetCoDevState.relay_active offset mismatch");
 static_assert(offsetof(NetCoDevState, last_chat_msg) == 88, "NetCoDevState.last_chat_msg offset mismatch");
 static_assert(offsetof(NetCoDevState, nat_mode) == 136, "NetCoDevState.nat_mode offset mismatch");
+static_assert(sizeof(ExtensionInfo) == 64 && alignof(ExtensionInfo) == 4, "ExtensionInfo ABI mismatch");
+static_assert(offsetof(ExtensionInfo, ext_index) == 0, "ExtensionInfo.ext_index offset mismatch");
+static_assert(offsetof(ExtensionInfo, api_major) == 4, "ExtensionInfo.api_major offset mismatch");
+static_assert(offsetof(ExtensionInfo, api_minor) == 6, "ExtensionInfo.api_minor offset mismatch");
+static_assert(offsetof(ExtensionInfo, enabled) == 8, "ExtensionInfo.enabled offset mismatch");
+static_assert(offsetof(ExtensionInfo, has_panel) == 9, "ExtensionInfo.has_panel offset mismatch");
+static_assert(offsetof(ExtensionInfo, has_gizmo) == 10, "ExtensionInfo.has_gizmo offset mismatch");
+static_assert(offsetof(ExtensionInfo, has_importer) == 11, "ExtensionInfo.has_importer offset mismatch");
+static_assert(offsetof(ExtensionInfo, id) == 12, "ExtensionInfo.id offset mismatch");
+static_assert(offsetof(ExtensionInfo, title) == 36, "ExtensionInfo.title offset mismatch");
+static_assert(sizeof(HubSdkState) == 128 && alignof(HubSdkState) == 4, "HubSdkState ABI mismatch");
+static_assert(offsetof(HubSdkState, project_count) == 0, "HubSdkState.project_count offset mismatch");
+static_assert(offsetof(HubSdkState, kit_count) == 4, "HubSdkState.kit_count offset mismatch");
+static_assert(offsetof(HubSdkState, install_count) == 8, "HubSdkState.install_count offset mismatch");
+static_assert(offsetof(HubSdkState, ext_total) == 12, "HubSdkState.ext_total offset mismatch");
+static_assert(offsetof(HubSdkState, ext_enabled) == 16, "HubSdkState.ext_enabled offset mismatch");
+static_assert(offsetof(HubSdkState, ext_gizmo_lines) == 20, "HubSdkState.ext_gizmo_lines offset mismatch");
+static_assert(offsetof(HubSdkState, selected_kit) == 24, "HubSdkState.selected_kit offset mismatch");
+static_assert(offsetof(HubSdkState, active_starter_kit) == 25, "HubSdkState.active_starter_kit offset mismatch");
+static_assert(offsetof(HubSdkState, hub_tab) == 26, "HubSdkState.hub_tab offset mismatch");
+static_assert(offsetof(HubSdkState, show_hub_modal) == 27, "HubSdkState.show_hub_modal offset mismatch");
+static_assert(offsetof(HubSdkState, show_ext_gizmos) == 28, "HubSdkState.show_ext_gizmos offset mismatch");
+static_assert(offsetof(HubSdkState, act_launch_kit) == 29, "HubSdkState.act_launch_kit offset mismatch");
+static_assert(offsetof(HubSdkState, act_scaffold_kit) == 30, "HubSdkState.act_scaffold_kit offset mismatch");
+static_assert(offsetof(HubSdkState, act_toggle_ext_idx) == 31, "HubSdkState.act_toggle_ext_idx offset mismatch");
+static_assert(offsetof(HubSdkState, active_project_name) == 32, "HubSdkState.active_project_name offset mismatch");
+static_assert(offsetof(HubSdkState, install_summary) == 64, "HubSdkState.install_summary offset mismatch");
+static_assert(offsetof(HubSdkState, last_status_msg) == 96, "HubSdkState.last_status_msg offset mismatch");
 
 namespace {
 
@@ -240,6 +268,11 @@ constexpr size_t kMaxCollabBadges = 16u;
 std::vector<CollaboratorBadge> g_collab_badges;
 NetCoDevState g_net_ui = {};
 bool g_has_net_ui = false;
+
+constexpr size_t kMaxExtensions = 16u;
+std::vector<ExtensionInfo> g_ext_infos;
+HubSdkState g_hub_sdk_ui = {};
+bool g_has_hub_sdk_ui = false;
 
 float SrgbToLinear(float c) {
     const float x = Clamp01(c);
@@ -1762,6 +1795,77 @@ void DrawText(int32_t x, int32_t y, const char* text, int32_t scale,
     }
 }
 
+void DrawRectBorder(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                    uint8_t r, uint8_t g, uint8_t b, float alpha);
+
+void DrawStarterKitTopPill(int32_t top_h, int32_t scale, int32_t left_end_x, int32_t right_x) {
+    if (!g_has_hub_sdk_ui) return;
+    const uint8_t kit = g_hub_sdk_ui.active_starter_kit;
+    if (kit < 1u || kit > 4u) return;
+
+    const char* label = "";
+    uint8_t br = 16u, bg = 48u, bb = 66u;
+    uint8_t er = 56u, eg = 189u, eb = 248u;
+    uint8_t tr = 124u, tg = 228u, tb = 255u;
+    switch (kit) {
+        case 1u:
+            label = "FPS ARENA KIT";
+            br = 14u; bg = 48u; bb = 66u;
+            er = 56u; eg = 189u; eb = 248u;
+            tr = 124u; tg = 228u; tb = 255u;
+            break;
+        case 2u:
+            label = "THIRD-PERSON KIT";
+            br = 64u; bg = 44u; bb = 16u;
+            er = 248u; eg = 186u; eb = 78u;
+            tr = 255u; tg = 214u; tb = 128u;
+            break;
+        case 3u:
+            label = "2D PLATFORMER KIT";
+            br = 16u; bg = 56u; bb = 40u;
+            er = 64u; eg = 214u; eb = 146u;
+            tr = 128u; tg = 244u; tb = 190u;
+            break;
+        case 4u:
+            label = "TOP-DOWN RPG KIT";
+            br = 48u; bg = 32u; bb = 72u;
+            er = 196u; eg = 152u; eb = 248u;
+            tr = 222u; tg = 194u; tb = 255u;
+            break;
+        default:
+            return;
+    }
+
+    const int32_t min_x = left_end_x + 10;
+    const int32_t max_x = right_x - 10;
+    if (max_x <= min_x) return;
+
+    int32_t pill_scale = scale;
+    int32_t pad_x = (pill_scale == 2) ? 10 : 6;
+    int32_t text_w = static_cast<int32_t>(std::strlen(label)) * 6 * pill_scale;
+    int32_t pill_w = text_w + pad_x * 2;
+    if (pill_w > max_x - min_x && pill_scale > 1) {
+        pill_scale = 1;
+        pad_x = 6;
+        text_w = static_cast<int32_t>(std::strlen(label)) * 6;
+        pill_w = text_w + pad_x * 2;
+    }
+    if (pill_w > max_x - min_x) return;
+
+    int32_t px0 = (g_width - pill_w) / 2;
+    if (px0 < min_x) px0 = min_x;
+    if (px0 + pill_w > max_x) px0 = max_x - pill_w;
+    const int32_t px1 = px0 + pill_w;
+    const int32_t py_pad = (pill_scale == 2) ? 3 : 2;
+    const int32_t text_y = (top_h - 7 * pill_scale) / 2;
+    const int32_t py0 = std::max(1, text_y - py_pad);
+    const int32_t py1 = std::min(top_h - 1, text_y + 7 * pill_scale + py_pad);
+
+    BlendRect(px0, py0, px1, py1, br, bg, bb, 0.96f);
+    DrawRectBorder(px0, py0, px1, py1, er, eg, eb, 0.98f);
+    DrawText(px0 + pad_x, text_y, label, pill_scale, tr, tg, tb);
+}
+
 void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t draw_calls,
                         uint32_t tri_count, uint64_t frame_heap_allocs, uint32_t render_path,
                         uint32_t shading_mode, uint8_t gizmo_mode, uint8_t is_playing,
@@ -1791,10 +1895,12 @@ void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t dr
     else if (shading_mode == 3u) shade_label = "CLUST";
 
     char left_buf[96];
-    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.6 | M6 | %s | %s", path_label, shade_label);
+    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V1.0 | M7 | %s | %s", path_label, shade_label);
+    const int32_t left_text_x = text_pad_x + (scale == 2 ? 14 : 7);
+    const int32_t left_end_x = left_text_x + static_cast<int32_t>(std::strlen(left_buf)) * 6 * scale;
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               214u, 56u, 82u, 1.0f);
-    DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y, left_buf, scale, 224u, 232u, 245u);
+    DrawText(left_text_x, top_text_y, left_buf, scale, 224u, 232u, 245u);
 
     const char* mode_label = "SELECT";
     if (gizmo_mode == 1u) mode_label = "MOVE";
@@ -1818,6 +1924,8 @@ void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t dr
              zero_alloc ? 64u : 245u,
              zero_alloc ? 214u : 178u,
              zero_alloc ? 146u : 56u);
+
+    DrawStarterKitTopPill(top_h, scale, left_end_x, right_x);
 
     char status_buf[160];
     if (fps > 0.0f) {
@@ -1854,10 +1962,12 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
     BlendRect(0, top_h, 1, g_height - bot_h, 40u, 52u, 72u, 0.85f);
     BlendRect(g_width - 1, top_h, g_width, g_height - bot_h, 40u, 52u, 72u, 0.85f);
 
+    const char* left_txt = "BLOOD STUDIO V1.0 | M7 | 2D MODE";
+    const int32_t left_text_x = text_pad_x + (scale == 2 ? 14 : 7);
+    const int32_t left_end_x = left_text_x + static_cast<int32_t>(std::strlen(left_txt)) * 6 * scale;
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               56u, 189u, 248u, 1.0f);
-    DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
-             "BLOOD STUDIO V0.6 | M6 | 2D MODE", scale, 224u, 232u, 245u);
+    DrawText(left_text_x, top_text_y, left_txt, scale, 224u, 232u, 245u);
 
     char right_buf[48];
     std::snprintf(right_buf, sizeof(right_buf), "%llu ALLOC/F",
@@ -1869,6 +1979,8 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
              zero_alloc ? 64u : 245u,
              zero_alloc ? 214u : 178u,
              zero_alloc ? 146u : 56u);
+
+    DrawStarterKitTopPill(top_h, scale, left_end_x, right_x);
 
     char status_buf[128];
     if (fps > 0.0f) {
@@ -3080,6 +3192,615 @@ void DrawM6QuickGuideOverlay() {
     DrawText(x0 + std::max(10, (card_w - ft_w) / 2), fy0 + 11, footer_txt, 1, 148u, 184u, 218u);
 }
 
+void DrawTextClipped(int32_t x, int32_t y, const char* text, int32_t max_chars,
+                     int32_t scale, uint8_t r, uint8_t g, uint8_t b) {
+    if (!text || max_chars <= 0 || scale <= 0) return;
+    char clipped[128];
+    const size_t limit = std::min<size_t>(static_cast<size_t>(max_chars), sizeof(clipped) - 1u);
+    size_t i = 0u;
+    for (; i < limit && text[i] != '\0'; ++i) {
+        clipped[i] = text[i];
+    }
+    clipped[i] = '\0';
+    DrawText(x, y, clipped, scale, r, g, b);
+}
+
+void DrawM7BloodHubOverlay(const HubSdkState& h, const std::vector<ExtensionInfo>& exts) {
+    (void)exts;
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    // Dimmed backdrop inside the studio viewport chrome.
+    BlendRect(0, top_h + 1, g_width, g_height - bot_h - 1, 6u, 10u, 16u, 0.68f);
+
+    const int32_t avail_w = g_width - 24;
+    const int32_t avail_h = g_height - top_h - bot_h - 20;
+    const int32_t card_w = std::min<int32_t>(1140, avail_w);
+    const int32_t card_h = std::min<int32_t>(610, avail_h);
+    if (card_w < 380 || card_h < 220) return;
+
+    const int32_t x0 = (g_width - card_w) / 2;
+    const int32_t y0 = top_h + 10 + (avail_h - card_h) / 2;
+    const int32_t x1 = x0 + card_w;
+    const int32_t y1 = y0 + card_h;
+
+    // Dark-slate launcher surface + crisp border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.96f);
+    DrawRectBorder(x0, y0, x1, y1, 68u, 94u, 132u, 0.98f);
+
+    // Crimson-to-cyan top accent stripe (32 horizontal segments).
+    constexpr int32_t kStripeSegs = 32;
+    const int32_t stripe_w = (x1 - 1) - (x0 + 1);
+    for (int32_t s = 0; s < kStripeSegs; ++s) {
+        const int32_t sx0 = x0 + 1 + (stripe_w * s) / kStripeSegs;
+        const int32_t sx1 = x0 + 1 + (stripe_w * (s + 1)) / kStripeSegs;
+        const float t = static_cast<float>(s) / static_cast<float>(kStripeSegs - 1);
+        const uint8_t cr = static_cast<uint8_t>(214.0f + (56.0f - 214.0f) * t + 0.5f);
+        const uint8_t cg = static_cast<uint8_t>(56.0f + (189.0f - 56.0f) * t + 0.5f);
+        const uint8_t cb = static_cast<uint8_t>(82.0f + (248.0f - 82.0f) * t + 0.5f);
+        BlendRect(sx0, y0 + 1, sx1, y0 + 5, cr, cg, cb, 1.0f);
+    }
+
+    // Header band.
+    const int32_t header_y0 = y0 + 5;
+    const int32_t header_h = 38;
+    const int32_t header_y1 = header_y0 + header_h;
+    BlendRect(x0 + 1, header_y0, x1 - 1, header_y1, 20u, 28u, 44u, 0.98f);
+    BlendRect(x0 + 1, header_y1, x1 - 1, header_y1 + 1, 54u, 72u, 102u, 0.95f);
+
+    const char* title_txt = "BLOOD HUB V1.0 - PROJECT LAUNCHER & STARTER KITS";
+    const int32_t title_scale = (card_w >= 920) ? 2 : 1;
+    const int32_t title_x = x0 + 18;
+    const int32_t title_y = header_y0 + (header_h - 7 * title_scale) / 2;
+    const int32_t title_end_x = title_x + static_cast<int32_t>(std::strlen(title_txt)) * 6 * title_scale;
+    const int32_t title_max_chars = std::max(16, (card_w - 36) / (6 * title_scale));
+    DrawTextClipped(title_x, title_y, title_txt, title_max_chars, title_scale, 232u, 238u, 250u);
+
+    const char* ver_pill = "BLOOD 0.0.26 | 25 PKGS | 0 ALLOC/F";
+    const int32_t vp_w = static_cast<int32_t>(std::strlen(ver_pill)) * 6 + 16;
+    const int32_t vp_x1 = x1 - 14;
+    const int32_t vp_x0 = vp_x1 - vp_w;
+    if (vp_x0 > title_end_x + 16) {
+        const int32_t vp_y0 = header_y0 + (header_h - 17) / 2;
+        BlendRect(vp_x0, vp_y0, vp_x1, vp_y0 + 17, 16u, 48u, 66u, 0.96f);
+        DrawRectBorder(vp_x0, vp_y0, vp_x1, vp_y0 + 17, 56u, 189u, 248u, 0.96f);
+        DrawText(vp_x0 + 8, vp_y0 + 5, ver_pill, 1, 124u, 228u, 255u);
+    }
+
+    // Footer status bar inside modal.
+    const int32_t footer_h = 30;
+    const int32_t fy0 = y1 - footer_h;
+    BlendRect(x0 + 1, fy0, x1 - 1, y1 - 1, 18u, 25u, 38u, 0.98f);
+    BlendRect(x0 + 1, fy0, x1 - 1, fy0 + 1, 54u, 72u, 102u, 0.95f);
+
+    // Left sidebar.
+    const int32_t side_w = (card_w >= 760) ? 210 : 156;
+    const int32_t sx0 = x0 + 1;
+    const int32_t sx1 = x0 + side_w;
+    const int32_t sy0 = header_y1 + 1;
+    const int32_t sy1 = fy0;
+    BlendRect(sx0, sy0, sx1, sy1, 16u, 22u, 34u, 0.98f);
+    BlendRect(sx1, sy0, sx1 + 1, sy1, 48u, 66u, 94u, 0.95f);
+
+    // Match hub_tab ABI values from types.blood: 0=PROJECTS, 1=STARTER KITS, 2=INSTALLS, 3=EXTENSIONS.
+    static const char* kHubTabs[4] = {
+        "PROJECTS",
+        "STARTER KITS",
+        "INSTALLS",
+        "EXTENSIONS",
+    };
+    int32_t scy = sy0 + 14;
+    for (int t = 0; t < 4 && scy + 30 < sy1; ++t) {
+        const bool is_active_tab = (h.hub_tab == static_cast<uint8_t>(t));
+        const int32_t tx0 = sx0 + 10;
+        const int32_t tx1 = sx1 - 10;
+        if (is_active_tab) {
+            BlendRect(tx0, scy, tx1, scy + 28, 22u, 46u, 70u, 0.98f);
+            DrawRectBorder(tx0, scy, tx1, scy + 28, 56u, 189u, 248u, 0.88f);
+            BlendRect(tx0, scy, tx0 + 3, scy + 28, 56u, 189u, 248u, 1.0f);
+            DrawText(tx0 + 12, scy + 11, kHubTabs[t], 1, 232u, 242u, 255u);
+        } else {
+            BlendRect(tx0, scy, tx1, scy + 28, 20u, 27u, 42u, 0.72f);
+            DrawRectBorder(tx0, scy, tx1, scy + 28, 40u, 54u, 78u, 0.68f);
+            DrawText(tx0 + 12, scy + 11, kHubTabs[t], 1, 156u, 174u, 200u);
+        }
+        scy += 34;
+    }
+
+    const int32_t slx = sx0 + 12;
+    const int32_t srx = sx1 - 12;
+    const int32_t side_max_chars = std::max(12, (srx - slx) / 6);
+    char sbuf[96];
+
+    if (scy + 8 < sy1) {
+        scy += 4;
+        BlendRect(slx, scy, srx, scy + 1, 46u, 60u, 84u, 0.85f);
+        scy += 12;
+    }
+
+    const uint32_t disp_kits = (h.kit_count > 0u) ? h.kit_count : 4u;
+    if (scy + 14 < sy1) {
+        std::snprintf(sbuf, sizeof(sbuf), "PROJECTS: %u", h.project_count);
+        DrawTextClipped(slx, scy, sbuf, side_max_chars, 1, 196u, 210u, 232u);
+        scy += 16;
+    }
+    if (scy + 14 < sy1) {
+        std::snprintf(sbuf, sizeof(sbuf), "KITS: %u", disp_kits);
+        DrawTextClipped(slx, scy, sbuf, side_max_chars, 1, 124u, 228u, 255u);
+        scy += 16;
+    }
+    if (scy + 14 < sy1) {
+        std::snprintf(sbuf, sizeof(sbuf), "EXTS: %u/%u", h.ext_enabled, h.ext_total);
+        DrawTextClipped(slx, scy, sbuf, side_max_chars, 1,
+                        (h.ext_enabled > 0u) ? 116u : 174u,
+                        (h.ext_enabled > 0u) ? 242u : 188u,
+                        (h.ext_enabled > 0u) ? 184u : 210u);
+        scy += 16;
+    }
+    if (scy + 14 < sy1) {
+        std::snprintf(sbuf, sizeof(sbuf), "INSTALLS: %u", h.install_count);
+        DrawTextClipped(slx, scy, sbuf, side_max_chars, 1, 168u, 184u, 208u);
+        scy += 18;
+    }
+
+    auto draw_wrapped = [&](const char* txt, int32_t max_lines, uint8_t r, uint8_t g, uint8_t b) {
+        size_t pos = 0u;
+        const size_t len = std::strlen(txt);
+        const size_t step = static_cast<size_t>(side_max_chars);
+        for (int32_t line = 0; line < max_lines && pos < len && scy + 12 < sy1; ++line) {
+            DrawTextClipped(slx, scy, txt + pos, side_max_chars, 1, r, g, b);
+            pos += step;
+            scy += 12;
+        }
+    };
+
+    if (scy + 28 < sy1) {
+        BlendRect(slx, scy, srx, scy + 1, 46u, 60u, 84u, 0.85f);
+        scy += 12;
+        DrawText(slx, scy, "INSTALL:", 1, 96u, 214u, 248u);
+        scy += 13;
+        char inst_buf[33];
+        CopyBoundedLabel(inst_buf, sizeof(inst_buf), h.install_summary, sizeof(h.install_summary));
+        if (inst_buf[0] == '\0') {
+            std::snprintf(inst_buf, sizeof(inst_buf), "BLOOD 0.0.26 READY");
+        }
+        draw_wrapped(inst_buf, 2, 188u, 202u, 224u);
+    }
+
+    char status_buf[33];
+    CopyBoundedLabel(status_buf, sizeof(status_buf), h.last_status_msg, sizeof(h.last_status_msg));
+    if (status_buf[0] != '\0' && scy + 34 < sy1) {
+        scy += 6;
+        BlendRect(slx, scy, srx, scy + 1, 46u, 60u, 84u, 0.85f);
+        scy += 12;
+        DrawText(slx, scy, "STATUS:", 1, 116u, 242u, 184u);
+        scy += 13;
+        draw_wrapped(status_buf, 2, 174u, 192u, 216u);
+    }
+
+    // Main right area: heading row + 2x2 grid of 4 Starter Kit cards.
+    const int32_t mx0 = sx1 + 18;
+    const int32_t mx1 = x1 - 18;
+    const int32_t main_w = mx1 - mx0;
+
+    static const char* kActiveKitNames[5] = {
+        "NONE",
+        "FPS ARENA",
+        "THIRD-PERSON",
+        "2D PLATFORMER",
+        "TOP-DOWN RPG",
+    };
+    const uint8_t active_idx = (h.active_starter_kit <= 4u) ? h.active_starter_kit : 0u;
+    DrawText(mx0, sy0 + 14, "STARTER KITS (4 READY)", 1, 148u, 184u, 218u);
+    char active_buf[48];
+    std::snprintf(active_buf, sizeof(active_buf), "ACTIVE: %s", kActiveKitNames[active_idx]);
+    const int32_t ab_w = static_cast<int32_t>(std::strlen(active_buf)) * 6;
+    if (mx1 - ab_w > mx0 + 160) {
+        DrawText(mx1 - ab_w, sy0 + 14, active_buf, 1,
+                 (active_idx > 0u) ? 116u : 148u,
+                 (active_idx > 0u) ? 242u : 168u,
+                 (active_idx > 0u) ? 184u : 194u);
+    }
+
+    struct StarterKitSpec {
+        const char* title;
+        const char* genre;
+        const char* line1;
+        const char* line2;
+        const char* line3;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+        uint8_t bg_r;
+        uint8_t bg_g;
+        uint8_t bg_b;
+    };
+
+    static const StarterKitSpec kKits[4] = {
+        {
+            "FPS ARENA", "[3D]",
+            "COVER ARENA | CROSSHAIR HUD",
+            "LUA + BLUEPRINTS + INPUTMAP",
+            "ZERO-ALLOC SOA + BNET READY",
+            56u, 189u, 248u, 14u, 44u, 62u,
+        },
+        {
+            "THIRD-PERSON ACTION", "[3D]",
+            "HERO BIPED | FOLLOW CAMERA",
+            "COMBO + STAMINA + OBJECTIVE HUD",
+            "KINEMATIC + HITSTOP + HUD",
+            248u, 186u, 78u, 58u, 40u, 14u,
+        },
+        {
+            "2D PLATFORMER", "[2D]",
+            "TILEMAP2D | LIGHT2D TORCHES",
+            "COINS + LIVES + 2D PHYSICS",
+            "60HZ FIXED STEP + PARALLAX",
+            64u, 214u, 146u, 14u, 50u, 36u,
+        },
+        {
+            "TOP-DOWN RPG", "[3D]",
+            "ARCANE SHRINES | ISOMETRIC",
+            "HP/MP/XP + QUEST + MINIMAP",
+            "NAVMESH A* + FSM PROVED",
+            196u, 152u, 248u, 44u, 30u, 68u,
+        },
+    };
+
+    const int32_t gy0 = sy0 + 36;
+    const int32_t gy1 = fy0 - 16;
+    const int32_t gap_x = 16;
+    const int32_t gap_y = 16;
+    const int32_t kw = (main_w - gap_x) / 2;
+    const int32_t kh = (gy1 - gy0 - gap_y) / 2;
+
+    if (kw >= 140 && kh >= 96) {
+        for (int k = 0; k < 4; ++k) {
+            const StarterKitSpec& kit = kKits[k];
+            const int col = k % 2;
+            const int row = k / 2;
+            const int32_t kx0 = mx0 + col * (kw + gap_x);
+            const int32_t ky0 = gy0 + row * (kh + gap_y);
+            const int32_t kx1 = kx0 + kw;
+            const int32_t ky1 = ky0 + kh;
+
+            const bool is_active = (h.active_starter_kit == static_cast<uint8_t>(k + 1));
+            const bool is_selected = (h.selected_kit == static_cast<uint8_t>(k));
+
+            // Card base, border, left & top color accent bars.
+            const uint8_t card_br = is_active ? 22u : (is_selected ? 21u : 18u);
+            const uint8_t card_bg = is_active ? 32u : (is_selected ? 29u : 25u);
+            const uint8_t card_bb = is_active ? 48u : (is_selected ? 44u : 38u);
+            BlendRect(kx0, ky0, kx1, ky1, card_br, card_bg, card_bb, 0.96f);
+            DrawRectBorder(kx0, ky0, kx1, ky1,
+                           is_active ? kit.r : (is_selected ? 96u : 52u),
+                           is_active ? kit.g : (is_selected ? 124u : 70u),
+                           is_active ? kit.b : (is_selected ? 168u : 100u),
+                           0.96f);
+            BlendRect(kx0 + 1, ky0 + 1, kx1 - 1, ky0 + 4, kit.r, kit.g, kit.b, 1.0f);
+            BlendRect(kx0 + 1, ky0 + 4, kx0 + 5, ky1 - 1, kit.r, kit.g, kit.b, 1.0f);
+
+            // Card header.
+            const int32_t ch_h = (kh >= 180) ? 36 : 24;
+            BlendRect(kx0 + 5, ky0 + 4, kx1 - 1, ky0 + 4 + ch_h, 24u, 33u, 50u, 0.96f);
+            BlendRect(kx0 + 5, ky0 + 4 + ch_h, kx1 - 1, ky0 + 5 + ch_h, 46u, 62u, 88u, 0.90f);
+
+            const int32_t g_w = static_cast<int32_t>(std::strlen(kit.genre)) * 6 + 12;
+            const int32_t gx1 = kx1 - 10;
+            const int32_t gx0 = gx1 - g_w;
+            const int32_t gy_top = ky0 + 4 + (ch_h - 15) / 2;
+            BlendRect(gx0, gy_top, gx1, gy_top + 15, kit.bg_r, kit.bg_g, kit.bg_b, 0.96f);
+            DrawRectBorder(gx0, gy_top, gx1, gy_top + 15, kit.r, kit.g, kit.b, 0.95f);
+            DrawText(gx0 + 6, gy_top + 4, kit.genre, 1, kit.r, kit.g, kit.b);
+
+            int32_t title_right_lim = gx0 - 8;
+            if (is_active && gx0 - 54 > kx0 + 120) {
+                const char* act_lbl = "ACTIVE";
+                const int32_t aw = static_cast<int32_t>(std::strlen(act_lbl)) * 6 + 12;
+                const int32_t ax1 = gx0 - 6;
+                const int32_t ax0 = ax1 - aw;
+                BlendRect(ax0, gy_top, ax1, gy_top + 15, 18u, 58u, 42u, 0.96f);
+                DrawRectBorder(ax0, gy_top, ax1, gy_top + 15, 64u, 214u, 146u, 0.95f);
+                DrawText(ax0 + 6, gy_top + 4, act_lbl, 1, 116u, 242u, 184u);
+                title_right_lim = ax0 - 8;
+            }
+
+            const int32_t kt_scale = (kw >= 380 && kh >= 180) ? 2 : 1;
+            const int32_t kt_max_chars = std::max(8, (title_right_lim - (kx0 + 16)) / (6 * kt_scale));
+            const int32_t kt_y = ky0 + 4 + (ch_h - 7 * kt_scale) / 2;
+            DrawTextClipped(kx0 + 16, kt_y, kit.title, kt_max_chars, kt_scale, kit.r, kit.g, kit.b);
+
+            // Body feature panel + optional genre wireframe thumbnail.
+            const int32_t py0 = ky0 + 12 + ch_h;
+            const int32_t py1 = ky1 - 42;
+            if (py1 - py0 >= 40) {
+                const int32_t px0 = kx0 + 14;
+                const int32_t px1 = kx1 - 12;
+                BlendRect(px0, py0, px1, py1, 12u, 17u, 26u, 0.90f);
+                DrawRectBorder(px0, py0, px1, py1, 38u, 52u, 76u, 0.85f);
+
+                const bool show_icon = (kw >= 360 && py1 - py0 >= 76);
+                const int32_t text_right = show_icon ? (px1 - 96) : (px1 - 10);
+                const int32_t body_max_chars = std::max(10, (text_right - (px0 + 12)) / 6);
+                const int32_t body_h = py1 - py0;
+                const int32_t line_step = std::max(12, std::min(24, (body_h - 14) / 3));
+                const int32_t ly0 = py0 + std::max(7, (body_h - (line_step * 2 + 7)) / 2);
+
+                DrawTextClipped(px0 + 12, ly0, kit.line1, body_max_chars, 1, 220u, 230u, 246u);
+                DrawTextClipped(px0 + 12, ly0 + line_step, kit.line2, body_max_chars, 1, 178u, 196u, 222u);
+                if (body_h >= 54) {
+                    DrawTextClipped(px0 + 12, ly0 + line_step * 2, kit.line3, body_max_chars, 1, 128u, 150u, 180u);
+                }
+
+                if (show_icon) {
+                    const int32_t ix1 = px1 - 12;
+                    const int32_t ix0 = ix1 - 74;
+                    const int32_t ic_y = (py0 + py1) / 2;
+                    const int32_t iy0 = ic_y - 26;
+                    const int32_t iy1 = ic_y + 26;
+                    BlendRect(ix0, iy0, ix1, iy1, kit.bg_r, kit.bg_g, kit.bg_b, 0.48f);
+                    DrawRectBorder(ix0, iy0, ix1, iy1, kit.r, kit.g, kit.b, 0.65f);
+                    const int32_t icx = (ix0 + ix1) / 2;
+                    if (k == 0) {
+                        // FPS crosshair reticle + arena cover bars.
+                        BlendRect(ix0 + 8, iy1 - 14, ix0 + 22, iy1 - 6, kit.r, kit.g, kit.b, 0.55f);
+                        BlendRect(ix1 - 22, iy1 - 14, ix1 - 8, iy1 - 6, kit.r, kit.g, kit.b, 0.55f);
+                        BlendRect(icx - 10, ic_y - 1, icx - 3, ic_y + 1, kit.r, kit.g, kit.b, 0.95f);
+                        BlendRect(icx + 3, ic_y - 1, icx + 10, ic_y + 1, kit.r, kit.g, kit.b, 0.95f);
+                        BlendRect(icx - 1, ic_y - 10, icx + 1, ic_y - 3, kit.r, kit.g, kit.b, 0.95f);
+                        BlendRect(icx - 1, ic_y + 3, icx + 1, ic_y + 10, kit.r, kit.g, kit.b, 0.95f);
+                        BlendRect(icx - 1, ic_y - 1, icx + 1, ic_y + 1, 255u, 255u, 255u, 1.0f);
+                    } else if (k == 1) {
+                        // Third-person hero silhouette + stamina bar + follow camera frame.
+                        BlendRect(icx - 4, iy0 + 10, icx + 4, iy0 + 18, kit.r, kit.g, kit.b, 0.90f);
+                        BlendRect(icx - 6, iy0 + 19, icx + 6, iy0 + 34, kit.r, kit.g, kit.b, 0.72f);
+                        DrawRectBorder(ix0 + 8, iy0 + 8, ix1 - 8, iy1 - 14, kit.r, kit.g, kit.b, 0.55f);
+                        BlendRect(ix0 + 12, iy1 - 10, ix1 - 22, iy1 - 6, kit.r, kit.g, kit.b, 0.90f);
+                    } else if (k == 2) {
+                        // 2D Platformer steps + coin + torch.
+                        BlendRect(ix0 + 8, iy1 - 14, ix0 + 30, iy1 - 8, kit.r, kit.g, kit.b, 0.80f);
+                        BlendRect(ix0 + 28, iy1 - 24, ix0 + 52, iy1 - 18, kit.r, kit.g, kit.b, 0.85f);
+                        BlendRect(ix0 + 48, iy1 - 32, ix1 - 8, iy1 - 26, kit.r, kit.g, kit.b, 0.90f);
+                        BlendRect(ix0 + 36, iy1 - 34, ix0 + 42, iy1 - 28, 248u, 210u, 78u, 1.0f);
+                        BlendRect(ix0 + 14, iy1 - 26, ix0 + 18, iy1 - 18, 255u, 152u, 64u, 0.95f);
+                    } else {
+                        // Top-down RPG stepped arcane shrine + minimap corner bars.
+                        BlendRect(icx - 16, ic_y - 4, icx + 16, ic_y + 4, kit.r, kit.g, kit.b, 0.45f);
+                        BlendRect(icx - 11, ic_y - 9, icx + 11, ic_y + 9, kit.r, kit.g, kit.b, 0.65f);
+                        BlendRect(icx - 5, ic_y - 14, icx + 5, ic_y + 14, kit.r, kit.g, kit.b, 0.92f);
+                        DrawRectBorder(ix1 - 18, iy0 + 6, ix1 - 6, iy0 + 18, kit.r, kit.g, kit.b, 0.85f);
+                    }
+                }
+            }
+
+            // Bottom action chips: [LAUNCH] [SCAFFOLD].
+            const int32_t by0 = ky1 - 33;
+            const int32_t by1 = ky1 - 11;
+            const char* launch_lbl = "[LAUNCH]";
+            const int32_t lw = static_cast<int32_t>(std::strlen(launch_lbl)) * 6 + 16;
+            const int32_t lx0 = kx0 + 14;
+            const int32_t lx1 = lx0 + lw;
+            BlendRect(lx0, by0, lx1, by1, kit.bg_r, kit.bg_g, kit.bg_b, 0.98f);
+            DrawRectBorder(lx0, by0, lx1, by1, kit.r, kit.g, kit.b, 0.98f);
+            DrawText(lx0 + 8, by0 + 8, launch_lbl, 1, 240u, 246u, 255u);
+
+            const char* scaf_lbl = "[SCAFFOLD]";
+            const int32_t scw = static_cast<int32_t>(std::strlen(scaf_lbl)) * 6 + 16;
+            const int32_t scx0 = lx1 + 10;
+            const int32_t scx1 = scx0 + scw;
+            if (scx1 < kx1 - 10) {
+                BlendRect(scx0, by0, scx1, by1, 24u, 34u, 52u, 0.96f);
+                DrawRectBorder(scx0, by0, scx1, by1, 84u, 108u, 142u, 0.94f);
+                DrawText(scx0 + 8, by0 + 8, scaf_lbl, 1, 204u, 218u, 238u);
+            }
+
+            if (is_active || is_selected) {
+                const char* hint = is_active ? "LOADED" : "SELECTED";
+                const int32_t hw = static_cast<int32_t>(std::strlen(hint)) * 6;
+                if (kx1 - 12 - hw > scx1 + 12) {
+                    DrawText(kx1 - 12 - hw, by0 + 8, hint, 1,
+                             is_active ? kit.r : 176u,
+                             is_active ? kit.g : 196u,
+                             is_active ? kit.b : 224u);
+                }
+            }
+        }
+    }
+
+    // Populate modal footer text cleanly without overlap.
+    char proj_name[33];
+    CopyBoundedLabel(proj_name, sizeof(proj_name), h.active_project_name, sizeof(h.active_project_name));
+    if (proj_name[0] == '\0') {
+        std::snprintf(proj_name, sizeof(proj_name), "UNTITLED");
+    }
+    char proj_line[64];
+    std::snprintf(proj_line, sizeof(proj_line), "PROJECT: %s", proj_name);
+    const int32_t f_text_y = fy0 + 11;
+    const int32_t f_lx = x0 + 16;
+    const int32_t proj_max_chars = std::max(12, std::min(44, (card_w - 320) / 6));
+    DrawTextClipped(f_lx, f_text_y, proj_line, proj_max_chars, 1, 214u, 224u, 240u);
+    const int32_t proj_end_x = f_lx + static_cast<int32_t>(std::min<size_t>(std::strlen(proj_line), static_cast<size_t>(proj_max_chars))) * 6;
+
+    const char* docs_txt = "DOCS: DOCS/INDEX.HTML (OFFLINE)";
+    const int32_t docs_w = static_cast<int32_t>(std::strlen(docs_txt)) * 6;
+    const int32_t docs_x0 = x1 - 16 - docs_w;
+    if (docs_x0 > proj_end_x + 16) {
+        DrawText(docs_x0, f_text_y, docs_txt, 1, 148u, 184u, 218u);
+    }
+
+    char ext_foot[32];
+    std::snprintf(ext_foot, sizeof(ext_foot), "EXTS: %u/%u ON", h.ext_enabled, h.ext_total);
+    const int32_t ef_w = static_cast<int32_t>(std::strlen(ext_foot)) * 6;
+    const int32_t ef_x0 = (proj_end_x + docs_x0 - ef_w) / 2;
+    if (ef_x0 > proj_end_x + 16 && ef_x0 + ef_w + 16 < docs_x0) {
+        DrawText(ef_x0, f_text_y, ext_foot, 1,
+                 (h.ext_enabled > 0u) ? 116u : 168u,
+                 (h.ext_enabled > 0u) ? 242u : 182u,
+                 (h.ext_enabled > 0u) ? 184u : 206u);
+    }
+}
+
+void DrawM7ExtensionsOverlay(const HubSdkState& h, const std::vector<ExtensionInfo>& exts) {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    const int32_t x1 = g_width - 12;
+    const int32_t x0 = std::max(12, g_width - 396);
+    const int32_t card_w = x1 - x0;
+    const int32_t y0 = top_h + 10;
+    const int32_t y1_limit = g_height - bot_h - 10;
+    const int32_t desired_h = 352;
+    const int32_t y1 = std::min(y0 + desired_h, y1_limit);
+    if (y1 - y0 < 140 || card_w < 240) return;
+
+    // Translucent dark-slate card + border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.91f);
+    DrawRectBorder(x0, y0, x1, y1, 66u, 88u, 124u, 0.96f);
+
+    // Header band with green BEXT.JSON V1.0 badge.
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 25, 22u, 31u, 48u, 0.97f);
+    BlendRect(x0 + 1, y0 + 1, x0 + 5, y0 + 25, 64u, 214u, 146u, 1.0f);
+    DrawText(x0 + 12, y0 + 9, "M7 EXTENSIONS SDK", 1, 232u, 238u, 250u);
+
+    const char* badge_lbl = "BEXT.JSON V1.0";
+    const int32_t badge_w = static_cast<int32_t>(std::strlen(badge_lbl)) * 6 + 12;
+    const int32_t badge_x1 = x1 - 8;
+    const int32_t badge_x0 = badge_x1 - badge_w;
+    if (badge_x0 > x0 + 122) {
+        BlendRect(badge_x0, y0 + 6, badge_x1, y0 + 19, 18u, 60u, 44u, 0.96f);
+        DrawRectBorder(badge_x0, y0 + 6, badge_x1, y0 + 19, 64u, 214u, 146u, 0.96f);
+        DrawText(badge_x0 + 6, y0 + 9, badge_lbl, 1, 116u, 242u, 184u);
+    }
+    BlendRect(x0 + 1, y0 + 25, x1 - 1, y0 + 26, 54u, 72u, 102u, 0.92f);
+
+    const int32_t lx = x0 + 12;
+    const int32_t rx = x1 - 12;
+    const int32_t inner_w = rx - lx;
+    int32_t cy = y0 + 34;
+    char buf[128];
+
+    // Summary row.
+    std::snprintf(buf, sizeof(buf), "LOADED:%u  ENABLED:%u  GIZMOS:%u",
+                  h.ext_total, h.ext_enabled, h.ext_gizmo_lines);
+    const int32_t sum_max = std::max(16, (inner_w - 72) / 6);
+    DrawTextClipped(lx, cy, buf, sum_max, 1, 196u, 210u, 232u);
+
+    const bool gizmos_on = (h.show_ext_gizmos != 0u);
+    const char* g_lbl = gizmos_on ? "GIZMOS ON" : "GIZMOS OFF";
+    const int32_t gw = static_cast<int32_t>(std::strlen(g_lbl)) * 6 + 10;
+    const int32_t gx0 = rx - gw;
+    if (gx0 > lx + 198) {
+        BlendRect(gx0, cy - 2, rx, cy + 9,
+                  gizmos_on ? 16u : 34u, gizmos_on ? 54u : 42u, gizmos_on ? 68u : 56u, 0.95f);
+        DrawRectBorder(gx0, cy - 2, rx, cy + 9,
+                       gizmos_on ? 56u : 92u, gizmos_on ? 189u : 108u, gizmos_on ? 248u : 132u, 0.92f);
+        DrawText(gx0 + 5, cy, g_lbl, 1,
+                 gizmos_on ? 124u : 168u, gizmos_on ? 228u : 182u, gizmos_on ? 255u : 204u);
+    }
+
+    cy += 14;
+    BlendRect(lx, cy, rx, cy + 1, 46u, 60u, 84u, 0.85f);
+    cy += 8;
+
+    // Extension rows (up to 6 neatly spaced rows).
+    const int32_t footer_reserve = 34;
+    if (exts.empty()) {
+        if (cy + 14 + footer_reserve < y1) {
+            DrawTextClipped(lx, cy + 6, "(NO .BEXT.JSON EXTENSIONS LOADED)", inner_w / 6, 1, 148u, 168u, 194u);
+        }
+    } else {
+        const size_t max_rows = std::min<size_t>(exts.size(), 6u);
+        for (size_t i = 0u; i < max_rows && cy + 38 + footer_reserve <= y1; ++i) {
+            const ExtensionInfo& ext = exts[i];
+            const bool is_on = (ext.enabled != 0u);
+
+            BlendRect(lx - 2, cy, rx + 2, cy + 36, 19u, 27u, 42u, 0.88f);
+            DrawRectBorder(lx - 2, cy, rx + 2, cy + 36, 46u, 62u, 88u, 0.82f);
+
+            // ON / OFF status pill.
+            const char* on_lbl = is_on ? "ON" : "OFF";
+            const int32_t pw = static_cast<int32_t>(std::strlen(on_lbl)) * 6 + 10;
+            const int32_t px0 = lx + 2;
+            const int32_t px1 = px0 + pw;
+            BlendRect(px0, cy + 5, px1, cy + 16,
+                      is_on ? 18u : 38u, is_on ? 60u : 46u, is_on ? 44u : 60u, 0.96f);
+            DrawRectBorder(px0, cy + 5, px1, cy + 16,
+                           is_on ? 64u : 104u, is_on ? 214u : 120u, is_on ? 146u : 146u, 0.94f);
+            DrawText(px0 + 5, cy + 7, on_lbl, 1,
+                     is_on ? 116u : 172u, is_on ? 242u : 184u, is_on ? 184u : 206u);
+
+            // Right capability chips packed right-to-left: IMPORT, GIZMO, PANEL.
+            int32_t chip_rx = rx - 2;
+            auto draw_cap_chip = [&](const char* lbl, uint8_t br, uint8_t bg, uint8_t bb,
+                                     uint8_t er, uint8_t eg, uint8_t eb,
+                                     uint8_t tr, uint8_t tg, uint8_t tb) {
+                const int32_t cw = static_cast<int32_t>(std::strlen(lbl)) * 6 + 8;
+                const int32_t cx0 = chip_rx - cw;
+                if (cx0 <= px1 + 60) return;
+                BlendRect(cx0, cy + 5, chip_rx, cy + 16, br, bg, bb, 0.95f);
+                DrawRectBorder(cx0, cy + 5, chip_rx, cy + 16, er, eg, eb, 0.90f);
+                DrawText(cx0 + 4, cy + 7, lbl, 1, tr, tg, tb);
+                chip_rx = cx0 - 4;
+            };
+            if (ext.has_importer != 0u) {
+                draw_cap_chip("IMPORT", 48u, 32u, 72u, 196u, 152u, 248u, 222u, 194u, 255u);
+            }
+            if (ext.has_gizmo != 0u) {
+                draw_cap_chip("GIZMO", 64u, 44u, 16u, 248u, 186u, 78u, 255u, 214u, 128u);
+            }
+            if (ext.has_panel != 0u) {
+                draw_cap_chip("PANEL", 16u, 48u, 66u, 56u, 189u, 248u, 124u, 228u, 255u);
+            }
+
+            char title_buf[29];
+            char id_buf[25];
+            CopyBoundedLabel(title_buf, sizeof(title_buf), ext.title, sizeof(ext.title));
+            CopyBoundedLabel(id_buf, sizeof(id_buf), ext.id, sizeof(ext.id));
+            if (title_buf[0] == '\0') {
+                std::snprintf(title_buf, sizeof(title_buf), "%s",
+                              (id_buf[0] != '\0') ? id_buf : "EXTENSION");
+            }
+            const int32_t title_x = px1 + 8;
+            const int32_t title_max = std::max(8, (chip_rx - title_x - 4) / 6);
+            DrawTextClipped(title_x, cy + 7, title_buf, title_max, 1, 228u, 236u, 248u);
+
+            // Second line: bounded id on left, API semver check on right.
+            std::snprintf(buf, sizeof(buf), "API V%u.%u SEMVER OK",
+                          static_cast<unsigned>(ext.api_major),
+                          static_cast<unsigned>(ext.api_minor));
+            const int32_t api_w = static_cast<int32_t>(std::strlen(buf)) * 6;
+            const int32_t api_x = rx - 2 - api_w;
+            if (api_x > lx + 80) {
+                DrawText(api_x, cy + 22, buf, 1, 86u, 224u, 196u);
+            }
+            const int32_t id_max = std::max(8, (api_x - (lx + 2) - 8) / 6);
+            DrawTextClipped(lx + 2, cy + 22, (id_buf[0] != '\0') ? id_buf : "UNKNOWN.ID",
+                            id_max, 1, 148u, 168u, 196u);
+
+            cy += 42;
+        }
+    }
+
+    // Bottom divider + STATUS line.
+    const int32_t div_y = y1 - 30;
+    BlendRect(lx, div_y, rx, div_y + 1, 46u, 60u, 84u, 0.88f);
+    DrawText(lx, y1 - 19, "STATUS:", 1, 248u, 186u, 78u);
+    char status_buf[33];
+    CopyBoundedLabel(status_buf, sizeof(status_buf), h.last_status_msg, sizeof(h.last_status_msg));
+    if (status_buf[0] == '\0') {
+        std::snprintf(status_buf, sizeof(status_buf), "EXTENSIONS READY");
+    }
+    const int32_t st_x = lx + 48;
+    const int32_t st_max = std::max(8, (rx - st_x) / 6);
+    DrawTextClipped(st_x, y1 - 19, status_buf, st_max, 1, 216u, 228u, 246u);
+}
+
 // Deterministic 48 kHz stereo PCM capture ring buffer (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
 std::mutex g_audio_mutex;
@@ -3175,6 +3896,10 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_collab_badges.clear();
     g_net_ui = NetCoDevState{};
     g_has_net_ui = false;
+    g_ext_infos.reserve(kMaxExtensions);
+    g_ext_infos.clear();
+    g_hub_sdk_ui = HubSdkState{};
+    g_has_hub_sdk_ui = false;
     g_last_gpu_pbr_us = 0.0f;
     g_last_gpu_post_us = 0.0f;
 
@@ -3352,6 +4077,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             DrawM6NetCoDevOverlay(g_net_ui, g_collab_badges);
         } else if (hud_overlay_mode == 6u) {
             DrawM6QuickGuideOverlay();
+        } else if (hud_overlay_mode == 7u && g_has_hub_sdk_ui) {
+            DrawM7BloodHubOverlay(g_hub_sdk_ui, g_ext_infos);
+        } else if (hud_overlay_mode == 8u && g_has_hub_sdk_ui) {
+            DrawM7ExtensionsOverlay(g_hub_sdk_ui, g_ext_infos);
         }
         return;
     }
@@ -3514,6 +4243,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         DrawM6NetCoDevOverlay(g_net_ui, g_collab_badges);
     } else if (hud_overlay_mode == 6u) {
         DrawM6QuickGuideOverlay();
+    } else if (hud_overlay_mode == 7u && g_has_hub_sdk_ui) {
+        DrawM7BloodHubOverlay(g_hub_sdk_ui, g_ext_infos);
+    } else if (hud_overlay_mode == 8u && g_has_hub_sdk_ui) {
+        DrawM7ExtensionsOverlay(g_hub_sdk_ui, g_ext_infos);
     }
 }
 
@@ -3604,6 +4337,26 @@ void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count,
     }
 }
 
+void gfx_submit_m7_state(const ExtensionInfo* exts, size_t ext_count,
+                         HubSdkState* hub_sdk_ui) {
+    g_ext_infos.clear();
+    if (exts && ext_count > 0u) {
+        const size_t n = std::min<size_t>(ext_count, kMaxExtensions);
+        g_ext_infos.assign(exts, exts + n);
+    }
+
+    if (hub_sdk_ui) {
+        hub_sdk_ui->act_launch_kit = 0u;
+        hub_sdk_ui->act_scaffold_kit = 0u;
+        hub_sdk_ui->act_toggle_ext_idx = 255u;
+        g_hub_sdk_ui = *hub_sdk_ui;
+        g_has_hub_sdk_ui = true;
+    } else {
+        g_hub_sdk_ui = HubSdkState{};
+        g_has_hub_sdk_ui = false;
+    }
+}
+
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
     if (mouse_x < 0 || mouse_x >= g_width || mouse_y < 0 || mouse_y >= g_height) {
         return kNoEntityId;
@@ -3652,6 +4405,9 @@ void gfx_shutdown(void) {
     std::vector<CollaboratorBadge>().swap(g_collab_badges);
     g_net_ui = NetCoDevState{};
     g_has_net_ui = false;
+    std::vector<ExtensionInfo>().swap(g_ext_infos);
+    g_hub_sdk_ui = HubSdkState{};
+    g_has_hub_sdk_ui = false;
     g_last_gpu_pbr_us = 0.0f;
     g_last_gpu_post_us = 0.0f;
     g_meshes.clear();

@@ -1,0 +1,698 @@
+/// Extension registry, 4 built-in SDK extensions, `.hex`/`.gpl` palette importer,
+/// and zero-allocation gizmo / ABI badge extractors for `blood_sdk`.
+namespace blood_sdk
+
+priv const EXT_ID_GRID_SNAP: str = "com.blood.grid_snap"
+priv const EXT_ID_LOD_AUDIT: str = "com.blood.lod_audit"
+priv const EXT_ID_PALETTE_IMP: str = "com.blood.palette_imp"
+priv const EXT_ID_CAM_BOOKMARKS: str = "com.blood.cam_bookmarks"
+
+priv const GRID_LINE_FLAGS: u32 = 4u32
+priv const LOD_LINE_FLAGS: u32 = 5u32
+priv const BOOKMARK_LINE_FLAGS: u32 = 6u32
+
+priv const OCT_DIAG: f32 = 0.70710678f32
+
+priv const ASCII_HASH: u8 = 35u8
+priv const ASCII_UPPER_A: u8 = 65u8
+priv const ASCII_UPPER_F: u8 = 70u8
+priv const ASCII_LOWER_A: u8 = 97u8
+priv const ASCII_LOWER_F: u8 = 102u8
+
+/// Saved 3D editor camera bookmark rendered as a diamond/crosshair gizmo marker.
+pub struct CameraBookmark {
+    pub name: str,
+    pub pos: math.Vec3,
+    pub target: math.Vec3,
+    pub color: math.Vec3,
+}
+
+/// Imported color palette asset storing linear/sRGB normalized RGB swatches (`0.0..=1.0`).
+pub struct PaletteAsset {
+    pub name: str,
+    pub colors: Vec<math.Vec3>,
+}
+
+/// Registered extension slot tracked by `ExtensionRegistry`.
+pub struct ExtensionEntry {
+    pub manifest: ExtensionManifest,
+    pub enabled: bool,
+    pub load_order: u32,
+    pub gizmo_draws: u32,
+    pub imported_assets: u32,
+}
+
+/// Pure-Blood registry holding loaded SDK extensions, camera bookmarks, and imported palettes.
+pub struct ExtensionRegistry {
+    pub entries: Vec<ExtensionEntry>,
+    pub bookmarks: Vec<CameraBookmark>,
+    pub palettes: Vec<PaletteAsset>,
+    pub last_status: str,
+}
+
+/// Creates an empty `ExtensionRegistry`.
+pub fn ExtensionRegistry.new() -> ExtensionRegistry {
+    ExtensionRegistry {
+        entries: Vec.with_capacity(8u64),
+        bookmarks: Vec.with_capacity(8u64),
+        palettes: Vec.with_capacity(8u64),
+        last_status: "SDK empty",
+    }
+}
+
+priv fn host_semver() -> SemVer {
+    SemVer {
+        major: SDK_HOST_MAJOR,
+        minor: SDK_HOST_MINOR,
+        patch: SDK_HOST_PATCH,
+    }
+}
+
+/// Registers an extension manifest after validating capabilities, API version,
+/// `min_engine` semver compatibility against `1.0.0`, and ID uniqueness.
+pub fn ExtensionRegistry.register_manifest(
+    mut reg: ExtensionRegistry,
+    m: ExtensionManifest,
+) -> Result<u32, str> {
+    if !has_non_ws_byte(m.id) || !has_non_ws_byte(m.title) {
+        reg.last_status = "rejected: blank id or title"
+        return Result.Err("extension id and title must be non-empty")
+    }
+    if !m.has_panel && !m.has_gizmo && !m.has_importer {
+        reg.last_status = "rejected: no extension capabilities"
+        return Result.Err("extension must enable panel, gizmo, or importer")
+    }
+    if m.api_major != SDK_HOST_MAJOR || m.api_minor > SDK_HOST_MINOR {
+        reg.last_status = "rejected: incompatible SDK API"
+        return Result.Err("incompatible SDK API version")
+    }
+    if !semver_compatible(m.min_engine, host_semver()) {
+        reg.last_status = "rejected: incompatible min_engine"
+        return Result.Err("incompatible min_engine semver")
+    }
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].manifest.id == m.id {
+            reg.last_status = "rejected: duplicate extension id"
+            return Result.Err("duplicate extension id")
+        }
+    }
+    let order = reg.entries.len().to_u32()
+    let stored = ExtensionManifest {
+        id: m.id.clone(),
+        title: m.title.clone(),
+        author: m.author.clone(),
+        version: m.version,
+        min_engine: m.min_engine,
+        api_major: m.api_major,
+        api_minor: m.api_minor,
+        has_panel: m.has_panel,
+        has_gizmo: m.has_gizmo,
+        has_importer: m.has_importer,
+        importer_ext: m.importer_ext.clone(),
+        description: m.description.clone(),
+    }
+    reg.entries.push(ExtensionEntry {
+        manifest: stored,
+        enabled: true,
+        load_order: order,
+        gizmo_draws: 0u32,
+        imported_assets: 0u32,
+    })
+    reg.last_status = "extension registered"
+    Result.Ok(order)
+}
+
+/// Enables or disables the registered extension matching `id`. Returns `false` if not found.
+pub fn ExtensionRegistry.set_enabled(
+    mut reg: ExtensionRegistry,
+    id: str,
+    enabled: bool,
+) -> bool {
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].manifest.id == id {
+            reg.entries[i].enabled = enabled
+            reg.last_status = if enabled {
+                "extension enabled"
+            } else {
+                "extension disabled"
+            }
+            return true
+        }
+    }
+    reg.last_status = "extension id not found"
+    false
+}
+
+/// Toggles the enabled state of the extension at slot `idx`. Returns `false` if out of bounds.
+pub fn ExtensionRegistry.toggle_by_index(mut reg: ExtensionRegistry, idx: u64) -> bool {
+    if idx >= reg.entries.len() {
+        reg.last_status = "extension index out of bounds"
+        return false
+    }
+    let next = !reg.entries[idx].enabled
+    reg.entries[idx].enabled = next
+    reg.last_status = if next {
+        "extension enabled"
+    } else {
+        "extension disabled"
+    }
+    true
+}
+
+/// Returns the number of currently enabled extensions.
+pub fn ExtensionRegistry.enabled_count(reg: ExtensionRegistry) -> u32 {
+    let count = 0u32
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].enabled {
+            count = count + 1u32
+        }
+    }
+    count
+}
+
+priv fn make_builtin_manifest(
+    id: str,
+    title: str,
+    has_panel: bool,
+    has_gizmo: bool,
+    has_importer: bool,
+    importer_ext: str,
+    description: str,
+) -> ExtensionManifest {
+    let ver = SemVer { major: 1u16, minor: 0u16, patch: 0u16 }
+    ExtensionManifest {
+        id: id.clone(),
+        title: title.clone(),
+        author: "Blood Engine",
+        version: ver,
+        min_engine: ver,
+        api_major: SDK_HOST_MAJOR,
+        api_minor: SDK_HOST_MINOR,
+        has_panel,
+        has_gizmo,
+        has_importer,
+        importer_ext: importer_ext.clone(),
+        description: description.clone(),
+    }
+}
+
+/// Builds the default SDK registry pre-loaded with 4 built-in extensions and
+/// 3 camera bookmarks framed inside the open-world valley camera `(5.5, 9.8, 21.0)`.
+pub fn build_default_registry() -> ExtensionRegistry {
+    let reg = ExtensionRegistry.new()
+    let _r0 = reg.register_manifest(make_builtin_manifest(
+        EXT_ID_GRID_SNAP,
+        "Grid & Snap Gizmo",
+        true,
+        true,
+        false,
+        "",
+        "Viewport snap grid overlay centered on the active focus point.",
+    ))
+    let _r1 = reg.register_manifest(make_builtin_manifest(
+        EXT_ID_LOD_AUDIT,
+        "LOD & Tri Budget",
+        true,
+        true,
+        false,
+        "",
+        "Concentric octagonal LOD budget rings for triangle auditing.",
+    ))
+    let _r2 = reg.register_manifest(make_builtin_manifest(
+        EXT_ID_PALETTE_IMP,
+        "Palette Importer",
+        true,
+        false,
+        true,
+        ".hex",
+        "Imports #RRGGBB .hex and GIMP .gpl color swatch palettes.",
+    ))
+    let _r3 = reg.register_manifest(make_builtin_manifest(
+        EXT_ID_CAM_BOOKMARKS,
+        "Camera Bookmarks",
+        true,
+        true,
+        false,
+        "",
+        "Saved valley viewpoint diamond and crosshair gizmo markers.",
+    ))
+
+    reg.bookmarks.push(CameraBookmark {
+        name: "Valley Vista",
+        pos: math.Vec3.new(4.6, 4.2, 7.2),
+        target: math.Vec3.new(-0.6, 1.4, -2.5),
+        color: math.Vec3.new(0.30, 0.92, 0.72),
+    })
+    reg.bookmarks.push(CameraBookmark {
+        name: "West Ridge",
+        pos: math.Vec3.new(-5.6, 4.2, 1.8),
+        target: math.Vec3.new(0.8, 1.6, -3.5),
+        color: math.Vec3.new(0.98, 0.62, 0.24),
+    })
+    reg.bookmarks.push(CameraBookmark {
+        name: "Arch Overlook",
+        pos: math.Vec3.new(3.8, 4.6, -6.5),
+        target: math.Vec3.new(-2.5, 2.0, -10.5),
+        color: math.Vec3.new(0.58, 0.64, 1.00),
+    })
+
+    reg.last_status = "SDK ready: 4/4 active"
+    reg
+}
+
+priv fn is_inline_ws(b: u8) -> bool {
+    b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= ASCII_ZERO && b <= ASCII_NINE {
+        Option.Some(b - ASCII_ZERO)
+    } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+        Option.Some(10u8 + (b - ASCII_UPPER_A))
+    } else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
+        Option.Some(10u8 + (b - ASCII_LOWER_A))
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_hex_color(s: str, start: u64, end: u64) -> Option<math.Vec3> {
+    if end - start < 6u64 {
+        return Option.None
+    }
+    if end - start > 6u64 && !is_inline_ws(s.byte(start + 6u64)) {
+        return Option.None
+    }
+    let vals: [u8; 6] = [0u8; 6]
+    for k in 0u64..6u64 {
+        match hex_nibble(s.byte(start + k)) {
+            Option.Some(n) => {
+                vals[k] = n
+            }
+            Option.None => return Option.None,
+        }
+    }
+    let r = (vals[0u64] * 16u8 + vals[1u64]).to_f32() / 255.0f32
+    let g = (vals[2u64] * 16u8 + vals[3u64]).to_f32() / 255.0f32
+    let b = (vals[4u64] * 16u8 + vals[5u64]).to_f32() / 255.0f32
+    Option.Some(math.Vec3.new(r, g, b))
+}
+
+@derive(Copy)
+priv struct GplStep {
+    priv val: u8,
+    priv next: u64,
+}
+
+priv fn parse_gpl_channel(s: str, start_pos: u64, end: u64) -> Option<GplStep> {
+    let pos = start_pos
+    while pos < end && is_inline_ws(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+    if pos >= end {
+        return Option.None
+    }
+    let start = pos
+    let acc = 0u64
+    while pos < end && !is_inline_ws(s.byte(pos)) {
+        let ch = s.byte(pos)
+        if ch < ASCII_ZERO || ch > ASCII_NINE {
+            return Option.None
+        }
+        acc = acc * 10u64 + (ch - ASCII_ZERO).to_u64()
+        if acc > 255u64 {
+            return Option.None
+        }
+        pos = pos + 1u64
+    }
+    if pos == start {
+        return Option.None
+    }
+    Option.Some(GplStep {
+        val: acc.to_u8(),
+        next: pos,
+    })
+}
+
+priv fn parse_gpl_color(s: str, start: u64, end: u64) -> Option<math.Vec3> {
+    let r = match parse_gpl_channel(s, start, end) {
+        Option.Some(step) => step,
+        Option.None => return Option.None,
+    }
+    let g = match parse_gpl_channel(s, r.next, end) {
+        Option.Some(step) => step,
+        Option.None => return Option.None,
+    }
+    let b = match parse_gpl_channel(s, g.next, end) {
+        Option.Some(step) => step,
+        Option.None => return Option.None,
+    }
+    Option.Some(math.Vec3.new(
+        r.val.to_f32() / 255.0f32,
+        g.val.to_f32() / 255.0f32,
+        b.val.to_f32() / 255.0f32,
+    ))
+}
+
+priv fn starts_with_range(s: str, start: u64, end: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if end - start < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        if s.byte(start + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Imports a color palette from `#RRGGBB` / `RRGGBB` hex lines or GIMP `.gpl` RGB lines.
+///
+/// Ignores blank lines, `#` comments, and `GIMP Palette`, `Name:`, and `Columns:` headers.
+/// Returns `Option.None` when zero valid colors are parsed.
+pub fn import_hex_palette(name: str, text: str) -> Option<PaletteAsset> {
+    let colors: Vec<math.Vec3> = Vec.with_capacity(16u64)
+    let n = text.len()
+    let line_start = 0u64
+    while line_start <= n {
+        let line_end = line_start
+        while line_end < n && text.byte(line_end) != ASCII_LF {
+            line_end = line_end + 1u64
+        }
+        let s = line_start
+        let e = line_end
+        while s < e && is_inline_ws(text.byte(s)) {
+            s = s + 1u64
+        }
+        while e > s && is_inline_ws(text.byte(e - 1u64)) {
+            e = e - 1u64
+        }
+        if s < e {
+            if text.byte(s) == ASCII_HASH {
+                match parse_hex_color(text, s + 1u64, e) {
+                    Option.Some(c) => colors.push(c),
+                    Option.None => (),
+                }
+            } else if starts_with_range(text, s, e, "GIMP Palette")
+                || starts_with_range(text, s, e, "Name:")
+                || starts_with_range(text, s, e, "Columns:")
+            {
+                ()
+            } else {
+                match parse_hex_color(text, s, e) {
+                    Option.Some(c) => colors.push(c),
+                    Option.None => match parse_gpl_color(text, s, e) {
+                        Option.Some(gc) => colors.push(gc),
+                        Option.None => (),
+                    },
+                }
+            }
+        }
+        if line_end == n {
+            break
+        }
+        line_start = line_end + 1u64
+    }
+    if colors.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(PaletteAsset {
+        name: name.clone(),
+        colors,
+    })
+}
+
+priv fn is_ext_enabled(reg: ExtensionRegistry, id: str) -> bool {
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].manifest.id == id {
+            return reg.entries[i].enabled
+        }
+    }
+    false
+}
+
+priv fn push_line_capped(
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+    a: math.Vec3,
+    b: math.Vec3,
+    width: f32,
+    flags: u32,
+    color: math.Vec3,
+    alpha: f32,
+) -> u64 {
+    if out_lines.len() >= max_lines {
+        return 0u64
+    }
+    out_lines.push(blood_abi.DebugLine3D {
+        x0: a.x,
+        y0: a.y,
+        z0: a.z,
+        width,
+        x1: b.x,
+        y1: b.y,
+        z1: b.z,
+        flags,
+        r: color.x,
+        g: color.y,
+        b: color.z,
+        a: alpha,
+    })
+    1u64
+}
+
+priv fn emit_snap_grid(
+    center: math.Vec3,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let emitted = 0u64
+    let step = 1.5f32
+    let half_span = step * 3.0f32
+    let y = center.y + 0.04f32
+    let grid_col = math.Vec3.new(0.26f32, 0.78f32, 0.86f32)
+    let axis_col = math.Vec3.new(0.42f32, 0.92f32, 0.98f32)
+
+    for k in 0i32..7i32 {
+        let offset = (k - 3i32).to_f32() * step
+        let is_axis = k == 3i32
+        let col = if is_axis { axis_col } else { grid_col }
+        let width = if is_axis { 1.4f32 } else { 1.0f32 }
+        let alpha = if is_axis { 0.62f32 } else { 0.34f32 }
+
+        emitted = emitted + push_line_capped(
+            mut out_lines,
+            max_lines,
+            math.Vec3.new(center.x - half_span, y, center.z + offset),
+            math.Vec3.new(center.x + half_span, y, center.z + offset),
+            width,
+            GRID_LINE_FLAGS,
+            col,
+            alpha,
+        )
+        emitted = emitted + push_line_capped(
+            mut out_lines,
+            max_lines,
+            math.Vec3.new(center.x + offset, y, center.z - half_span),
+            math.Vec3.new(center.x + offset, y, center.z + half_span),
+            width,
+            GRID_LINE_FLAGS,
+            col,
+            alpha,
+        )
+    }
+    emitted
+}
+
+priv fn emit_octagon_ring(
+    center: math.Vec3,
+    y: f32,
+    radius: f32,
+    width: f32,
+    color: math.Vec3,
+    alpha: f32,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let d = radius * OCT_DIAG
+    let pts: [math.Vec3; 8] = [
+        math.Vec3.new(center.x + radius, y, center.z),
+        math.Vec3.new(center.x + d, y, center.z + d),
+        math.Vec3.new(center.x, y, center.z + radius),
+        math.Vec3.new(center.x - d, y, center.z + d),
+        math.Vec3.new(center.x - radius, y, center.z),
+        math.Vec3.new(center.x - d, y, center.z - d),
+        math.Vec3.new(center.x, y, center.z - radius),
+        math.Vec3.new(center.x + d, y, center.z - d),
+    ]
+    let emitted = 0u64
+    for i in 0u64..8u64 {
+        let j = (i + 1u64) % 8u64
+        emitted = emitted + push_line_capped(
+            mut out_lines,
+            max_lines,
+            pts[i],
+            pts[j],
+            width,
+            LOD_LINE_FLAGS,
+            color,
+            alpha,
+        )
+    }
+    emitted
+}
+
+priv fn emit_bookmark_marker(
+    bm: CameraBookmark,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let p = bm.pos
+    let r = 0.42f32
+    let c_xz = 0.28f32
+    let c_y = 0.36f32
+
+    let e = math.Vec3.new(p.x + r, p.y, p.z)
+    let n = math.Vec3.new(p.x, p.y, p.z - r)
+    let w = math.Vec3.new(p.x - r, p.y, p.z)
+    let s = math.Vec3.new(p.x, p.y, p.z + r)
+
+    let emitted = 0u64
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, e, n, 2.0f32, BOOKMARK_LINE_FLAGS, bm.color, 0.94f32)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n, w, 2.0f32, BOOKMARK_LINE_FLAGS, bm.color, 0.94f32)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, w, s, 2.0f32, BOOKMARK_LINE_FLAGS, bm.color, 0.94f32)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, s, e, 2.0f32, BOOKMARK_LINE_FLAGS, bm.color, 0.94f32)
+
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        math.Vec3.new(p.x, p.y - c_y, p.z),
+        math.Vec3.new(p.x, p.y + c_y, p.z),
+        1.8f32,
+        BOOKMARK_LINE_FLAGS,
+        bm.color,
+        0.88f32,
+    )
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        math.Vec3.new(p.x - c_xz, p.y, p.z),
+        math.Vec3.new(p.x + c_xz, p.y, p.z),
+        1.8f32,
+        BOOKMARK_LINE_FLAGS,
+        bm.color,
+        0.88f32,
+    )
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        math.Vec3.new(p.x, p.y, p.z - c_xz),
+        math.Vec3.new(p.x, p.y, p.z + c_xz),
+        1.8f32,
+        BOOKMARK_LINE_FLAGS,
+        bm.color,
+        0.88f32,
+    )
+
+    let delta = bm.target.sub(p)
+    let dir = if delta.length_sq() > 1.0e-6f32 {
+        delta.normalize_or_zero()
+    } else {
+        math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+    }
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        p,
+        p.add(dir.scale(1.2f32)),
+        2.2f32,
+        BOOKMARK_LINE_FLAGS,
+        bm.color,
+        0.96f32,
+    )
+    emitted
+}
+
+/// Appends enabled SDK extension gizmo overlays (snap grid, 2 concentric octagonal LOD budget rings,
+/// and camera bookmark diamond/crosshair markers) into pre-reserved `out_lines` up to `max_lines`
+/// total elements without heap allocation. Returns the number of newly emitted lines.
+pub fn extract_sdk_gizmo_lines(
+    reg: ExtensionRegistry,
+    center: math.Vec3,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let emitted = 0u64
+    if out_lines.len() >= max_lines {
+        return emitted
+    }
+    if is_ext_enabled(reg, EXT_ID_GRID_SNAP) {
+        emitted = emitted + emit_snap_grid(center, mut out_lines, max_lines)
+    }
+    if out_lines.len() >= max_lines {
+        return emitted
+    }
+    if is_ext_enabled(reg, EXT_ID_LOD_AUDIT) {
+        let ring_y = center.y + 0.08f32
+        emitted = emitted + emit_octagon_ring(
+            center,
+            ring_y,
+            4.0f32,
+            1.6f32,
+            math.Vec3.new(0.25f32, 0.90f32, 0.50f32),
+            0.78f32,
+            mut out_lines,
+            max_lines,
+        )
+        emitted = emitted + emit_octagon_ring(
+            center,
+            ring_y,
+            8.0f32,
+            1.4f32,
+            math.Vec3.new(0.96f32, 0.76f32, 0.24f32),
+            0.64f32,
+            mut out_lines,
+            max_lines,
+        )
+    }
+    if is_ext_enabled(reg, EXT_ID_CAM_BOOKMARKS) {
+        for i in 0u64..reg.bookmarks.len() {
+            if out_lines.len() >= max_lines {
+                return emitted
+            }
+            emitted = emitted + emit_bookmark_marker(reg.bookmarks[i], mut out_lines, max_lines)
+        }
+    }
+    emitted
+}
+
+/// Clears `out_infos` and writes up to `max_infos` `ExtensionInfo` ABI records into
+/// pre-reserved storage without heap allocation. Returns the number of entries written.
+pub fn fill_extension_infos(
+    reg: ExtensionRegistry,
+    mut out_infos: Vec<blood_abi.ExtensionInfo>,
+    max_infos: u64,
+) -> u64 {
+    out_infos.clear()
+    let limit = if reg.entries.len() < max_infos {
+        reg.entries.len()
+    } else {
+        max_infos
+    }
+    for i in 0u64..limit {
+        let e = reg.entries[i]
+        out_infos.push(blood_abi.ExtensionInfo {
+            ext_index: e.load_order,
+            api_major: e.manifest.api_major,
+            api_minor: e.manifest.api_minor,
+            enabled: if e.enabled { 1u8 } else { 0u8 },
+            has_panel: if e.manifest.has_panel { 1u8 } else { 0u8 },
+            has_gizmo: if e.manifest.has_gizmo { 1u8 } else { 0u8 },
+            has_importer: if e.manifest.has_importer { 1u8 } else { 0u8 },
+            id: blood_abi.pack_bytes_24(e.manifest.id),
+            title: blood_abi.pack_bytes_28(e.manifest.title),
+        })
+    }
+    out_infos.len()
+}

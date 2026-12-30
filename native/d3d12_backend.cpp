@@ -32,7 +32,7 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "ole32.lib")
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 22 M6 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 24 M7 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -71,6 +71,34 @@ static_assert(offsetof(NetCoDevState, peer_count) == 40, "NetCoDevState.peer_cou
 static_assert(offsetof(NetCoDevState, relay_active) == 76, "NetCoDevState.relay_active offset mismatch");
 static_assert(offsetof(NetCoDevState, last_chat_msg) == 88, "NetCoDevState.last_chat_msg offset mismatch");
 static_assert(offsetof(NetCoDevState, nat_mode) == 136, "NetCoDevState.nat_mode offset mismatch");
+static_assert(sizeof(ExtensionInfo) == 64 && alignof(ExtensionInfo) == 4, "ExtensionInfo ABI mismatch");
+static_assert(offsetof(ExtensionInfo, ext_index) == 0, "ExtensionInfo.ext_index offset mismatch");
+static_assert(offsetof(ExtensionInfo, api_major) == 4, "ExtensionInfo.api_major offset mismatch");
+static_assert(offsetof(ExtensionInfo, api_minor) == 6, "ExtensionInfo.api_minor offset mismatch");
+static_assert(offsetof(ExtensionInfo, enabled) == 8, "ExtensionInfo.enabled offset mismatch");
+static_assert(offsetof(ExtensionInfo, has_panel) == 9, "ExtensionInfo.has_panel offset mismatch");
+static_assert(offsetof(ExtensionInfo, has_gizmo) == 10, "ExtensionInfo.has_gizmo offset mismatch");
+static_assert(offsetof(ExtensionInfo, has_importer) == 11, "ExtensionInfo.has_importer offset mismatch");
+static_assert(offsetof(ExtensionInfo, id) == 12, "ExtensionInfo.id offset mismatch");
+static_assert(offsetof(ExtensionInfo, title) == 36, "ExtensionInfo.title offset mismatch");
+static_assert(sizeof(HubSdkState) == 128 && alignof(HubSdkState) == 4, "HubSdkState ABI mismatch");
+static_assert(offsetof(HubSdkState, project_count) == 0, "HubSdkState.project_count offset mismatch");
+static_assert(offsetof(HubSdkState, kit_count) == 4, "HubSdkState.kit_count offset mismatch");
+static_assert(offsetof(HubSdkState, install_count) == 8, "HubSdkState.install_count offset mismatch");
+static_assert(offsetof(HubSdkState, ext_total) == 12, "HubSdkState.ext_total offset mismatch");
+static_assert(offsetof(HubSdkState, ext_enabled) == 16, "HubSdkState.ext_enabled offset mismatch");
+static_assert(offsetof(HubSdkState, ext_gizmo_lines) == 20, "HubSdkState.ext_gizmo_lines offset mismatch");
+static_assert(offsetof(HubSdkState, selected_kit) == 24, "HubSdkState.selected_kit offset mismatch");
+static_assert(offsetof(HubSdkState, active_starter_kit) == 25, "HubSdkState.active_starter_kit offset mismatch");
+static_assert(offsetof(HubSdkState, hub_tab) == 26, "HubSdkState.hub_tab offset mismatch");
+static_assert(offsetof(HubSdkState, show_hub_modal) == 27, "HubSdkState.show_hub_modal offset mismatch");
+static_assert(offsetof(HubSdkState, show_ext_gizmos) == 28, "HubSdkState.show_ext_gizmos offset mismatch");
+static_assert(offsetof(HubSdkState, act_launch_kit) == 29, "HubSdkState.act_launch_kit offset mismatch");
+static_assert(offsetof(HubSdkState, act_scaffold_kit) == 30, "HubSdkState.act_scaffold_kit offset mismatch");
+static_assert(offsetof(HubSdkState, act_toggle_ext_idx) == 31, "HubSdkState.act_toggle_ext_idx offset mismatch");
+static_assert(offsetof(HubSdkState, active_project_name) == 32, "HubSdkState.active_project_name offset mismatch");
+static_assert(offsetof(HubSdkState, install_summary) == 64, "HubSdkState.install_summary offset mismatch");
+static_assert(offsetof(HubSdkState, last_status_msg) == 96, "HubSdkState.last_status_msg offset mismatch");
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -1659,6 +1687,26 @@ struct PendingM6UiEdits {
     uint8_t act_send_chat = 0u;
 };
 PendingM6UiEdits g_m6_ui_pending = {};
+
+constexpr size_t kMaxExtensions = 16u;
+std::vector<ExtensionInfo> g_ext_infos;
+HubSdkState g_hub_sdk_ui = {};
+bool g_has_hub_sdk_ui = false;
+
+struct PendingM7UiEdits {
+    bool dirty_show_hub_modal = false;
+    bool dirty_show_ext_gizmos = false;
+    bool dirty_hub_tab = false;
+    bool dirty_selected_kit = false;
+    uint8_t show_hub_modal = 0u;
+    uint8_t show_ext_gizmos = 1u;
+    uint8_t hub_tab = 0u;
+    uint8_t selected_kit = 0u;
+    uint8_t act_launch_kit = 0u;
+    uint8_t act_scaffold_kit = 0u;
+    uint8_t act_toggle_ext_idx = 255u;
+};
+PendingM7UiEdits g_m7_ui_pending = {};
 
 // WASAPI 48 kHz stereo render thread + capture ring buffer fallback (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
@@ -4034,6 +4082,214 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
         }
     }
 
+    // 22. Extensions SDK Panel (M7)
+    if (ImGui::Begin("Extensions SDK")) {
+        if (g_has_hub_sdk_ui) {
+            ImGui::Text("Loaded: %u  Enabled: %u  Gizmo Lines: %u",
+                        g_hub_sdk_ui.ext_total,
+                        g_hub_sdk_ui.ext_enabled,
+                        g_hub_sdk_ui.ext_gizmo_lines);
+
+            bool show_gizmos = (g_hub_sdk_ui.show_ext_gizmos != 0u);
+            if (ImGui::Checkbox("Show SDK Gizmos", &show_gizmos)) {
+                g_hub_sdk_ui.show_ext_gizmos = show_gizmos ? 1u : 0u;
+                g_m7_ui_pending.dirty_show_ext_gizmos = true;
+                g_m7_ui_pending.show_ext_gizmos = g_hub_sdk_ui.show_ext_gizmos;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Open Blood Hub")) {
+                g_hub_sdk_ui.show_hub_modal = 1u;
+                g_m7_ui_pending.dirty_show_hub_modal = true;
+                g_m7_ui_pending.show_hub_modal = 1u;
+            }
+
+            char status_buf[33];
+            CopyBoundedString(status_buf, sizeof(status_buf),
+                              g_hub_sdk_ui.last_status_msg, sizeof(g_hub_sdk_ui.last_status_msg));
+            if (status_buf[0] != '\0') {
+                ImGui::TextDisabled("Status: %s", status_buf);
+            }
+            ImGui::Separator();
+
+            if (g_ext_infos.empty()) {
+                ImGui::TextDisabled("No .bext.json extensions loaded.");
+            } else {
+                for (size_t i = 0u; i < g_ext_infos.size(); ++i) {
+                    ExtensionInfo& ext = g_ext_infos[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    bool ext_on = (ext.enabled != 0u);
+                    if (ImGui::Checkbox("##enabled", &ext_on)) {
+                        ext.enabled = ext_on ? 1u : 0u;
+                        if (ext.ext_index < 255u) {
+                            g_m7_ui_pending.act_toggle_ext_idx = static_cast<uint8_t>(ext.ext_index);
+                        }
+                    }
+                    ImGui::SameLine();
+                    char title_buf[29];
+                    char id_buf[25];
+                    CopyBoundedString(title_buf, sizeof(title_buf), ext.title, sizeof(ext.title));
+                    CopyBoundedString(id_buf, sizeof(id_buf), ext.id, sizeof(ext.id));
+                    if (title_buf[0] == '\0') {
+                        std::snprintf(title_buf, sizeof(title_buf), "%s",
+                                      (id_buf[0] != '\0') ? id_buf : "extension");
+                    }
+                    ImGui::Text("%s", title_buf);
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("v%u.%u",
+                                        static_cast<unsigned>(ext.api_major),
+                                        static_cast<unsigned>(ext.api_minor));
+                    if (ext.has_panel != 0u) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "[PANEL]");
+                    }
+                    if (ext.has_gizmo != 0u) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.97f, 0.73f, 0.31f, 1.0f), "[GIZMO]");
+                    }
+                    if (ext.has_importer != 0u) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.77f, 0.60f, 0.97f, 1.0f), "[IMPORT]");
+                    }
+                    if (id_buf[0] != '\0') {
+                        ImGui::Indent(28.0f);
+                        ImGui::TextDisabled("%s", id_buf);
+                        ImGui::Unindent(28.0f);
+                    }
+                    ImGui::PopID();
+                }
+            }
+        } else {
+            ImGui::TextDisabled("Extensions SDK telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 23. Blood Hub Launcher Modal (M7)
+    if (g_hub_sdk_ui.show_hub_modal != 0u) {
+        bool hub_open = true;
+        ImGui::SetNextWindowSize(ImVec2(920.0f, 540.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Blood Hub Launcher", &hub_open)) {
+            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                hub_open = false;
+            }
+            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
+                               "Blood Hub v1.0  |  Blood 0.0.26  |  25 pkgs  |  0 alloc/f");
+            ImGui::Separator();
+
+            const char* kTabs[3] = { "Projects", "Starter Kits", "Installs" };
+            for (int t = 0; t < 3; ++t) {
+                if (t > 0) ImGui::SameLine();
+                const bool active = (g_hub_sdk_ui.hub_tab == static_cast<uint8_t>(t));
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.36f, 0.56f, 1.0f));
+                }
+                if (ImGui::Button(kTabs[t])) {
+                    g_hub_sdk_ui.hub_tab = static_cast<uint8_t>(t);
+                    g_m7_ui_pending.dirty_hub_tab = true;
+                    g_m7_ui_pending.hub_tab = static_cast<uint8_t>(t);
+                }
+                if (active) {
+                    ImGui::PopStyleColor();
+                }
+            }
+            ImGui::Separator();
+
+            char proj_buf[33];
+            char inst_buf[33];
+            char status_buf[33];
+            CopyBoundedString(proj_buf, sizeof(proj_buf),
+                              g_hub_sdk_ui.active_project_name, sizeof(g_hub_sdk_ui.active_project_name));
+            CopyBoundedString(inst_buf, sizeof(inst_buf),
+                              g_hub_sdk_ui.install_summary, sizeof(g_hub_sdk_ui.install_summary));
+            CopyBoundedString(status_buf, sizeof(status_buf),
+                              g_hub_sdk_ui.last_status_msg, sizeof(g_hub_sdk_ui.last_status_msg));
+
+            if (g_hub_sdk_ui.hub_tab == 0u) {
+                ImGui::Text("Active Project: %s", (proj_buf[0] != '\0') ? proj_buf : "Untitled");
+                ImGui::Text("Projects: %u  |  Starter Kits: %u  |  Extensions: %u/%u ON",
+                            g_hub_sdk_ui.project_count,
+                            (g_hub_sdk_ui.kit_count > 0u) ? g_hub_sdk_ui.kit_count : 4u,
+                            g_hub_sdk_ui.ext_enabled,
+                            g_hub_sdk_ui.ext_total);
+                ImGui::Spacing();
+                if (ImGui::Button("Browse Starter Kits")) {
+                    g_hub_sdk_ui.hub_tab = 1u;
+                    g_m7_ui_pending.dirty_hub_tab = true;
+                    g_m7_ui_pending.hub_tab = 1u;
+                }
+            } else if (g_hub_sdk_ui.hub_tab == 1u) {
+                struct StarterKitCard {
+                    const char* name;
+                    const char* genre;
+                    const char* line1;
+                    const char* line2;
+                    float r;
+                    float g;
+                    float b;
+                };
+                static const StarterKitCard kKits[4] = {
+                    { "FPS Arena", "3D", "Cover Arena | Crosshair HUD", "Lua + Blueprints + InputMap", 0.22f, 0.74f, 0.97f },
+                    { "Third-Person Action", "3D", "Hero Biped | Follow Camera", "Combo + Stamina + Objective HUD", 0.97f, 0.73f, 0.31f },
+                    { "2D Platformer", "2D", "Tilemap2D | Light2D Torches", "Coins + Lives + 2D Physics", 0.25f, 0.84f, 0.57f },
+                    { "Top-Down RPG", "3D", "Arcane Shrines | Isometric", "HP/MP/XP + Quest + Minimap", 0.77f, 0.60f, 0.97f },
+                };
+                ImGui::Columns(2, "HubStarterKitCols", true);
+                for (int k = 0; k < 4; ++k) {
+                    const StarterKitCard& kit = kKits[k];
+                    const bool is_selected = (g_hub_sdk_ui.selected_kit == static_cast<uint8_t>(k));
+                    const bool is_active = (g_hub_sdk_ui.active_starter_kit == static_cast<uint8_t>(k + 1));
+                    ImGui::PushID(k);
+                    ImGui::TextColored(ImVec4(kit.r, kit.g, kit.b, 1.0f), "%s [%s]%s",
+                                       kit.name, kit.genre, is_active ? "  (ACTIVE)" : "");
+                    ImGui::BulletText("%s", kit.line1);
+                    ImGui::BulletText("%s", kit.line2);
+                    if (is_selected) {
+                        ImGui::TextDisabled("Selected");
+                    }
+                    if (ImGui::Button("Launch")) {
+                        g_hub_sdk_ui.selected_kit = static_cast<uint8_t>(k);
+                        g_m7_ui_pending.dirty_selected_kit = true;
+                        g_m7_ui_pending.selected_kit = static_cast<uint8_t>(k);
+                        g_m7_ui_pending.act_launch_kit = static_cast<uint8_t>(k + 1);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Scaffold")) {
+                        g_hub_sdk_ui.selected_kit = static_cast<uint8_t>(k);
+                        g_m7_ui_pending.dirty_selected_kit = true;
+                        g_m7_ui_pending.selected_kit = static_cast<uint8_t>(k);
+                        g_m7_ui_pending.act_scaffold_kit = static_cast<uint8_t>(k + 1);
+                    }
+                    ImGui::Spacing();
+                    ImGui::PopID();
+                    if (k < 3) ImGui::NextColumn();
+                }
+                ImGui::Columns(1);
+            } else {
+                ImGui::Text("Installed Toolchains: %u", g_hub_sdk_ui.install_count);
+                ImGui::Text("Summary: %s", (inst_buf[0] != '\0') ? inst_buf : "Blood 0.0.26 ready");
+                ImGui::Text("Offline Docs: docs/index.html");
+            }
+
+            ImGui::Separator();
+            ImGui::TextDisabled("Project: %s  |  Exts: %u/%u ON  |  %s",
+                                (proj_buf[0] != '\0') ? proj_buf : "Untitled",
+                                g_hub_sdk_ui.ext_enabled,
+                                g_hub_sdk_ui.ext_total,
+                                (status_buf[0] != '\0') ? status_buf : "docs/index.html (offline)");
+            ImGui::SameLine();
+            if (ImGui::Button("Close")) {
+                hub_open = false;
+            }
+        }
+        ImGui::End();
+        if (!hub_open) {
+            g_hub_sdk_ui.show_hub_modal = 0u;
+            g_m7_ui_pending.dirty_show_hub_modal = true;
+            g_m7_ui_pending.show_hub_modal = 0u;
+        }
+    }
+
     ImGui::Render();
 }
 
@@ -4199,6 +4455,11 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_net_ui = NetCoDevState{};
     g_has_net_ui = false;
     g_m6_ui_pending = PendingM6UiEdits{};
+    g_ext_infos.reserve(kMaxExtensions);
+    g_ext_infos.clear();
+    g_hub_sdk_ui = HubSdkState{};
+    g_has_hub_sdk_ui = false;
+    g_m7_ui_pending = PendingM7UiEdits{};
     g_last_gpu_pbr_us = 0.0f;
     g_last_gpu_post_us = 0.0f;
     for (UINT i = 0u; i < kFramesInFlight; ++i) {
@@ -5100,6 +5361,50 @@ void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count,
     }
 }
 
+void gfx_submit_m7_state(const ExtensionInfo* exts, size_t ext_count,
+                         HubSdkState* hub_sdk_ui) {
+    g_ext_infos.clear();
+    if (exts && ext_count > 0u) {
+        const size_t n = std::min<size_t>(ext_count, kMaxExtensions);
+        g_ext_infos.assign(exts, exts + n);
+    }
+
+    if (hub_sdk_ui) {
+        // Clear incoming one-shot flags first, then apply pending ImGui edits/actions.
+        hub_sdk_ui->act_launch_kit = 0u;
+        hub_sdk_ui->act_scaffold_kit = 0u;
+        hub_sdk_ui->act_toggle_ext_idx = 255u;
+        if (g_m7_ui_pending.dirty_show_hub_modal) {
+            hub_sdk_ui->show_hub_modal = g_m7_ui_pending.show_hub_modal;
+        }
+        if (g_m7_ui_pending.dirty_show_ext_gizmos) {
+            hub_sdk_ui->show_ext_gizmos = g_m7_ui_pending.show_ext_gizmos;
+        }
+        if (g_m7_ui_pending.dirty_hub_tab) {
+            hub_sdk_ui->hub_tab = g_m7_ui_pending.hub_tab;
+        }
+        if (g_m7_ui_pending.dirty_selected_kit) {
+            hub_sdk_ui->selected_kit = g_m7_ui_pending.selected_kit;
+        }
+        if (g_m7_ui_pending.act_launch_kit != 0u) {
+            hub_sdk_ui->act_launch_kit = g_m7_ui_pending.act_launch_kit;
+        }
+        if (g_m7_ui_pending.act_scaffold_kit != 0u) {
+            hub_sdk_ui->act_scaffold_kit = g_m7_ui_pending.act_scaffold_kit;
+        }
+        if (g_m7_ui_pending.act_toggle_ext_idx != 255u) {
+            hub_sdk_ui->act_toggle_ext_idx = g_m7_ui_pending.act_toggle_ext_idx;
+        }
+        g_m7_ui_pending = PendingM7UiEdits{};
+        g_hub_sdk_ui = *hub_sdk_ui;
+        g_has_hub_sdk_ui = true;
+    } else {
+        g_m7_ui_pending = PendingM7UiEdits{};
+        g_hub_sdk_ui = HubSdkState{};
+        g_has_hub_sdk_ui = false;
+    }
+}
+
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
     if (mouse_x < 0 || mouse_x >= g_width || mouse_y < 0 || mouse_y >= g_height) {
         return kNoEntityId;
@@ -5238,6 +5543,10 @@ void gfx_shutdown(void) {
     g_net_ui = NetCoDevState{};
     g_has_net_ui = false;
     g_m6_ui_pending = PendingM6UiEdits{};
+    g_ext_infos.clear();
+    g_hub_sdk_ui = HubSdkState{};
+    g_has_hub_sdk_ui = false;
+    g_m7_ui_pending = PendingM7UiEdits{};
     g_srv_free_list.clear();
 }
 

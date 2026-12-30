@@ -1,0 +1,463 @@
+/// Blood Hub v1.0 core workspace model: project registry, JSON persistence,
+/// bundled binary/install auto-discovery, and Starter Kit scaffolding bridge.
+namespace blood_hub
+
+/// Engine semantic version string recorded in new Hub project entries and discovered installs.
+pub const HUB_ENGINE_VERSION: str = "1.0.0"
+
+priv const ASCII_SPACE: u8 = 0x20u8
+priv const ASCII_TAB: u8 = 0x09u8
+priv const ASCII_CR: u8 = 0x0Du8
+priv const ASCII_LF: u8 = 0x0Au8
+priv const ASCII_SLASH: u8 = 0x2Fu8
+priv const ASCII_BACKSLASH: u8 = 0x5Cu8
+priv const ASCII_UPPER_A: u8 = 0x41u8
+priv const ASCII_UPPER_Z: u8 = 0x5Au8
+
+/// Registered Blood Engine project tracked by Blood Hub.
+@derive(std.Json, Eq, Show)
+pub struct ProjectEntry {
+    pub name: str
+    pub path: str
+    pub kit_slug: str
+    pub engine_version: str
+    pub pinned: bool
+    pub last_opened_epoch: u64
+}
+
+/// Discovered Blood Engine installation or source workspace entry.
+@derive(Eq, Show)
+pub struct InstallEntry {
+    pub label: str
+    pub version: str
+    pub editor_path: str
+    pub runtime_path: str
+    pub docs_path: str
+    pub available: bool
+}
+
+/// Top-level Blood Hub workspace holding tracked projects, engine installs, and SDK extensions.
+pub struct HubWorkspace {
+    pub projects: Vec<ProjectEntry>
+    pub installs: Vec<InstallEntry>
+    pub registry: blood_sdk.ExtensionRegistry
+}
+
+priv fn clone_project_entry(p: view ProjectEntry) -> ProjectEntry {
+    ProjectEntry {
+        name: p.name.clone()
+        path: p.path.clone()
+        kit_slug: p.kit_slug.clone()
+        engine_version: p.engine_version.clone()
+        pinned: p.pinned
+        last_opened_epoch: p.last_opened_epoch
+    }
+}
+
+priv fn has_non_ws_byte(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b != ASCII_SPACE && b != ASCII_TAB && b != ASCII_CR && b != ASCII_LF {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..nlen {
+            if ascii_lower(haystack.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && (path.byte(end - 1u64) == ASCII_SLASH || path.byte(end - 1u64) == ASCII_BACKSLASH) {
+        end = end - 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        buf.push_byte(path.byte(i))
+    }
+    buf.into_str_lossy()
+}
+
+priv fn join_path(dir: str, rel: str) -> str {
+    if dir.len() == 0u64 || dir == "." {
+        return rel.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(dir.len() + rel.len() + 1u64)
+    buf.push_str(dir)
+    let last = dir.byte(dir.len() - 1u64)
+    if last != ASCII_SLASH && last != ASCII_BACKSLASH {
+        buf.push_byte(ASCII_SLASH)
+    }
+    buf.push_str(rel)
+    buf.into_str_lossy()
+}
+
+priv fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let last_sep = n
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == ASCII_SLASH || b == ASCII_BACKSLASH {
+            last_sep = i
+        }
+    }
+    if last_sep == n || last_sep == 0u64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(last_sep)
+    for i in 0u64..last_sep {
+        buf.push_byte(path.byte(i))
+    }
+    buf.into_str_lossy()
+}
+
+priv fn fs_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Creates a new `HubWorkspace` with empty project/install lists and the default 4-extension SDK registry.
+pub fn HubWorkspace.new() -> HubWorkspace {
+    HubWorkspace {
+        projects: Vec.with_capacity(8u64)
+        installs: Vec.with_capacity(4u64)
+        registry: blood_sdk.build_default_registry()
+    }
+}
+
+/// Probes `root_dir` for bundled Blood Engine executables, native backend libraries,
+/// and the offline HTML documentation portal, returning discovered `InstallEntry` records.
+pub fn discover_installs(root_dir: str) -> Vec<InstallEntry> needs { std.sys.Fs } {
+    let out: Vec<InstallEntry> = Vec.with_capacity(4u64)
+    if !blood_templates.validate_safe_out_dir(root_dir) {
+        out.push(InstallEntry {
+            label: "Workspace (Invalid Root)"
+            version: HUB_ENGINE_VERSION
+            editor_path: ""
+            runtime_path: ""
+            docs_path: ""
+            available: false
+        })
+        return out
+    }
+
+    let clean_root = trim_trailing_slashes(root_dir)
+    let editor_unix = join_path(clean_root, "blood-editor")
+    let editor_win = join_path(clean_root, "blood-editor.exe")
+    let runtime_unix = join_path(clean_root, "blood-runtime")
+    let runtime_win = join_path(clean_root, "blood-runtime.exe")
+    let linux_lib = join_path(clean_root, "packages/editor/vendor/lib/liblinux_backend.a")
+    let d3d12_lib = join_path(clean_root, "native/d3d12_backend.lib")
+    let docs_html = join_path(clean_root, "docs/index.html")
+
+    let has_editor_unix = fs_exists_safe(editor_unix)
+    let has_editor_win = fs_exists_safe(editor_win)
+    let has_runtime_unix = fs_exists_safe(runtime_unix)
+    let has_runtime_win = fs_exists_safe(runtime_win)
+    let has_linux_lib = fs_exists_safe(linux_lib)
+    let has_d3d12_lib = fs_exists_safe(d3d12_lib)
+    let has_docs = fs_exists_safe(docs_html)
+
+    let resolved_docs = if has_docs { docs_html.clone() } else { "" }
+
+    if has_editor_unix || has_runtime_unix {
+        out.push(InstallEntry {
+            label: "Blood Engine v1.0 (Linux Bundle)"
+            version: HUB_ENGINE_VERSION
+            editor_path: if has_editor_unix { editor_unix.clone() } else { "" }
+            runtime_path: if has_runtime_unix { runtime_unix.clone() } else { "" }
+            docs_path: resolved_docs.clone()
+            available: true
+        })
+    }
+
+    if has_editor_win || has_runtime_win {
+        out.push(InstallEntry {
+            label: "Blood Engine v1.0 (Windows Bundle)"
+            version: HUB_ENGINE_VERSION
+            editor_path: if has_editor_win { editor_win.clone() } else { "" }
+            runtime_path: if has_runtime_win { runtime_win.clone() } else { "" }
+            docs_path: resolved_docs.clone()
+            available: true
+        })
+    }
+
+    if has_linux_lib {
+        out.push(InstallEntry {
+            label: "Blood Engine v1.0 (Linux Workspace)"
+            version: HUB_ENGINE_VERSION
+            editor_path: if has_editor_unix { editor_unix.clone() } else { linux_lib.clone() }
+            runtime_path: if has_runtime_unix { runtime_unix.clone() } else { "" }
+            docs_path: resolved_docs.clone()
+            available: true
+        })
+    }
+
+    if has_d3d12_lib {
+        out.push(InstallEntry {
+            label: "Blood Engine v1.0 (Windows D3D12 Workspace)"
+            version: HUB_ENGINE_VERSION
+            editor_path: if has_editor_win { editor_win.clone() } else { d3d12_lib.clone() }
+            runtime_path: if has_runtime_win { runtime_win.clone() } else { "" }
+            docs_path: resolved_docs.clone()
+            available: true
+        })
+    }
+
+    if out.len() == 0u64 {
+        out.push(InstallEntry {
+            label: "Blood Engine v1.0 (Workspace Unbuilt)"
+            version: HUB_ENGINE_VERSION
+            editor_path: ""
+            runtime_path: ""
+            docs_path: resolved_docs
+            available: false
+        })
+    }
+
+    out
+}
+
+/// Deterministically serializes `projects` as a compact JSON array.
+pub fn serialize_projects_json(projects: [ProjectEntry]) -> str {
+    let cap = 16u64 + projects.len() * 192u64
+    let w = std.json.Writer.with_capacity(cap)
+    w.begin_array()
+    for i in 0u64..projects.len() {
+        let p = projects[i]
+        w.begin_object()
+        w.field_str("name", p.name)
+        w.field_str("path", p.path)
+        w.field_str("kit_slug", p.kit_slug)
+        w.field_str("engine_version", p.engine_version)
+        w.field_bool("pinned", p.pinned)
+        w.field_u64("last_opened_epoch", p.last_opened_epoch)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Strictly parses a JSON array of `ProjectEntry` records; returns `.None` on malformed JSON,
+/// wrong root/field types, missing required fields, or blank required string fields.
+pub fn parse_projects_json(text: str) -> Option<Vec<ProjectEntry>> {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        return .None
+    }
+    let out: Vec<ProjectEntry> = Vec.with_capacity(root.len())
+    let it = root.elems()
+    let done = false
+    while !done {
+        match it.next(root) {
+            .Some(node) => {
+                if !node.is_object() {
+                    return .None
+                }
+                let name = match node.get("name") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s
+                        .None => return .None
+                    }
+                    .None => return .None
+                }
+                let path = match node.get("path") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s
+                        .None => return .None
+                    }
+                    .None => return .None
+                }
+                let kit_slug = match node.get("kit_slug") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s
+                        .None => return .None
+                    }
+                    .None => return .None
+                }
+                let engine_version = match node.get("engine_version") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s
+                        .None => return .None
+                    }
+                    .None => return .None
+                }
+                let pinned = match node.get("pinned") {
+                    .Some(v) => match v.as_bool() {
+                        .Some(b) => b
+                        .None => return .None
+                    }
+                    .None => return .None
+                }
+                let last_opened_epoch = match node.get("last_opened_epoch") {
+                    .Some(v) => match v.as_u64() {
+                        .Some(u) => u
+                        .None => return .None
+                    }
+                    .None => return .None
+                }
+                if !has_non_ws_byte(name)
+                    || !has_non_ws_byte(path)
+                    || !has_non_ws_byte(kit_slug)
+                    || !has_non_ws_byte(engine_version)
+                {
+                    return .None
+                }
+                out.push(ProjectEntry {
+                    name
+                    path
+                    kit_slug
+                    engine_version
+                    pinned
+                    last_opened_epoch
+                })
+            }
+            .None => {
+                done = true
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Loads a `projects.json` registry file; gracefully returns an empty `Vec` if the path
+/// is unsafe, missing, unreadable, invalid UTF-8, or fails JSON validation.
+pub fn load_projects_file(path: str) -> Vec<ProjectEntry> needs { std.sys.Fs } {
+    if !blood_templates.validate_safe_out_dir(path) {
+        return Vec.new()
+    }
+    if !fs_exists_safe(path) {
+        return Vec.new()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new()
+        std.Malformed => return Vec.new()
+    }
+    match parse_projects_json(text) {
+        .Some(entries) => entries
+        .None => Vec.new()
+    }
+}
+
+/// Atomically saves `projects` as JSON to `path`, creating missing parent directories first.
+pub fn save_projects_file(
+    path: str,
+    projects: [ProjectEntry],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !blood_templates.validate_safe_out_dir(path) {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let dir = parent_dir(path)
+    if dir.len() > 0u64 && dir != "." {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let json = serialize_projects_json(projects)
+    let buf = std.bytes.Bytes.with_capacity(json.len())
+    buf.push_str(json)
+    let bytes = buf.into_vec()
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Scaffolds a Starter Kit project into `out_dir` and registers the resulting `ProjectEntry` on `hub`.
+pub fn HubWorkspace.create_project(
+    mut hub: HubWorkspace,
+    kit_id: blood_templates.StarterKitId,
+    name: str,
+    out_dir: str,
+    now_epoch: u64,
+) -> blood_templates.ScaffoldReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = blood_templates.scaffold_project(kit_id, name, out_dir)?
+    hub.projects.push(ProjectEntry {
+        name: report.project_name.clone()
+        path: report.out_dir.clone()
+        kit_slug: report.kit_slug.clone()
+        engine_version: HUB_ENGINE_VERSION
+        pinned: false
+        last_opened_epoch: now_epoch
+    })
+    report
+}
+
+/// Updates the `pinned` flag for the first project matching `name`. Returns `false` if not found.
+pub fn HubWorkspace.pin_project(mut hub: HubWorkspace, name: str, pinned: bool) -> bool {
+    for i in 0u64..hub.projects.len() {
+        if hub.projects[i].name == name {
+            hub.projects[i].pinned = pinned
+            return true
+        }
+    }
+    false
+}
+
+/// Removes the first project matching `name` while preserving entry order. Returns `false` if not found.
+pub fn HubWorkspace.remove_project(mut hub: HubWorkspace, name: str) -> bool {
+    let n = hub.projects.len()
+    let found = false
+    let kept: Vec<ProjectEntry> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if !found && hub.projects[i].name == name {
+            found = true
+        } else {
+            kept.push(clone_project_entry(hub.projects[i]))
+        }
+    }
+    if found {
+        hub.projects = kept
+    }
+    found
+}
+
+/// Filters `hub.projects` by case-insensitive ASCII substring match against `name` or `kit_slug`.
+pub fn HubWorkspace.filter_projects(hub: HubWorkspace, query: str) -> Vec<ProjectEntry> {
+    let n = hub.projects.len()
+    let out: Vec<ProjectEntry> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = hub.projects[i]
+        if contains_ignore_ascii_case(p.name, query) || contains_ignore_ascii_case(p.kit_slug, query) {
+            out.push(clone_project_entry(p))
+        }
+    }
+    out
+}

@@ -1,0 +1,1595 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Engine v1.0 — Offline Documentation Portal</title>
+<style>
+  :root {
+    --bg: #0c111b;
+    --bg-deep: #080c14;
+    --surface: #131b29;
+    --surface-2: #182234;
+    --surface-hover: #1e2a40;
+    --border: #233047;
+    --border-bright: #334666;
+    --text: #e6edf7;
+    --text-muted: #93a4be;
+    --text-dim: #6c7f9c;
+    --crimson: #e11d48;
+    --crimson-soft: rgba(225, 29, 72, 0.14);
+    --crimson-border: rgba(225, 29, 72, 0.38);
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.12);
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.12);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.12);
+    --sidebar-w: 290px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --radius: 10px;
+    --radius-sm: 6px;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.6;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(960px 420px at 78% -40px, rgba(225, 29, 72, 0.08), transparent 65%),
+      radial-gradient(760px 380px at 22% 10%, rgba(56, 189, 248, 0.05), transparent 60%),
+      var(--bg);
+    display: flex;
+  }
+
+  a {
+    color: var(--cyan);
+    text-decoration: none;
+  }
+
+  a:hover {
+    text-decoration: underline;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    background: rgba(15, 23, 38, 0.85);
+    border: 1px solid var(--border);
+    padding: 1px 6px;
+    border-radius: 4px;
+    color: #dbeafe;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: var(--sidebar-w);
+    background: rgba(11, 16, 26, 0.96);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    z-index: 40;
+    overflow: hidden;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 18px 18px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+  }
+
+  .brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #fff;
+    line-height: 1.15;
+  }
+
+  .brand-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    letter-spacing: 0.03em;
+  }
+
+  .search-wrap {
+    padding: 14px 16px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-icon {
+    position: absolute;
+    left: 10px;
+    width: 14px;
+    height: 14px;
+    color: var(--text-dim);
+    pointer-events: none;
+  }
+
+  .search-input {
+    width: 100%;
+    padding: 8px 34px 8px 32px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+
+  .search-input:focus {
+    border-color: var(--crimson);
+    box-shadow: 0 0 0 3px var(--crimson-soft);
+  }
+
+  .search-kbd {
+    position: absolute;
+    right: 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    padding: 0 5px;
+    line-height: 18px;
+    pointer-events: none;
+  }
+
+  .search-clear {
+    position: absolute;
+    right: 6px;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+    padding: 2px 5px;
+    display: none;
+  }
+
+  .search-clear:hover {
+    color: #fff;
+  }
+
+  .search-meta {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--text-dim);
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+  }
+
+  .nav-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 10px 20px;
+  }
+
+  .nav-group-label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--text-dim);
+    padding: 8px 10px 4px;
+    font-weight: 700;
+  }
+
+  .nav-link {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px;
+    margin: 2px 0;
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+    font-size: 13px;
+    font-weight: 500;
+    border-left: 2px solid transparent;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+
+  .nav-link:hover {
+    background: var(--surface);
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .nav-link.active {
+    background: var(--crimson-soft);
+    color: #fff;
+    border-left-color: var(--crimson);
+  }
+
+  .nav-link.dimmed {
+    opacity: 0.28;
+  }
+
+  .nav-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    width: 18px;
+    flex-shrink: 0;
+  }
+
+  .nav-link.active .nav-num {
+    color: var(--crimson);
+  }
+
+  .sidebar-footer {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--text-dim);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .offline-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--emerald-soft);
+    color: var(--emerald);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .offline-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--emerald);
+  }
+
+  .mobile-bar {
+    display: none;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 52px;
+    background: rgba(11, 16, 26, 0.96);
+    border-bottom: 1px solid var(--border);
+    z-index: 35;
+    padding: 0 14px;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .menu-btn {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 6px 10px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 7, 13, 0.72);
+    z-index: 38;
+  }
+
+  .main {
+    margin-left: var(--sidebar-w);
+    flex: 1;
+    min-width: 0;
+    padding: 34px 44px 80px;
+    max-width: 1180px;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, rgba(19, 27, 41, 0.96), rgba(24, 34, 52, 0.85));
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--crimson);
+    border-radius: var(--radius);
+    padding: 28px 30px;
+    margin-bottom: 28px;
+  }
+
+  .badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-bright);
+    background: var(--surface-2);
+    color: var(--text-muted);
+  }
+
+  .badge.crimson {
+    background: var(--crimson-soft);
+    border-color: var(--crimson-border);
+    color: #fda4af;
+  }
+
+  .badge.cyan {
+    background: var(--cyan-soft);
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #7dd3fc;
+  }
+
+  .badge.emerald {
+    background: var(--emerald-soft);
+    border-color: rgba(52, 211, 153, 0.35);
+    color: #6ee7b7;
+  }
+
+  .badge.amber {
+    background: var(--amber-soft);
+    border-color: rgba(251, 191, 36, 0.35);
+    color: #fde68a;
+  }
+
+  h1 {
+    margin: 0 0 10px;
+    font-size: 32px;
+    line-height: 1.18;
+    letter-spacing: -0.03em;
+    color: #fff;
+  }
+
+  .hero p {
+    margin: 0;
+    color: var(--text-muted);
+    max-width: 78ch;
+    font-size: 15px;
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 22px;
+  }
+
+  .kpi {
+    background: rgba(12, 17, 27, 0.72);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 700;
+    color: #fff;
+    line-height: 1.2;
+  }
+
+  .kpi-val.crimson { color: #fb7185; }
+  .kpi-val.cyan { color: var(--cyan); }
+  .kpi-val.emerald { color: var(--emerald); }
+
+  .kpi-lbl {
+    font-size: 11px;
+    color: var(--text-dim);
+    margin-top: 3px;
+  }
+
+  .doc-section {
+    padding-top: 14px;
+    margin-bottom: 42px;
+    scroll-margin-top: 24px;
+    border-top: 1px solid var(--border);
+  }
+
+  .doc-section.hidden {
+    display: none;
+  }
+
+  .section-kicker {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--crimson);
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+
+  h2 {
+    margin: 0 0 10px;
+    font-size: 24px;
+    letter-spacing: -0.02em;
+    color: #fff;
+  }
+
+  h3 {
+    margin: 22px 0 8px;
+    font-size: 16px;
+    color: #f1f5f9;
+    letter-spacing: -0.01em;
+  }
+
+  p {
+    margin: 0 0 12px;
+    color: #cdd8ea;
+  }
+
+  ul, ol {
+    margin: 6px 0 14px;
+    padding-left: 20px;
+    color: #cdd8ea;
+  }
+
+  li {
+    margin-bottom: 5px;
+  }
+
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin: 14px 0 18px;
+  }
+
+  .card-grid.three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .card-grid.four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    transition: border-color 0.15s;
+  }
+
+  .card:hover {
+    border-color: var(--border-bright);
+  }
+
+  .card.hidden {
+    display: none;
+  }
+
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .card-title {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: #fff;
+  }
+
+  .card p {
+    font-size: 13.5px;
+    margin-bottom: 8px;
+    color: var(--text-muted);
+  }
+
+  .card p:last-child {
+    margin-bottom: 0;
+  }
+
+  .tag-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+  }
+
+  .tag.cap {
+    color: var(--cyan);
+    border-color: rgba(56, 189, 248, 0.28);
+  }
+
+  .tag.pure {
+    color: var(--emerald);
+    border-color: rgba(52, 211, 153, 0.28);
+  }
+
+  .callout {
+    border-left: 3px solid var(--cyan);
+    background: rgba(56, 189, 248, 0.06);
+    border-top: 1px solid rgba(56, 189, 248, 0.18);
+    border-right: 1px solid rgba(56, 189, 248, 0.18);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.18);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    padding: 12px 16px;
+    margin: 14px 0 18px;
+    font-size: 13.5px;
+  }
+
+  .callout.security {
+    border-left-color: var(--crimson);
+    background: rgba(225, 29, 72, 0.07);
+    border-top-color: rgba(225, 29, 72, 0.25);
+    border-right-color: rgba(225, 29, 72, 0.25);
+    border-bottom-color: rgba(225, 29, 72, 0.25);
+  }
+
+  .callout.ok {
+    border-left-color: var(--emerald);
+    background: rgba(52, 211, 153, 0.06);
+    border-top-color: rgba(52, 211, 153, 0.22);
+    border-right-color: rgba(52, 211, 153, 0.22);
+    border-bottom-color: rgba(52, 211, 153, 0.22);
+  }
+
+  .callout strong {
+    color: #fff;
+  }
+
+  .code-block {
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    margin: 10px 0 16px;
+    overflow: hidden;
+  }
+
+  .code-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 12px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .copy-btn {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    padding: 2px 9px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+
+  .copy-btn:hover {
+    background: var(--surface-hover);
+    border-color: var(--cyan);
+  }
+
+  .copy-btn.copied {
+    background: var(--emerald-soft);
+    border-color: var(--emerald);
+    color: var(--emerald);
+  }
+
+  pre {
+    margin: 0;
+    padding: 13px 15px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.52;
+    color: #dbeafe;
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+    margin: 12px 0 18px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+
+  th {
+    text-align: left;
+    padding: 9px 12px;
+    background: var(--surface-2);
+    color: #f1f5f9;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  td {
+    padding: 8px 12px;
+    border-bottom: 1px solid rgba(35, 48, 71, 0.7);
+    color: #cdd8ea;
+    vertical-align: top;
+  }
+
+  tr:last-child td {
+    border-bottom: none;
+  }
+
+  tr.hidden {
+    display: none;
+  }
+
+  .diagram-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin: 14px 0 20px;
+    overflow-x: auto;
+  }
+
+  .empty-state {
+    display: none;
+    background: var(--surface);
+    border: 1px dashed var(--border-bright);
+    border-radius: var(--radius);
+    padding: 36px 24px;
+    text-align: center;
+    margin: 24px 0;
+  }
+
+  .empty-state h3 {
+    margin-top: 0;
+    color: #fff;
+  }
+
+  .reset-btn {
+    margin-top: 8px;
+    background: var(--crimson);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .reset-btn:hover {
+    filter: brightness(1.08);
+  }
+
+  .footer-note {
+    border-top: 1px solid var(--border);
+    padding-top: 16px;
+    margin-top: 32px;
+    font-size: 12px;
+    color: var(--text-dim);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  @media (max-width: 1120px) {
+    .kpi-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .card-grid.three {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 900px) {
+    .mobile-bar {
+      display: flex;
+    }
+    .sidebar {
+      transform: translateX(-100%);
+      transition: transform 0.2s ease;
+    }
+    .sidebar.open {
+      transform: translateX(0);
+    }
+    .backdrop.open {
+      display: block;
+    }
+    .main {
+      margin-left: 0;
+      padding: 72px 18px 60px;
+    }
+    .card-grid,
+    .card-grid.three,
+    .card-grid.four {
+      grid-template-columns: 1fr;
+    }
+    .kpi-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    h1 {
+      font-size: 26px;
+    }
+  }
+</style>
+</head>
+<body>
+
+<div class="mobile-bar">
+  <div style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;">
+    <span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#e11d48;"></span>
+    <span>Blood Engine v1.0 Docs</span>
+  </div>
+  <button type="button" class="menu-btn" id="menuToggle" aria-label="Toggle navigation">Menu</button>
+</div>
+<div class="backdrop" id="backdrop"></div>
+
+<aside class="sidebar" id="sidebar" aria-label="Documentation Navigation">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <rect width="36" height="36" rx="8" fill="#182234" stroke="#334666" stroke-width="1.2"/>
+      <path d="M18 6C18 6 9.5 16.2 9.5 22.1C9.5 26.8 13.3 30 18 30C22.7 30 26.5 26.8 26.5 22.1C26.5 16.2 18 6 18 6Z" fill="#e11d48"/>
+      <path d="M14.5 21.8C14.5 19.6 16.6 15.8 18 13.8C19.4 15.8 21.5 19.6 21.5 21.8C21.5 23.9 19.9 25.5 18 25.5C16.1 25.5 14.5 23.9 14.5 21.8Z" fill="#0c111b" fill-opacity="0.38"/>
+    </svg>
+    <div>
+      <div class="brand-title">Blood Engine</div>
+      <div class="brand-sub">v1.0.0 &middot; Blood v0.0.26</div>
+    </div>
+  </div>
+
+  <div class="search-wrap">
+    <div class="search-box">
+      <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="9" cy="9" r="6"/>
+        <line x1="13.5" y1="13.5" x2="18" y2="18"/>
+      </svg>
+      <input type="text" id="searchInput" class="search-input" placeholder="Search packages, flags, ABI..." aria-label="Search documentation" autocomplete="off">
+      <span class="search-kbd" id="searchKbd">/</span>
+      <button type="button" id="searchClear" class="search-clear" aria-label="Clear search">&times;</button>
+    </div>
+    <div class="search-meta">
+      <span id="searchCount">8 / 8 sections</span>
+      <span>Press / to focus</span>
+    </div>
+  </div>
+
+  <nav class="nav-scroll" id="navList">
+    <div class="nav-group-label">Documentation</div>
+    <a class="nav-link active" href="#overview" data-section="overview"><span class="nav-num">01</span><span>Overview &amp; Architecture</span></a>
+    <a class="nav-link" href="#quickstart" data-section="quickstart"><span class="nav-num">02</span><span>Quick Start &amp; Win11 DX12</span></a>
+    <a class="nav-link" href="#core" data-section="core"><span class="nav-num">03</span><span>Core Foundation</span></a>
+    <a class="nav-link" href="#gameplay" data-section="gameplay"><span class="nav-num">04</span><span>Gameplay Systems</span></a>
+    <a class="nav-link" href="#packaging" data-section="packaging"><span class="nav-num">05</span><span>Packaging, Profiling &amp; Export</span></a>
+    <a class="nav-link" href="#multiplayer" data-section="multiplayer"><span class="nav-num">06</span><span>Multiplayer &amp; Co-Dev</span></a>
+    <a class="nav-link" href="#ecosystem" data-section="ecosystem"><span class="nav-num">07</span><span>Hub, Starter Kits &amp; SDK</span></a>
+    <a class="nav-link" href="#cli" data-section="cli"><span class="nav-num">08</span><span>CLI, Audit &amp; Regression</span></a>
+  </nav>
+
+  <div class="sidebar-footer">
+    <span>Milestones 0&ndash;7</span>
+    <span class="offline-pill"><span class="offline-dot"></span>100% Offline</span>
+  </div>
+</aside>
+
+<main class="main" id="mainContent">
+  <header class="hero">
+    <div class="badge-row">
+      <span class="badge crimson">Blood Engine v1.0</span>
+      <span class="badge cyan">Toolchain: Blood v0.0.26</span>
+      <span class="badge emerald">25 Pure-Blood Packages</span>
+      <span class="badge">Win11 DX12 + Linux Verification</span>
+      <span class="badge amber">Zero Unaudited Crypto</span>
+    </div>
+    <h1>Blood Engine v1.0 Documentation</h1>
+    <p>
+      Offline reference portal for Blood Engine &mdash; a unified 3D + 2D game engine, dockable studio, launcher, and standalone runtime written in pure Blood (<code>v0.0.26</code>) behind a single-source C/HLSL ABI feeding thin native Direct3D 12 and Linux verification backends.
+    </p>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-val crimson">25</div><div class="kpi-lbl">Pure-Blood Packages</div></div>
+      <div class="kpi"><div class="kpi-val cyan">17</div><div class="kpi-lbl">Verified .Blood Deps</div></div>
+      <div class="kpi"><div class="kpi-val">24 / 9 / 21</div><div class="kpi-lbl">C / HLSL / extern "C"</div></div>
+      <div class="kpi"><div class="kpi-val emerald">3</div><div class="kpi-lbl">Release Binaries</div></div>
+      <div class="kpi"><div class="kpi-val">4</div><div class="kpi-lbl">Genre Starter Kits</div></div>
+      <div class="kpi"><div class="kpi-val emerald">0</div><div class="kpi-lbl">Unaudited Crypto Imports</div></div>
+    </div>
+  </header>
+
+  <div class="empty-state" id="emptyState">
+    <h3>No matching documentation sections</h3>
+    <p style="color:var(--text-muted);margin-bottom:8px;">Try searching for a package name (<code>blood_physics</code>, <code>blood_net_sec</code>), CLI flag (<code>--net-qa</code>), or keyword (<code>DX12</code>, <code>CRDT</code>, <code>bpak</code>).</p>
+    <button type="button" class="reset-btn" id="resetSearchBtn">Clear Search</button>
+  </div>
+
+  <!-- SECTION 1: OVERVIEW & ARCHITECTURE -->
+  <section class="doc-section" id="overview" data-title="Overview & Architecture">
+    <div class="section-kicker">Section 01</div>
+    <h2>Overview &amp; Architecture</h2>
+    <p>
+      Blood Engine keeps every simulation, rendering-graph, asset, audio DSP, physics, scripting, AI, packaging, networking, Co-Dev, and editor subsystem in pure <strong>Blood v0.0.26</strong>. Thin C++17 native backends contain zero game logic and consume a single generated header pair emitted by <code>blood_abi_gen</code> from <code>packages/abi/types.blood</code>.
+    </p>
+
+    <div class="diagram-box" aria-label="Blood Engine Architecture Layer Diagram">
+      <svg viewBox="0 0 920 300" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Layered engine architecture from binaries to native backends">
+        <rect x="0" y="0" width="920" height="300" rx="8" fill="#0d1422"/>
+        <!-- Layer 1: Binaries & Ecosystem -->
+        <rect x="20" y="18" width="880" height="54" rx="7" fill="#182234" stroke="#e11d48" stroke-opacity="0.55" stroke-width="1.2"/>
+        <text x="36" y="36" fill="#fb7185" font-size="10" font-family="monospace" font-weight="700">APPLICATIONS &amp; ECOSYSTEM (M7)</text>
+        <rect x="36" y="42" width="155" height="22" rx="4" fill="#0c111b" stroke="#334666"/>
+        <text x="113" y="57" fill="#f8fafc" font-size="11" font-family="monospace" text-anchor="middle">blood-hub.exe</text>
+        <rect x="201" y="42" width="175" height="22" rx="4" fill="#0c111b" stroke="#e11d48"/>
+        <text x="288" y="57" fill="#f8fafc" font-size="11" font-family="monospace" text-anchor="middle">blood-editor.exe</text>
+        <rect x="386" y="42" width="165" height="22" rx="4" fill="#0c111b" stroke="#334666"/>
+        <text x="468" y="57" fill="#f8fafc" font-size="11" font-family="monospace" text-anchor="middle">blood-runtime.exe</text>
+        <rect x="561" y="42" width="160" height="22" rx="4" fill="#0c111b" stroke="#334666"/>
+        <text x="641" y="57" fill="#cbd5e1" font-size="11" font-family="monospace" text-anchor="middle">blood_templates (4)</text>
+        <rect x="731" y="42" width="152" height="22" rx="4" fill="#0c111b" stroke="#334666"/>
+        <text x="807" y="57" fill="#cbd5e1" font-size="11" font-family="monospace" text-anchor="middle">blood_sdk (.bext)</text>
+
+        <!-- Layer 2: Gameplay, Packaging & Multiplayer -->
+        <rect x="20" y="84" width="880" height="58" rx="7" fill="#131b29" stroke="#334666"/>
+        <text x="36" y="102" fill="#38bdf8" font-size="10" font-family="monospace" font-weight="700">GAMEPLAY, PACKAGING &amp; MULTIPLAYER (M3&ndash;M6)</text>
+        <text x="36" y="124" fill="#dbeafe" font-size="11" font-family="monospace">blood_physics &middot; blood_audio &middot; blood_script &middot; blood_plugin_sample &middot; blood_world &middot; blood_ai &middot; blood_ui_game</text>
+        <text x="36" y="137" fill="#93a4be" font-size="10.5" font-family="monospace">blood_pak (.bpak) &middot; blood_profiler &middot; blood_export &middot; blood_net_sec (RFC) &middot; blood_net (BNET) &middot; blood_codev (LWW CRDT)</text>
+
+        <!-- Layer 3: Core Foundation -->
+        <rect x="20" y="154" width="880" height="46" rx="7" fill="#131b29" stroke="#334666"/>
+        <text x="36" y="172" fill="#34d399" font-size="10" font-family="monospace" font-weight="700">CORE FOUNDATION (M0&ndash;M2)</text>
+        <text x="36" y="191" fill="#dbeafe" font-size="11" font-family="monospace">blood_ecs (SoA+SIMD) &middot; blood_assets (GUID/OBJ/GLB) &middot; blood_scene (.bscene.json) &middot; blood_render (Forward+/Deferred/2D) &middot; blood_anim</text>
+
+        <!-- Layer 4: ABI Bridge -->
+        <rect x="20" y="212" width="880" height="32" rx="6" fill="#1a1220" stroke="#e11d48" stroke-opacity="0.7"/>
+        <text x="460" y="232" fill="#fda4af" font-size="11" font-family="monospace" font-weight="700" text-anchor="middle">SINGLE-SOURCE ABI: blood_abi &rarr; blood_abi_gen &rarr; native/blood_engine_abi.h (24 C / 21 extern "C") + native/shaders_abi.hlsli (9 HLSL)</text>
+
+        <!-- Layer 5: Native Backends -->
+        <rect x="20" y="256" width="430" height="32" rx="6" fill="#131b29" stroke="#38bdf8" stroke-opacity="0.65"/>
+        <text x="235" y="276" fill="#7dd3fc" font-size="11" font-family="monospace" text-anchor="middle">Windows 11 Production: DX12 + DXGI 1.6 + Dear ImGui Docking</text>
+        <rect x="470" y="256" width="430" height="32" rx="6" fill="#131b29" stroke="#34d399" stroke-opacity="0.65"/>
+        <text x="685" y="276" fill="#6ee7b7" font-size="11" font-family="monospace" text-anchor="middle">Linux Verification: C++17 Z-Buffer Rasterizer + PNG Capture</text>
+      </svg>
+    </div>
+
+    <div class="callout security">
+      <strong>Security Boundary &mdash; Zero Unaudited Blood Crypto:</strong> Per Blood <code>v0.0.26</code> policy, unaudited pre-alpha Blood cryptography/TLS (<code>std.crypto</code>, BLAKE3 in <code>std.hash</code>, <code>pkg/tls</code>, <code>pkg/jwt</code>, and <code>SipKey</code>) is strictly banned across all engine packages. All WAN hashing, authentication, encryption, replay protection, and STUN framing live in capability-free <code>blood_net_sec</code> and are validated against official FIPS 180-4, RFC 4231, RFC 8439, and RFC 5389/5769 test vectors.
+    </div>
+
+    <h3>Verified <code>.Blood</code> Dependencies (17 Locked Entries)</h3>
+    <p>
+      All external dependencies in workspace root <code>package.lock</code> are pinned to official <code>anomalyco/blood</code> tag <code>v0.0.26</code> (commit <code>5e39bf1df33b</code>) with verified hashes:
+      <code>abi</code>, <code>audio</code>, <code>audio.sfx</code>, <code>color</code>, <code>flac</code>, <code>gpu</code>, <code>graph</code>, <code>image</code>, <code>lua</code>, <code>lz4</code>, <code>materials</code>, <code>math</code>, <code>motion</code>, <code>noise</code>, <code>shader</code>, <code>timeline</code>, and test-only <code>verify</code>.
+    </p>
+
+    <h3>Complete 25-Package Workspace Index</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Package</th><th>Path</th><th>Milestone</th><th>Caps</th><th>Role</th></tr>
+        </thead>
+        <tbody>
+          <tr class="filter-row"><td><code>blood_abi</code></td><td><code>packages/abi</code></td><td>M0&ndash;M7</td><td><code>[]</code></td><td>24 <code>@repr(C)</code> C structs, 9 HLSL GPU structs, 21 <code>extern "C"</code> prototypes, UTF-8 byte packers.</td></tr>
+          <tr class="filter-row"><td><code>blood_abi_gen</code></td><td><code>packages/abi_gen</code></td><td>M0</td><td><code>.Fs .Stdio</code></td><td>Header generator emitting <code>native/blood_engine_abi.h</code> and <code>native/shaders_abi.hlsli</code>.</td></tr>
+          <tr class="filter-row"><td><code>blood_ecs</code></td><td><code>packages/ecs</code></td><td>M1</td><td><code>[]</code></td><td>Generational <code>EntityId</code>, O(1) sparse-set <code>@derive(std.SoA)</code> tables, SIMD kinematics, DAG schedule.</td></tr>
+          <tr class="filter-row"><td><code>blood_assets</code></td><td><code>packages/assets</code></td><td>M1</td><td><code>.Fs</code></td><td>FNV-1a-128 GUID <code>.meta.json</code> server, procedural meshes, OBJ &amp; GLB v2 loaders, hot-reload.</td></tr>
+          <tr class="filter-row"><td><code>blood_scene</code></td><td><code>packages/scene</code></td><td>M1</td><td><code>.Fs</code></td><td>Scene tree, <code>SignalBus</code>, prefabs, 64-step Undo/Redo, PIE snapshots, <code>.bscene.json</code>.</td></tr>
+          <tr class="filter-row"><td><code>blood_render</code></td><td><code>packages/render</code></td><td>M2</td><td><code>[]</code></td><td>Forward+/Deferred render graph, <code>16&times;9&times;24</code> cluster grid, CSM, OpenPBR graph, 2D pipeline.</td></tr>
+          <tr class="filter-row"><td><code>blood_anim</code></td><td><code>packages/anim</code></td><td>M2</td><td><code>[]</code></td><td>12-joint biped skeleton, blend trees, 2-bone &amp; FABRIK IK, retargeting, ASCII FBX 7.x, Sequencer.</td></tr>
+          <tr class="filter-row"><td><code>blood_physics</code></td><td><code>packages/physics</code></td><td>M3</td><td><code>[]</code></td><td>SoA+SIMD 3D/2D rigid bodies, AVL BVH, SAT + GJK/EPA, heightfields, warm-started PGS solver.</td></tr>
+          <tr class="filter-row"><td><code>blood_audio</code></td><td><code>packages/audio</code></td><td>M3</td><td><code>[]</code></td><td>4-bus 32-voice DSP mixer, EQ/LPF/FDN reverb/compressor, WAV/FLAC, spatial audio, LUFS QA.</td></tr>
+          <tr class="filter-row"><td><code>blood_script</code></td><td><code>packages/script</code></td><td>M3</td><td><code>[]</code></td><td>Blueprints register bytecode VM, sandboxed Lua 5.1 host, hot-reloadable plugin ABI verifier.</td></tr>
+          <tr class="filter-row"><td><code>blood_plugin_sample</code></td><td><code>packages/plugin_sample</code></td><td>M3</td><td><code>[]</code></td><td>Hot-reloadable native <code>cdylib</code>/<code>dylib</code> gameplay plugin (<code>blood.hot_state_abi.v3</code>).</td></tr>
+          <tr class="filter-row"><td><code>blood_world</code></td><td><code>packages/world</code></td><td>M4</td><td><code>.Fs</code></td><td>Heightmap erosion, Surface Nets voxels, spline roads, foliage, World Partition, SIMD particles.</td></tr>
+          <tr class="filter-row"><td><code>blood_ai</code></td><td><code>packages/ai</code></td><td>M4</td><td><code>[]</code></td><td>NavMesh A* + funnel smoothing, RVO crowd avoidance, Behavior Tree, formally proved 8-state FSM.</td></tr>
+          <tr class="filter-row"><td><code>blood_ui_game</code></td><td><code>packages/ui_game</code></td><td>M4</td><td><code>[]</code></td><td>Anchor/flex retained HUD (<code>.bui.json</code>), 95-glyph ASCII font atlas, rebindable <code>InputMap</code>.</td></tr>
+          <tr class="filter-row"><td><code>blood_pak</code></td><td><code>packages/pak</code></td><td>M5</td><td><code>.Fs</code></td><td><code>.bpak</code> compressed VFS (LZ4/Zstd/Store, IEEE CRC32, linear <code>std.ReadMap</code> <code>mmap_ro</code>).</td></tr>
+          <tr class="filter-row"><td><code>blood_profiler</code></td><td><code>packages/profiler</code></td><td>M5</td><td><code>[]</code></td><td>120-frame zero-alloc CPU + GPU + heap flamegraph ring with Chrome Trace JSON export.</td></tr>
+          <tr class="filter-row"><td><code>blood_export</code></td><td><code>packages/export</code></td><td>M5</td><td><code>.Fs</code></td><td>4-target exporter: Win11 x64 DX12, Linux x64, macOS arm64, Wasm32 WebGPU.</td></tr>
+          <tr class="filter-row"><td><code>blood_runtime</code></td><td><code>packages/runtime</code></td><td>M5</td><td><code>.Fs .Env .Stdio .Clock</code></td><td>Standalone <code>.bpak</code> runner (<code>mmap_ro</code>) plus pure <code>wasm32</code> WebGPU core entrypoint.</td></tr>
+          <tr class="filter-row"><td><code>blood_net_sec</code></td><td><code>packages/net_sec</code></td><td>M6</td><td><code>[]</code></td><td>Pure-Blood SHA-256, HMAC-SHA256, ChaCha20 EtM, <code>AuthToken</code>, <code>ReplayWindow</code>, STUN codec.</td></tr>
+          <tr class="filter-row"><td><code>blood_net</code></td><td><code>packages/net</code></td><td>M6</td><td><code>.Net .Clock</code></td><td><code>BNET</code> framing, Karn RTT, <code>std.sim.NetEnv</code>, STUN/Relay, delta replication, prediction, lag comp.</td></tr>
+          <tr class="filter-row"><td><code>blood_codev</code></td><td><code>packages/codev</code></td><td>M6</td><td><code>[]</code></td><td>Model-checked Lamport LWW CRDT, <code>SoftLockTable</code>, frustums/pins/chat, Multi-Client PIE.</td></tr>
+          <tr class="filter-row"><td><code>blood_editor</code></td><td><code>packages/editor</code></td><td>M0&ndash;M7</td><td><code>.Clock .Env .Fs .Net .Stdio</code></td><td>Dockable Blood Studio editor integrating all engine layers, overlays, and QA probes.</td></tr>
+          <tr class="filter-row"><td><code>blood_sdk</code></td><td><code>packages/sdk</code></td><td>M7</td><td><code>[]</code></td><td><code>.bext.json</code> manifests, semver checks, 4 built-in extensions, <code>.hex</code>/<code>.gpl</code> palette importer.</td></tr>
+          <tr class="filter-row"><td><code>blood_templates</code></td><td><code>packages/templates</code></td><td>M7</td><td><code>.Fs</code></td><td>4 playable Starter Kits: FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG.</td></tr>
+          <tr class="filter-row"><td><code>blood_hub</code></td><td><code>packages/hub</code></td><td>M7</td><td><code>.Fs .Env .Stdio .Clock</code></td><td>Standalone launcher (Projects, Starter Kits, Installs, binary discovery, CLI scaffolding).</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 2: QUICK START & WINDOWS 11 BUILD -->
+  <section class="doc-section" id="quickstart" data-title="Quick Start & Windows 11 Native DX12 Build">
+    <div class="section-kicker">Section 02</div>
+    <h2>Quick Start &amp; Windows 11 Native DX12 Build</h2>
+    <p>
+      Blood Engine targets native <strong>Windows 11 x64 Direct3D 12 + Dear ImGui (docking)</strong> for production rendering and ships a paired C++17 software rasterizer on Linux for headless CI verification, visual regression, and cross-target LLVM IR emission.
+    </p>
+
+    <h3>Prerequisites</h3>
+    <ul>
+      <li><strong>Blood v0.0.26</strong> compiler on <code>PATH</code> (<code>blood --version</code> reports <code>0.0.26</code>).</li>
+      <li><strong>Windows 11 native builds</strong>: Visual Studio <strong>x64 Native Tools Command Prompt</strong> (MSVC <code>cl.exe</code>, <code>lib.exe</code>, Windows 10/11 SDK, <code>lld-link.exe</code>) and Dear ImGui <code>docking</code> branch cloned at <code>native\imgui</code>.</li>
+      <li><strong>Linux verification</strong>: <code>clang</code> / <code>clang++</code> 16+ and Python 3 (for PNG checks in audit/regression scripts).</li>
+      <li><strong>Git line endings</strong>: <code>.gitattributes</code> enforces LF by default and CRLF for <code>*.ps1</code> and <code>*.bat</code>. Configure <code>git config core.autocrlf false &amp;&amp; git config core.eol lf</code>.</li>
+    </ul>
+
+    <h3>Windows 11 Full v1.0 Bundle Build &amp; Portable ZIP</h3>
+    <p>From a <strong>Visual Studio x64 Native Tools Command Prompt</strong> at the repository root:</p>
+    <div class="code-block">
+      <div class="code-bar"><span>PowerShell &mdash; Windows 11 DX12 Release Build</span><button type="button" class="copy-btn">Copy</button></div>
+<pre>git clone -b docking https://github.com/ocornut/imgui.git native\imgui
+.\build_windows.ps1
+.\build_windows.ps1 -PackageZip
+.\build_windows.ps1 -PackageZip -OutDir dist</pre>
+    </div>
+
+    <p><code>build_windows.ps1</code> executes 7 fail-fast steps (<code>$ErrorActionPreference = 'Stop'</code> + <code>$LASTEXITCODE</code> checks on every native call):</p>
+    <ol>
+      <li><code>blood run blood_abi_gen.main</code> &mdash; regenerates <code>native\blood_engine_abi.h</code> and <code>native\shaders_abi.hlsli</code>.</li>
+      <li><code>native\build_native.ps1</code> &mdash; compiles <code>d3d12_backend.cpp</code> + Dear ImGui docking sources into <code>d3d12_backend.lib</code> and copies it to <code>packages\editor\vendor\lib\</code>.</li>
+      <li><code>blood build blood_editor.main --release -o blood-editor.exe</code></li>
+      <li><code>blood build blood_hub.main --release -o blood-hub.exe</code></li>
+      <li><code>blood build blood_runtime.main --release -o blood-runtime.exe</code></li>
+      <li><code>blood build blood_plugin_sample --emit cdylib --state-type blood_plugin_sample.PluginState -o blood_plugin_sample.dll</code></li>
+      <li>Stages portable folder <code>&lt;OutDir&gt;\blood-engine-win64-v1.0.0\</code> containing all 3 <code>.exe</code> binaries, <code>blood_plugin_sample.dll</code> + <code>blood_plugin_sample.dll.state-abi.json</code>, <code>docs\index.html</code>, <code>README.md</code>, and <code>ROADMAP.md</code>. With <code>-PackageZip</code>, archives to <code>&lt;OutDir&gt;\blood-engine-win64-v1.0.0.zip</code> via <code>Compress-Archive -Force</code>.</li>
+    </ol>
+
+    <h3>Linux Verification Workflow</h3>
+    <p>Blood does not cross-link MinGW <code>.exe</code> files from Linux; instead, Linux executes full static checking, seeded tests, zero-alloc proofs, ABI/C++ compilation, headless PNG regression, and 3-target LLVM IR emission:</p>
+    <div class="code-block">
+      <div class="code-bar"><span>bash &mdash; Linux Verification</span><button type="button" class="copy-btn">Copy</button></div>
+<pre>export PATH="$HOME/.local/blood:$PATH"
+blood check --all-errors
+blood lint
+blood test --seeds 256 --engine vm --skip-tag native
+blood test --seeds 256 --release --skip-tag vm
+./scripts/audit.sh
+./scripts/visual_regression.sh</pre>
+    </div>
+
+    <h3>Launching the Binaries</h3>
+    <div class="code-block">
+      <div class="code-bar"><span>PowerShell / bash &mdash; Runtime Entrypoints</span><button type="button" class="copy-btn">Copy</button></div>
+<pre>blood-hub.exe --discover
+blood-editor.exe --mode world --render-path deferred --shading lit --quick-guide
+blood-runtime.exe --pak dist\linux\game.bpak --frames 120</pre>
+    </div>
+  </section>
+
+  <!-- SECTION 3: CORE FOUNDATION -->
+  <section class="doc-section" id="core" data-title="Core Foundation">
+    <div class="section-kicker">Section 03</div>
+    <h2>Core Foundation</h2>
+    <p>
+      The foundational packages (Milestones 0&ndash;2) establish the cross-language ABI boundary, data-oriented ECS, GUID asset pipeline, scene tree with undo/redo and PIE snapshots, Forward+/Deferred PBR render graph, 2D renderer, and skeletal animation with IK and Sequencer.
+    </p>
+
+    <div class="card-grid">
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_abi &amp; blood_abi_gen</span><span class="badge cyan">M0&ndash;M7</span></div>
+        <p>Single-source <code>@repr(C) @derive(Copy, abi.C, abi.Hlsl)</code> definitions generating <code>native/blood_engine_abi.h</code> and <code>native/shaders_abi.hlsli</code>. Totals: <strong>24 C structs</strong>, <strong>9 HLSL GPU structs</strong>, and <strong>21 <code>extern "C"</code> prototypes</strong>, verified with <code>static_assert</code> parity in both C++ backends.</p>
+        <p>Includes CPU-only M7 structs <code>ExtensionInfo</code> (64 B, align 4) and <code>HubSdkState</code> (128 B, align 4) plus UTF-8 boundary-safe NUL-terminated packers <code>pack_bytes_24/28/32/48</code>.</p>
+        <div class="tag-row"><span class="tag pure">abi: caps=[]</span><span class="tag cap">abi_gen: .Fs .Stdio</span><span class="tag">pkg/abi</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_ecs</span><span class="badge">M1</span></div>
+        <p>Generational <code>EntityId</code> / <code>EntityAllocator</code> with O(1) sparse-set tables derived via <code>@derive(std.SoA)</code>: <code>TransformLocal</code>, <code>TransformWorld</code>, <code>MeshComp</code>, <code>LightComp</code>, <code>CameraComp</code>, <code>VelocityComp</code>, and <code>HierarchyNode</code>.</p>
+        <p>Drives <code>std.simd.f32x4</code> kinematics, hierarchy propagation, and a <code>pkg/graph</code> DAG parallel <code>Schedule</code> with <code>@budget(max_heap_allocs: 0)</code> hot-loop proofs.</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/math</span><span class="tag">pkg/graph</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_assets</span><span class="badge">M1</span></div>
+        <p>FNV-1a-128 <code>AssetGuid</code> and <code>.meta.json</code> tracking inside <code>AssetServer</code>. Provides 7 procedural mesh generators, pure-Blood OBJ and glTF 2.0/GLB v2 loaders, <code>pkg/image</code> texture decoding (<code>TextureData</code>), and content-hash hot-reload change detection (<code>AssetChange</code>).</p>
+        <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">pkg/math</span><span class="tag">pkg/image</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_scene</span><span class="badge">M1</span></div>
+        <p><code>SceneDoc</code> hierarchy tree with typed <code>SignalBus</code> events, <code>PrefabDoc</code> / <code>PrefabOverride</code> instantiation, 64-step Undo/Redo <code>CommandHistory</code>, tombstone-free Play-in-Editor <code>SceneSnapshot</code>, <code>FixedTimestep</code> accumulator, and versioned <code>.bscene.json</code> serialization verified under <code>MemFs</code>.</p>
+        <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">blood_ecs</span><span class="tag">blood_assets</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_render</span><span class="badge">M2</span></div>
+        <p>Forward+ and Deferred PBR <code>RenderGraph</code> (aliasing plan, <code>FrameGpuTracker</code> over <code>pkg/gpu</code>), zero-alloc <code>16&times;9&times;24</code> <code>ClusterGrid</code>, 3-cascade texel-snapped CSM + <code>HemisphereAmbient</code>, <code>PostProcessVolume</code> + <code>VirtualCameraRig</code>.</p>
+        <p>Ships 20 OpenPBR presets (<code>pkg/materials</code>), <code>MaterialGraph</code> &rarr; HLSL/WGSL emitter with live <code>pkg/shader</code> CPU evaluation, procedural textures, and the unified 2D pipeline (<code>Camera2D</code>, <code>Sprite2D</code>, 4-bit NESW <code>Tilemap2D</code>, <code>Light2D</code>).</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/gpu</span><span class="tag">pkg/materials</span><span class="tag">pkg/shader</span><span class="tag">pkg/color</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_anim</span><span class="badge">M2</span></div>
+        <p>12-joint biped <code>Skeleton</code>, skeletal clips (<code>idle_breathe</code>, <code>hero_wave</code>), 1D/2D <code>BlendTree</code> and <code>AnimStateMachine</code>, analytic <code>f64</code> 2-bone IK + iterative FABRIK IK, Mixamo/Unreal/Unity/Biped <code>RetargetMap</code>, pure-Blood ASCII FBX 7.x loader, and <code>pkg/motion</code> + <code>pkg/timeline</code> <code>SequencePlayer</code>.</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/math</span><span class="tag">pkg/motion</span><span class="tag">pkg/timeline</span></div>
+      </article>
+    </div>
+
+    <div class="callout ok">
+      <strong>DX12 Non-Stalling Frame Architecture:</strong> The Windows 11 backend uses a 3-frame ring with per-slot fences, <code>WM_SIZE</code> swapchain resizing, a 4096-slot free-list bindless SRV heap, reverse-Z Cook-Torrance GGX PBR, 2-pass Deferred G-Buffer MRT, <code>R32_UINT</code> entity picking (<code>PICK_OK</code>), and a 3-stop Forward+ daytime sky shader.
+    </div>
+  </section>
+
+  <!-- SECTION 4: GAMEPLAY SYSTEMS -->
+  <section class="doc-section" id="gameplay" data-title="Gameplay Systems">
+    <div class="section-kicker">Section 04</div>
+    <h2>Gameplay Systems</h2>
+    <p>
+      Milestones 3 and 4 deliver deterministic zero-allocation simulation packages for physics, studio audio DSP, dual scripting with hot-reloadable native plugins, open-world terrain/FX, formally model-checked AI, and retained game UI with rebindable input.
+    </p>
+
+    <div class="card-grid">
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_physics</span><span class="badge">M3</span></div>
+        <p><code>@derive(std.SoA)</code> + <code>std.simd.f32x4</code> rigid-body engines (<code>PhysicsWorld3D</code>, <code>PhysicsWorld2D</code>). Includes AVL dynamic <code>BvhTree</code> broadphase, analytic + SAT + GJK/EPA narrowphase, <code>HeightfieldData</code> terrain collisions, warm-started PGS constraint solver, and ray/sphere/AABB queries.</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">SoA+SIMD</span><span class="tag">0-alloc proved</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_audio</span><span class="badge">M3</span></div>
+        <p>4-bus studio mixer (<code>Master</code>, <code>SFX</code>, <code>Music</code>, <code>UI</code>) with 32-voice pool (<code>VoiceSlot</code>) and <code>BusDspRack</code>: 3-band SVF EQ, SVF/Ladder LPF, <code>HouseholderFdnReverb</code>, <code>GlueCompressor</code>, and 4 DSP presets.</p>
+        <p>Supports 3D/2D spatial attenuation, 5 <code>audio.sfx</code> procedural generators, WAV + lossless <code>pkg/flac</code> codecs, WASAPI/Linux capture ring, and BS.1770-4 LUFS / true-peak QA (<code>AUDIO_QA_OK</code>).</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/audio</span><span class="tag">pkg/flac</span><span class="tag">LUFS QA</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_script &amp; blood_plugin_sample</span><span class="badge">M3</span></div>
+        <p>Dual scripting stack: (1) <strong>Blueprints VM</strong> &mdash; AST + register bytecode VM (<code>BpVm</code>) bounded by <code>@budget(max_heap_allocs: 0)</code> and <code>@budget(max_steps: 500_000)</code>; (2) <strong>Lua 5.1</strong> sandboxed host (<code>pkg/lua</code>, deterministic seed, no unaudited crypto).</p>
+        <p><strong>Native Hot-Reload Plugins</strong> compile via <code>--emit cdylib|dylib --state-type blood_plugin_sample.PluginState</code> enforcing <code>blood.hot_state_abi.v3</code> hash matching and 32-byte <code>"BPLG"</code> CRC32 state snapshots across reloads.</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/lua</span><span class="tag">cdylib/dylib</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_world</span><span class="badge">M4</span></div>
+        <p><code>49&times;49</code> heightmap + 4-layer biome splatmap (<code>pkg/noise</code>), deterministic hydraulic &amp; thermal erosion, 5 sculpt brushes (Raise, Lower, Smooth, Flatten, Splat) with 32-step <code>TerrainHistory</code>.</p>
+        <p>Adds Surface Nets 3D SDF <code>VoxelVolume</code> &amp; CSG carving, Catmull-Rom <code>SplineRoad</code>, <code>@derive(std.SoA)</code> wind-sway <code>FoliageInstance</code>, <code>std.tasks</code> async <code>WorldPartition</code> streaming, and <code>std.simd.f32x4</code> Blood FX <code>ParticleSystem</code>.</p>
+        <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">pkg/noise</span><span class="tag">Tasks.Deterministic</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_ai</span><span class="badge emerald">Formally Proved</span></div>
+        <p>Heightfield <code>NavMesh</code> baker running <code>pkg/graph</code> <code>CsrDiGraph.astar_u64</code> plus 2D LOS string-pulling funnel smoothing, <code>@derive(std.SoA)</code> pairwise RVO <code>CrowdSim</code> avoidance, and zero-alloc <code>BehaviorTree</code>/<code>BtRunner</code>.</p>
+        <p>8-state AI FSM (<code>AiFsmState</code>) formally model-checked &amp; liveness-proved via <code>pkg/verify</code> (<strong>8 states, 26 edges, 0 deadlocks, fair=0</strong>).</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/graph</span><span class="tag">pkg/verify</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_ui_game</span><span class="badge">M4</span></div>
+        <p>Anchor/flex retained Game UI (<code>UiDocument</code> / <code>.bui.json</code>) resolving to GPU quads (<code>UiQuad2D</code>), paired with a pure-Blood 95-glyph <code>5&times;7</code> ASCII bitmap font atlas (<code>128&times;64</code>) and rebindable <code>InputMap</code> with JSON round-trip and binding conflict detection.</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">.bui.json</span><span class="tag">InputMap</span></div>
+      </article>
+    </div>
+  </section>
+
+  <!-- SECTION 5: PACKAGING, PROFILING & EXPORT -->
+  <section class="doc-section" id="packaging" data-title="Packaging, Profiling & Export">
+    <div class="section-kicker">Section 05</div>
+    <h2>Packaging, Profiling &amp; Export</h2>
+    <p>
+      Milestone 5 equips Blood Engine for shipping: deterministic compressed asset archives, zero-alloc frame telemetry exported to Chrome Trace JSON, a 4-target packager, and a standalone game runtime with WebAssembly/WebGPU support.
+    </p>
+
+    <div class="card-grid">
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_pak (.bpak VFS)</span><span class="badge">M5</span></div>
+        <p>Deterministic virtual asset bundle format (<code>BPAK\0</code> magic) supporting <code>pkg/lz4</code>, <code>std.compress.zstd</code>, and Store fallback with IEEE CRC32 validation on both TOC and compressed payloads.</p>
+        <p>Runtime mounting uses linear <code>std.ReadMap</code> handles for zero-copy read-only memory mapping (<code>mmap_ro</code>) behind a unified <code>PakVfs</code> overlay.</p>
+        <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">pkg/lz4</span><span class="tag">zstd</span><span class="tag">mmap_ro</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_profiler</span><span class="badge">M5</span></div>
+        <p>Zero-allocation 120-frame ring buffer (<code>FrameProfiler</code>) combining CPU phase timings, DX12 <code>ID3D12QueryHeap</code> GPU timestamps, and live <code>std.perf</code> heap allocation/byte/copy counters.</p>
+        <p>Renders live flamegraph bars inside Studio and exports standards-compatible Chrome Trace JSON (<code>trace_json.blood</code>) inspectable in Perfetto or Chromium DevTools.</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">120F Ring</span><span class="tag">Chrome Trace</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_export (4 Targets)</span><span class="badge">M5</span></div>
+        <p>Packages scenes, UI layouts, manifests, and <code>game.bpak</code> for four target platforms (<code>ExportTarget</code>) with properly escaped launcher artifacts:</p>
+        <p><strong>Windows 11 x64 DX12</strong>, <strong>Linux x64</strong>, <strong>macOS arm64</strong> (<code>Info.plist</code> + launcher), and <strong>Wasm32 WebGPU</strong> (<code>webgpu_shell.blood</code> HTML/JS harness).</p>
+        <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">4 Targets</span><span class="tag">blood_pak</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_runtime &amp; Wasm32 Core</span><span class="badge emerald">0 WARM ALLOC</span></div>
+        <p>Standalone runner opening exported bundles directly via <code>open_mmap</code> (<code>RUNTIME_PAK_OK</code>) with zero-allocation warm simulation ticks and p50 latency reporting.</p>
+        <p>Includes <code>wasm_core.blood</code> exposing <code>blood_runtime.wasm_main</code>, compiling cleanly to <code>wasm32-unknown-unknown</code> LLVM IR alongside Win64 and macOS arm64 targets.</p>
+        <div class="tag-row"><span class="tag cap">.Fs .Env .Stdio .Clock</span><span class="tag">wasm32</span><span class="tag">open_mmap</span></div>
+      </article>
+    </div>
+
+    <h3>3-Target Cross-Platform LLVM IR Matrix</h3>
+    <div class="code-block">
+      <div class="code-bar"><span>bash &mdash; Verified in audit.sh Gate 7</span><button type="button" class="copy-btn">Copy</button></div>
+<pre>blood build blood_editor.main --emit ir --target x86_64-pc-windows-msvc -o /tmp/blood_win_ir
+blood build blood_runtime.main --emit ir --target aarch64-apple-darwin -o /tmp/blood_mac_ir
+blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o /tmp/blood_wasm_ir</pre>
+    </div>
+  </section>
+
+  <!-- SECTION 6: MULTIPLAYER & CO-DEV -->
+  <section class="doc-section" id="multiplayer" data-title="Multiplayer & Model-Checked Co-Dev">
+    <div class="section-kicker">Section 06</div>
+    <h2>Multiplayer &amp; Model-Checked Co-Dev</h2>
+    <p>
+      Milestone 6 adds deterministic client/server networking, WAN security built strictly from official RFC test vectors, NAT traversal with automatic relay fallback, and formally verified live concurrent scene editing.
+    </p>
+
+    <div class="card-grid three">
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_net_sec</span><span class="badge crimson">RFC Verified</span></div>
+        <p>Capability-free, dependency-free pure-Blood WAN security primitives verified against official test vectors:</p>
+        <ul>
+          <li><strong>FIPS 180-4 SHA-256</strong> (<code>""</code>, <code>"abc"</code>, 448-bit)</li>
+          <li><strong>RFC 4231 HMAC-SHA256</strong> (TC 1/2/3/4/6/7)</li>
+          <li><strong>RFC 8439 ChaCha20</strong> (&sect;2.3.2 &amp; &sect;2.4.2) + constant-time Encrypt-then-MAC (<code>ct_eq_32</code>)</li>
+          <li>Expiring <code>AuthToken</code> &amp; 64-bit <code>ReplayWindow</code></li>
+          <li><strong>RFC 5389/5769 STUN</strong> <code>XOR-MAPPED-ADDRESS</code> codec</li>
+        </ul>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag pure">deps=[]</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_net</span><span class="badge cyan">std.sim.NetEnv</span></div>
+        <p><strong>BNET</strong> packet framing (<code>pkg/lz4</code> + CRC32 + ChaCha20+HMAC), <code>AckTracker</code>, Karn RTT/RTO estimator (<code>RttEstimator</code>), linear-<code>Fd</code> <code>UdpTransport</code>, <code>StunServer</code>, <code>NatPunchSession</code>, and <code>UdpRelayServer</code>.</p>
+        <p>Gameplay sync: spatial-culled delta <code>ReplicationServer</code>, <code>SnapshotBuffer</code> interpolation, spoof-rejecting <code>RpcRouter</code>, <code>PredictedEntityController</code> reconciliation, and 120-frame <code>LagCompensator</code> rewind.</p>
+        <p>Tested deterministically under <code>std.sim.NetEnv</code> with 25% packet loss, delay, jitter, <code>partition_both</code> relay fallback, and <code>heal_both</code> recovery.</p>
+        <div class="tag-row"><span class="tag cap">.Net .Clock</span><span class="tag">BNET</span><span class="tag">120F LagComp</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_codev</span><span class="badge emerald">Proof.Proved</span></div>
+        <p>Live concurrent studio collaboration built on a Lamport <strong>Last-Write-Wins CRDT</strong> (<code>CoDevDoc</code>), entity <code>SoftLockTable</code>, <code>CoDevSession</code> (collaborator camera frustums, 3D pins, team chat), and 3-client <code>MultiClientPie</code>.</p>
+        <ul>
+          <li><code>CoDevLwwModel</code>: <strong>308 states, 504 edges</strong> &mdash; <code>Proof.Proved</code></li>
+          <li><code>SoftLockModel</code>: <strong>5 states, 14 edges, fair=0</strong> &mdash; <code>Proof.Proved</code> + non-vacuity check</li>
+        </ul>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">pkg/verify</span><span class="tag">LWW CRDT</span></div>
+      </article>
+    </div>
+
+    <div class="callout">
+      <strong>Interactive Studio View:</strong> Press <code>F1</code> inside Blood Studio (or launch with <code>--quick-guide</code>) to inspect controls and shortcuts, or pass <code>--net-overlay</code> to toggle collaborator frustums, 3D pins, Outliner soft-lock badges, and live BNET/RTT/Lag-Comp telemetry.
+    </div>
+  </section>
+
+  <!-- SECTION 7: ECOSYSTEM -->
+  <section class="doc-section" id="ecosystem" data-title="Ecosystem — Blood Hub, 4 Starter Kits & Extension SDK">
+    <div class="section-kicker">Section 07</div>
+    <h2>Ecosystem &mdash; Blood Hub, 4 Starter Kits &amp; Extension SDK</h2>
+    <p>
+      Milestone 7 completes Blood Engine v1.0 with a standalone project launcher, four ready-to-play genre starter kits, an extensible <code>.bext.json</code> editor SDK with four built-in extensions, and a fully offline docs portal.
+    </p>
+
+    <div class="card-grid three">
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_hub (Launcher)</span><span class="badge crimson">M7</span></div>
+        <p>Standalone <code>blood-hub.exe</code> launcher organizing workflows across three tabs: <strong>Projects</strong>, <strong>Starter Kits</strong>, and <strong>Installs</strong>.</p>
+        <p>Provides bundled binary auto-discovery (<code>blood-editor</code>, <code>blood-runtime</code>, docs portal), deterministic CLI project scaffolding, and automated Hub QA verification (<code>--hub-qa</code>).</p>
+        <div class="tag-row"><span class="tag cap">.Fs .Env .Stdio .Clock</span><span class="tag">blood-hub.exe</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_sdk (.bext.json)</span><span class="badge cyan">M7</span></div>
+        <p>Editor Extension SDK defining <code>.bext.json</code> manifests, semver compatibility checks, zero-alloc viewport gizmo submission, and a <code>.hex</code> / <code>.gpl</code> color palette importer.</p>
+        <p>Ships <strong>4 built-in extensions</strong> surfaced inside Blood Studio via <code>--extensions-overlay</code> and bridged across the C ABI using <code>ExtensionInfo</code> (64 B) and <code>HubSdkState</code> (128 B).</p>
+        <div class="tag-row"><span class="tag pure">caps=[]</span><span class="tag">semver</span><span class="tag">.hex/.gpl</span></div>
+      </article>
+
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">blood_templates</span><span class="badge emerald">4 Kits</span></div>
+        <p>Deterministic template scaffolding producing runnable project layouts wired with ECS entities, scenes, rendering modes, retained Game UI, and scripts for four genres.</p>
+        <p>Preview directly inside Studio via <code>--starter-kit &lt;id&gt;</code> or scaffold headlessly via <code>blood-hub --scaffold</code>.</p>
+        <div class="tag-row"><span class="tag cap">.Fs</span><span class="tag">blood_scene</span><span class="tag">blood_ui_game</span></div>
+      </article>
+    </div>
+
+    <h3>The 4 Genre Starter Kits</h3>
+    <div class="card-grid four">
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">1. FPS Arena</span><span class="badge crimson">3D</span></div>
+        <p>First-person competitive arena preset with deferred PBR lighting, spatial hitboxes, HUD reticle layout, and Blueprint/Lua weapon trigger hooks ready for BNET multiplayer testing.</p>
+      </article>
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">2. Third-Person Action</span><span class="badge cyan">3D</span></div>
+        <p>Follow-camera character template featuring biped skeletal animation/IK setup, NavMesh-friendly terrain clearance, combat state machine hooks, and camera spring rig.</p>
+      </article>
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">3. 2D Platformer</span><span class="badge emerald">2D</span></div>
+        <p>Unified 2D engine kit using <code>Camera2D</code>, <code>Sprite2D</code>, 4-bit auto-tiling <code>Tilemap2D</code>, <code>Light2D</code>, 2D rigid-body physics, and rebindable movement/jump <code>InputMap</code>.</p>
+      </article>
+      <article class="card filter-card">
+        <div class="card-head"><span class="card-title">4. Top-Down RPG</span><span class="badge amber">3D / Iso</span></div>
+        <p>Isometric exploration kit with point-and-click/WASD navigation, AI patrol FSM + crowd avoidance, dialogue/inventory <code>.bui.json</code> HUD scaffold, and world-space pins.</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- SECTION 8: CLI REFERENCE, 7-GATE AUDIT & 8-CASE VISUAL REGRESSION -->
+  <section class="doc-section" id="cli" data-title="CLI Reference, 7-Gate Audit & 8-Case Visual Regression">
+    <div class="section-kicker">Section 08</div>
+    <h2>CLI Reference, 7-Gate Audit &amp; 8-Case Visual Regression</h2>
+    <p>
+      Every Blood Engine binary exposes deterministic headless flags for CI pipelines, screenshot regression, and automated subsystem QA.
+    </p>
+
+    <h3><code>blood-editor</code> CLI Flags</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Flag</th><th>Arguments</th><th>Purpose</th></tr>
+        </thead>
+        <tbody>
+          <tr class="filter-row"><td><code>--headless-screenshot</code></td><td><code>&lt;out.png&gt;</code></td><td>Render offscreen via Linux/DX12 backend and write a <code>1280&times;720</code> PNG.</td></tr>
+          <tr class="filter-row"><td><code>--frames</code></td><td><code>&lt;N&gt;</code></td><td>Number of frames to advance before exiting or capturing.</td></tr>
+          <tr class="filter-row"><td><code>--mode</code></td><td><code>3d|2d|world</code></td><td>Select viewport mode (3D scene, unified 2D engine, or open-world terrain).</td></tr>
+          <tr class="filter-row"><td><code>--render-path</code></td><td><code>forward|deferred</code></td><td>Select Forward+ clustered or Deferred G-Buffer MRT render graph path.</td></tr>
+          <tr class="filter-row"><td><code>--shading</code></td><td><code>lit|normals|wireframe|clusters</code></td><td>Select viewport shading or cluster-grid debug visualization.</td></tr>
+          <tr class="filter-row"><td><code>--hud-overlay</code></td><td>&mdash;</td><td>Show M3 audio DSP / scripting telemetry HUD overlay.</td></tr>
+          <tr class="filter-row"><td><code>--profiler-overlay</code></td><td>&mdash;</td><td>Show M5 120-frame CPU + GPU + zero-alloc flamegraph profiler HUD.</td></tr>
+          <tr class="filter-row"><td><code>--export-overlay</code></td><td>&mdash;</td><td>Show M5 multi-target exporter &amp; <code>.bpak</code> inspector HUD.</td></tr>
+          <tr class="filter-row"><td><code>--net-overlay</code></td><td>&mdash;</td><td>Show M6 Net &amp; Co-Dev Lab HUD plus collaborator frustums &amp; 3D pins.</td></tr>
+          <tr class="filter-row"><td><code>--quick-guide</code></td><td>&mdash;</td><td>Open centered <code>F1</code> Quick Start Guide modal overlay.</td></tr>
+          <tr class="filter-row"><td><code>--hub-overlay</code></td><td>&mdash;</td><td>Display M7 Blood Hub launcher modal inside Studio (<code>Projects</code>/<code>Kits</code>/<code>Installs</code>).</td></tr>
+          <tr class="filter-row"><td><code>--extensions-overlay</code></td><td>&mdash;</td><td>Display M7 Extension SDK panel with the 4 built-in <code>.bext.json</code> extensions.</td></tr>
+          <tr class="filter-row"><td><code>--starter-kit</code></td><td><code>&lt;id|name&gt;</code></td><td>Load one of the 4 playable Starter Kits (FPS, Third-Person, 2D Platformer, Top-Down RPG).</td></tr>
+          <tr class="filter-row"><td><code>--navmesh</code> / <code>--game-ui</code></td><td>&mdash;</td><td>Toggle NavMesh A* debug overlay or retained <code>.bui.json</code> HUD preview.</td></tr>
+          <tr class="filter-row"><td><code>--physics-steps</code></td><td><code>&lt;N&gt;</code></td><td>Advance deterministic physics sub-steps during headless runs.</td></tr>
+          <tr class="filter-row"><td><code>--pick-test</code></td><td>&mdash;</td><td>Verify reverse-Z <code>R32_UINT</code> entity picking (<code>PICK_OK center=1 sky=miss</code>).</td></tr>
+          <tr class="filter-row"><td><code>--smoke-test</code></td><td>&mdash;</td><td>Run headless Studio boot/tick/shutdown verification (<code>SMOKE_OK</code>).</td></tr>
+          <tr class="filter-row"><td><code>--audio-qa</code></td><td>&mdash;</td><td>Run 4-bus DSP, WAV/FLAC round-trip, capture, and BS.1770-4 LUFS check (<code>AUDIO_QA_OK</code>).</td></tr>
+          <tr class="filter-row"><td><code>--plugin-test</code></td><td><code>&lt;so&gt; &lt;abi.json&gt;</code></td><td>Load native plugin, verify <code>blood.hot_state_abi.v3</code>, snapshot, reload, step (<code>PLUGIN_OK</code>).</td></tr>
+          <tr class="filter-row"><td><code>--world-qa</code></td><td>&mdash;</td><td>Verify terrain erosion, voxels, NavMesh, crowd, BT/FSM, <code>.bui.json</code>, and <code>InputMap</code> (<code>WORLD_QA_OK</code>).</td></tr>
+          <tr class="filter-row"><td><code>--pak-export-qa</code></td><td><code>&lt;out_dir&gt;</code></td><td>Export all 4 targets, verify <code>mmap_ro</code> CRC32, round-trip assets, and trace JSON (<code>PAK_EXPORT_QA_OK</code>).</td></tr>
+          <tr class="filter-row"><td><code>--net-qa</code></td><td>&mdash;</td><td>Verify SHA-256, HMAC, ChaCha20, STUN, BNET over <code>NetEnv</code>, relay fallback, lag comp, CRDT &amp; Multi-PIE (<code>NET_QA_OK</code>).</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3><code>blood-hub</code> &amp; <code>blood-runtime</code> CLI Flags</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Binary</th><th>Flag</th><th>Purpose</th></tr>
+        </thead>
+        <tbody>
+          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--list-kits</code></td><td>List the 4 built-in Genre Starter Kits with metadata.</td></tr>
+          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--list-extensions</code></td><td>List the 4 built-in <code>.bext.json</code> editor extensions and semver status.</td></tr>
+          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--scaffold</code></td><td>Scaffold a new Blood Engine project deterministically from a Starter Kit.</td></tr>
+          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--discover</code></td><td>Auto-discover bundled <code>blood-editor</code>, <code>blood-runtime</code>, and offline docs paths.</td></tr>
+          <tr class="filter-row"><td><code>blood-hub</code></td><td><code>--hub-qa</code></td><td>Run end-to-end Hub discovery, manifest, extension, and scaffolding QA.</td></tr>
+          <tr class="filter-row"><td><code>blood-runtime</code></td><td><code>--pak &lt;path&gt;</code></td><td>Mount a <code>.bpak</code> archive via zero-copy <code>mmap_ro</code> and execute frames (<code>RUNTIME_PAK_OK</code>).</td></tr>
+          <tr class="filter-row"><td><code>blood-runtime</code></td><td><code>--frames &lt;N&gt;</code></td><td>Run <code>1..10000</code> profiled warm frames (default <code>10</code>).</td></tr>
+          <tr class="filter-row"><td><code>blood-runtime</code></td><td><code>--verify-only</code></td><td>Verify archive TOC and payload CRC32 digests without running simulation frames.</td></tr>
+          <tr class="filter-row"><td><code>blood-runtime</code></td><td><code>--wasm-self-test</code></td><td>Execute the pure WebAssembly/WebGPU core self-test routine.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7-Gate Automated Audit Harness (<code>scripts/audit.sh</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Gate</th><th>Command / Check</th><th>Verification Target</th></tr>
+        </thead>
+        <tbody>
+          <tr class="filter-row"><td><strong>1</strong></td><td><code>blood check --all-errors</code></td><td>Type, effect, capability, and borrow checks across all 25 packages.</td></tr>
+          <tr class="filter-row"><td><strong>2</strong></td><td><code>blood lint</code></td><td>Blood v0.0.26 style/law enforcement (0 errors, 0 warnings).</td></tr>
+          <tr class="filter-row"><td><strong>3</strong></td><td><code>blood test</code> (VM + release + <code>--seeds 256</code>)</td><td>Unit tests, 256-seed <code>pkg/verify</code> properties, formal proofs, and <code>@budget(max_heap_allocs: 0)</code> suites.</td></tr>
+          <tr class="filter-row"><td><strong>4</strong></td><td><code>blood run blood_abi_gen.main</code></td><td>Regenerates <code>native/blood_engine_abi.h</code> &amp; <code>native/shaders_abi.hlsli</code> from single source.</td></tr>
+          <tr class="filter-row"><td><strong>5</strong></td><td><code>build_linux.sh</code> + strict C11/C++17 + plugin build</td><td><code>-Wall -Wextra -Werror -pedantic</code> ABI syntax check, <code>liblinux_backend.a</code>, matching <code>cdylib</code>/<code>dylib</code> state-ABI hash.</td></tr>
+          <tr class="filter-row"><td><strong>6</strong></td><td>Headless PNGs + QA probes + <code>blood-runtime</code></td><td><code>PICK_OK</code>, <code>SMOKE_OK</code>, <code>AUDIO_QA_OK</code>, <code>PLUGIN_OK</code>, <code>WORLD_QA_OK</code>, <code>PAK_EXPORT_QA_OK</code>, <code>NET_QA_OK</code>, <code>RUNTIME_PAK_OK</code>, PNG pixel checks.</td></tr>
+          <tr class="filter-row"><td><strong>7</strong></td><td>3-Target LLVM IR Matrix</td><td>Emits verified <code>MANIFEST.txt</code> + shards for <code>x86_64-pc-windows-msvc</code>, <code>aarch64-apple-darwin</code>, and <code>wasm32-unknown-unknown</code>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>8-Case Visual Regression Suite (<code>scripts/visual_regression.sh</code>)</h3>
+    <p>
+      Validates 8 deterministic <code>1280&times;720</code> headless RGBA PNG captures against strict PNG integrity checks (magic header, IHDR/IDAT/IEND decoding, Paeth scanline reconstruction, non-blank luminance mean/stddev thresholds, and unique RGB diversity) spanning 3D PBR, Forward+/Clusters, 2D mode, Open-World terrain &amp; NavMesh, Profiler/Export overlays, Net &amp; Co-Dev Lab, Quick Start Guide, and M7 Hub/Extensions/Starter Kits views.
+    </p>
+    <div class="code-block">
+      <div class="code-bar"><span>bash &mdash; Run 8-Case Visual Regression</span><button type="button" class="copy-btn">Copy</button></div>
+<pre>./scripts/visual_regression.sh</pre>
+    </div>
+  </section>
+
+  <footer class="footer-note">
+    <span>Blood Engine v1.0.0 &middot; Built on Blood v0.0.26 &middot; Pure Offline Portal (zero external requests)</span>
+    <span>Shortcuts: <code>/</code> Search &middot; <code>Esc</code> Clear &middot; <code>F1</code> Studio Quick Guide</span>
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var searchInput = document.getElementById("searchInput");
+  var searchClear = document.getElementById("searchClear");
+  var searchKbd = document.getElementById("searchKbd");
+  var searchCount = document.getElementById("searchCount");
+  var resetSearchBtn = document.getElementById("resetSearchBtn");
+  var emptyState = document.getElementById("emptyState");
+  var sections = Array.prototype.slice.call(document.querySelectorAll(".doc-section"));
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll(".nav-link"));
+  var sidebar = document.getElementById("sidebar");
+  var backdrop = document.getElementById("backdrop");
+  var menuToggle = document.getElementById("menuToggle");
+
+  function setDrawer(open) {
+    if (!sidebar || !backdrop) { return; }
+    if (open) {
+      sidebar.classList.add("open");
+      backdrop.classList.add("open");
+    } else {
+      sidebar.classList.remove("open");
+      backdrop.classList.remove("open");
+    }
+  }
+
+  if (menuToggle) {
+    menuToggle.addEventListener("click", function () {
+      setDrawer(!sidebar.classList.contains("open"));
+    });
+  }
+
+  if (backdrop) {
+    backdrop.addEventListener("click", function () {
+      setDrawer(false);
+    });
+  }
+
+  navLinks.forEach(function (link) {
+    link.addEventListener("click", function () {
+      setDrawer(false);
+    });
+  });
+
+  function applyFilter() {
+    var raw = (searchInput.value || "").trim();
+    var q = raw.toLowerCase();
+    var hasQuery = q.length > 0;
+
+    searchClear.style.display = hasQuery ? "inline-block" : "none";
+    searchKbd.style.display = hasQuery ? "none" : "inline-block";
+
+    var visibleSections = 0;
+
+    sections.forEach(function (sec) {
+      var id = sec.getAttribute("id");
+      var nav = document.querySelector('.nav-link[data-section="' + id + '"]');
+      var cards = Array.prototype.slice.call(sec.querySelectorAll(".filter-card"));
+      var rows = Array.prototype.slice.call(sec.querySelectorAll(".filter-row"));
+
+      if (!hasQuery) {
+        sec.classList.remove("hidden");
+        cards.forEach(function (c) { c.classList.remove("hidden"); });
+        rows.forEach(function (r) { r.classList.remove("hidden"); });
+        if (nav) { nav.classList.remove("dimmed"); }
+        visibleSections += 1;
+        return;
+      }
+
+      var titleText = (sec.getAttribute("data-title") || "").toLowerCase();
+      var fullText = (sec.textContent || "").toLowerCase();
+      var titleHit = titleText.indexOf(q) !== -1;
+
+      if (titleHit) {
+        sec.classList.remove("hidden");
+        cards.forEach(function (c) { c.classList.remove("hidden"); });
+        rows.forEach(function (r) { r.classList.remove("hidden"); });
+        if (nav) { nav.classList.remove("dimmed"); }
+        visibleSections += 1;
+        return;
+      }
+
+      var anyChildHit = false;
+      cards.forEach(function (c) {
+        var hit = (c.textContent || "").toLowerCase().indexOf(q) !== -1;
+        c.classList.toggle("hidden", !hit);
+        if (hit) { anyChildHit = true; }
+      });
+      rows.forEach(function (r) {
+        var hit = (r.textContent || "").toLowerCase().indexOf(q) !== -1;
+        r.classList.toggle("hidden", !hit);
+        if (hit) { anyChildHit = true; }
+      });
+
+      var sectionHit = anyChildHit || fullText.indexOf(q) !== -1;
+      if (sectionHit && !anyChildHit) {
+        cards.forEach(function (c) { c.classList.remove("hidden"); });
+        rows.forEach(function (r) { r.classList.remove("hidden"); });
+      }
+      sec.classList.toggle("hidden", !sectionHit);
+      if (nav) { nav.classList.toggle("dimmed", !sectionHit); }
+      if (sectionHit) { visibleSections += 1; }
+    });
+
+    searchCount.textContent = visibleSections + " / " + sections.length + " sections";
+    emptyState.style.display = visibleSections === 0 ? "block" : "none";
+  }
+
+  function clearSearch() {
+    searchInput.value = "";
+    applyFilter();
+  }
+
+  searchInput.addEventListener("input", applyFilter);
+  searchClear.addEventListener("click", function () {
+    clearSearch();
+    searchInput.focus();
+  });
+  resetSearchBtn.addEventListener("click", function () {
+    clearSearch();
+    searchInput.focus();
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    var target = ev.target;
+    var isInput = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+    if (ev.key === "/" && !isInput && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if (ev.key === "Escape") {
+      if (sidebar.classList.contains("open")) {
+        setDrawer(false);
+      } else if (document.activeElement === searchInput || searchInput.value.length > 0) {
+        clearSearch();
+        searchInput.blur();
+      }
+    }
+  });
+
+  function setActiveNav(id) {
+    navLinks.forEach(function (link) {
+      var active = link.getAttribute("data-section") === id;
+      link.classList.toggle("active", active);
+    });
+  }
+
+  if ("IntersectionObserver" in window) {
+    var visibleMap = {};
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        visibleMap[entry.target.id] = entry.isIntersecting ? entry.boundingClientRect.top : null;
+      });
+      var bestId = null;
+      var bestTop = Infinity;
+      sections.forEach(function (sec) {
+        if (sec.classList.contains("hidden")) { return; }
+        var top = visibleMap[sec.id];
+        if (top !== null && top !== undefined && Math.abs(top) < bestTop) {
+          bestTop = Math.abs(top);
+          bestId = sec.id;
+        }
+      });
+      if (bestId) { setActiveNav(bestId); }
+    }, { rootMargin: "-15% 0px -65% 0px", threshold: [0, 0.1, 0.5] });
+
+    sections.forEach(function (sec) { observer.observe(sec); });
+  } else {
+    window.addEventListener("scroll", function () {
+      var current = sections[0] ? sections[0].id : "";
+      var scrollPos = window.scrollY + 120;
+      sections.forEach(function (sec) {
+        if (!sec.classList.contains("hidden") && sec.offsetTop <= scrollPos) {
+          current = sec.id;
+        }
+      });
+      if (current) { setActiveNav(current); }
+    });
+  }
+
+  function fallbackCopy(text, onDone) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+      onDone(true);
+    } catch (_err) {
+      onDone(false);
+    }
+    document.body.removeChild(area);
+  }
+
+  var copyButtons = Array.prototype.slice.call(document.querySelectorAll(".copy-btn"));
+  copyButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var block = btn.closest(".code-block");
+      if (!block) { return; }
+      var pre = block.querySelector("pre");
+      if (!pre) { return; }
+      var text = pre.textContent || "";
+
+      function finish(ok) {
+        btn.textContent = ok ? "Copied" : "Failed";
+        btn.classList.toggle("copied", ok);
+        window.setTimeout(function () {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1600);
+      }
+
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(function () {
+          finish(true);
+        }, function () {
+          fallbackCopy(text, finish);
+        });
+      } else {
+        fallbackCopy(text, finish);
+      }
+    });
+  });
+}());
+</script>
+</body>
+</html>

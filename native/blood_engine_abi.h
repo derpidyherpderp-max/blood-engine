@@ -876,6 +876,68 @@ _Static_assert(offsetof(NetCoDevState, pad4) == 141, "NetCoDevState.pad4: offset
 _Static_assert(offsetof(NetCoDevState, pad5) == 142, "NetCoDevState.pad5: offset");
 _Static_assert(offsetof(NetCoDevState, pad6) == 143, "NetCoDevState.pad6: offset");
 
+typedef struct ExtensionInfo {
+    uint32_t ext_index;
+    uint16_t api_major;
+    uint16_t api_minor;
+    uint8_t enabled;
+    uint8_t has_panel;
+    uint8_t has_gizmo;
+    uint8_t has_importer;
+    uint8_t id[24];
+    uint8_t title[28];
+} ExtensionInfo;
+_Static_assert(sizeof(ExtensionInfo) == 64, "ExtensionInfo: size");
+_Static_assert(_Alignof(ExtensionInfo) == 4, "ExtensionInfo: align");
+_Static_assert(offsetof(ExtensionInfo, ext_index) == 0, "ExtensionInfo.ext_index: offset");
+_Static_assert(offsetof(ExtensionInfo, api_major) == 4, "ExtensionInfo.api_major: offset");
+_Static_assert(offsetof(ExtensionInfo, api_minor) == 6, "ExtensionInfo.api_minor: offset");
+_Static_assert(offsetof(ExtensionInfo, enabled) == 8, "ExtensionInfo.enabled: offset");
+_Static_assert(offsetof(ExtensionInfo, has_panel) == 9, "ExtensionInfo.has_panel: offset");
+_Static_assert(offsetof(ExtensionInfo, has_gizmo) == 10, "ExtensionInfo.has_gizmo: offset");
+_Static_assert(offsetof(ExtensionInfo, has_importer) == 11, "ExtensionInfo.has_importer: offset");
+_Static_assert(offsetof(ExtensionInfo, id) == 12, "ExtensionInfo.id: offset");
+_Static_assert(offsetof(ExtensionInfo, title) == 36, "ExtensionInfo.title: offset");
+
+typedef struct HubSdkState {
+    uint32_t project_count;
+    uint32_t kit_count;
+    uint32_t install_count;
+    uint32_t ext_total;
+    uint32_t ext_enabled;
+    uint32_t ext_gizmo_lines;
+    uint8_t selected_kit;
+    uint8_t active_starter_kit;
+    uint8_t hub_tab;
+    uint8_t show_hub_modal;
+    uint8_t show_ext_gizmos;
+    uint8_t act_launch_kit;
+    uint8_t act_scaffold_kit;
+    uint8_t act_toggle_ext_idx;
+    uint8_t active_project_name[32];
+    uint8_t install_summary[32];
+    uint8_t last_status_msg[32];
+} HubSdkState;
+_Static_assert(sizeof(HubSdkState) == 128, "HubSdkState: size");
+_Static_assert(_Alignof(HubSdkState) == 4, "HubSdkState: align");
+_Static_assert(offsetof(HubSdkState, project_count) == 0, "HubSdkState.project_count: offset");
+_Static_assert(offsetof(HubSdkState, kit_count) == 4, "HubSdkState.kit_count: offset");
+_Static_assert(offsetof(HubSdkState, install_count) == 8, "HubSdkState.install_count: offset");
+_Static_assert(offsetof(HubSdkState, ext_total) == 12, "HubSdkState.ext_total: offset");
+_Static_assert(offsetof(HubSdkState, ext_enabled) == 16, "HubSdkState.ext_enabled: offset");
+_Static_assert(offsetof(HubSdkState, ext_gizmo_lines) == 20, "HubSdkState.ext_gizmo_lines: offset");
+_Static_assert(offsetof(HubSdkState, selected_kit) == 24, "HubSdkState.selected_kit: offset");
+_Static_assert(offsetof(HubSdkState, active_starter_kit) == 25, "HubSdkState.active_starter_kit: offset");
+_Static_assert(offsetof(HubSdkState, hub_tab) == 26, "HubSdkState.hub_tab: offset");
+_Static_assert(offsetof(HubSdkState, show_hub_modal) == 27, "HubSdkState.show_hub_modal: offset");
+_Static_assert(offsetof(HubSdkState, show_ext_gizmos) == 28, "HubSdkState.show_ext_gizmos: offset");
+_Static_assert(offsetof(HubSdkState, act_launch_kit) == 29, "HubSdkState.act_launch_kit: offset");
+_Static_assert(offsetof(HubSdkState, act_scaffold_kit) == 30, "HubSdkState.act_scaffold_kit: offset");
+_Static_assert(offsetof(HubSdkState, act_toggle_ext_idx) == 31, "HubSdkState.act_toggle_ext_idx: offset");
+_Static_assert(offsetof(HubSdkState, active_project_name) == 32, "HubSdkState.active_project_name: offset");
+_Static_assert(offsetof(HubSdkState, install_summary) == 64, "HubSdkState.install_summary: offset");
+_Static_assert(offsetof(HubSdkState, last_status_msg) == 96, "HubSdkState.last_status_msg: offset");
+
 // Native backend entry points implemented by d3d12_backend.cpp and linux_backend.cpp.
 #ifdef __cplusplus
 extern "C" {
@@ -901,6 +963,7 @@ void plugin_unload(int32_t handle);
 void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);
 void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count, ProfilerState* prof_ui, ExportPakState* export_ui);
 void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count, NetCoDevState* net_ui);
+void gfx_submit_m7_state(const ExtensionInfo* exts, size_t ext_count, HubSdkState* hub_sdk_ui);
 
 #ifdef __cplusplus
 }

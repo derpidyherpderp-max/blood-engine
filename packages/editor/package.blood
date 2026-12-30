@@ -1,4 +1,4 @@
-/// Core Blood Engine Studio editor application (Milestone 6).
+/// Core Blood Engine Studio editor application (Milestone 7).
 Package {
     name: "blood_editor"
     version: "0.1.0"
@@ -23,6 +23,8 @@ Package {
         Dep { name: "blood_net_sec" }
         Dep { name: "blood_net", caps: [.Net, .Clock] }
         Dep { name: "blood_codev" }
+        Dep { name: "blood_sdk" }
+        Dep { name: "blood_templates", caps: [.Fs] }
         Dep { name: "math", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]

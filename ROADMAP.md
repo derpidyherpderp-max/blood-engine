@@ -11,7 +11,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 | **M4** | **Complete** | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
 | **M5** | **Complete** | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
 | **M6** | **Complete** | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited RFC WAN security, STUN/Relay), model-checked Live Co-Dev & `F1` Quick Start Guide |
-| **M7** | Planned | Blood Hub launcher, 4 Genre Starter Kits, Extension SDK, Automated Visual Regression CI, Offline Docs Portal |
+| **M7** | **Complete** | Blood Hub (`blood-hub`), 4 playable Genre Starter Kits, `.bext.json` Extension SDK, 8-case Automated Visual Regression CI, Offline Docs Portal & Windows 11 v1.0 bundler |
 
 ## Milestone Checklists
 
@@ -59,8 +59,8 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] `packages/codev/` (`caps: []`): Lamport LWW `CoDevDoc`, `SoftLockTable`, `CoDevSession` (valley collaborator frustums, 3D pins, team chat), `MultiClientPie`; formal `pkg/verify` proofs (`CoDevLwwModel`: `308` states / `504` edges `Proof.Proved`; `SoftLockModel`: `5` states / `14` edges `fair=0` `Proof.Proved` + non-vacuity check); `2` `@budget(max_heap_allocs: 0)` proofs + `2×` 256-seed properties
 - [x] Studio, DX12 & Linux M6 upgrades + M5 polish: `22` C / `9` HLSL structs, `20` `extern "C"` prototypes (`gfx_submit_m6_state`), `PendingM6UiEdits` write-back, Outliner collaborator lock tags, **21 balanced ImGui panels** (`+Net & Co-Dev Lab`, `Quick Start Guide (F1)`), DX12 Forward+ 3-stop daytime sky + `kQueriesPerFrame = 4u`, Linux `V0.6 | M6` HUD modes `5`/`6` + `10000.0f` profiler threshold + sub-ms sparkline scaling, crowd agent 0 `ts[0]=0.23`, `--net-overlay` / `--quick-guide` / `--net-qa` (`NET_QA_OK`), `7/7` `scripts/audit.sh` green (VM `180/180` + `32/32` 256-seed, Release `213/213` + `35/35` 256-seed, **36 `@budget` attrs** [`35` zero-alloc + `1` `max_steps: 500_000`], 3-target IR `109`/`50`/`41` shards)
 
-### M7 — Blood Hub, Starter Kits, Extension SDK, Visual Regression CI & Docs Portal *(Planned)*
-- [ ] `packages/sdk/`: `.bext.json` extension SDK with 4 built-in extensions
-- [ ] `packages/templates/`: 4 playable starter kits (FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG)
-- [ ] `packages/hub/`: standalone `blood-hub` launcher
-- [ ] `docs/` offline portal & `scripts/visual_regression.sh` 8-case suite
+### M7 — Blood Hub, Starter Kits, Extension SDK, Visual Regression CI & Docs Portal *(Complete — v1.0)*
+- [x] `packages/sdk/` (`caps: []`): `.bext.json` manifests, semver checks, 4 built-in extensions (`Grid & Snap Gizmo`, `LOD & Tri Budget`, `Palette Importer`, `Camera Bookmarks`), `.hex`/`.gpl` importer, zero-alloc gizmos (`54` lines) & ABI infos (`11/11` VM/Release, `2` `@budget(max_heap_allocs: 0)`, `2×` 256-seed properties)
+- [x] `packages/templates/` (`caps: [.Fs]`): 4 playable Genre Starter Kits (`FPS Arena`, `Third-Person Action`, `2D Platformer`, `Top-Down RPG`) with Retained `.bui.json` HUDs, conflict-free `InputMap`s, Lua/Blueprint scripts, and safe 6-file `scaffold_project` (`8/8` VM, `10/10` Release incl. `MemFs`, `2` `@budget(max_heap_allocs: 0)`, `2×` 256-seed properties)
+- [x] `packages/hub/` (`entry: "blood_hub.main"`): standalone pure-Blood `blood-hub` launcher CLI (`--list-kits`, `--list-extensions`, `--scaffold`, `--discover`, `--hub-qa`: `HUB_QA_OK kits=4 scaffolded=24 extensions=4 installs=1 projects=4`, `46` Windows x64 LLVM IR shards)
+- [x] Studio, Native DX12/Linux, CI & Docs: `24` C / `9` HLSL structs, `21` `extern "C"` prototypes (`gfx_submit_m7_state`), `23/23` balanced DX12 ImGui windows (`+Extensions SDK`, `+Blood Hub Launcher`, `PendingM7UiEdits`), Linux `V1.0 | M7` HUD modes `7`/`8` + Starter Kit top pills, offline `docs/index.html` (`79.6 KB`, `0` external fetches), upgraded `build_windows.ps1` (`blood-editor.exe`, `blood-hub.exe`, `blood-runtime.exe`, `blood_plugin_sample.dll`, `-PackageZip`), 8-case `scripts/visual_regression.sh` (`VISUAL_REGRESSION_OK cases=8/8`), and `7/7` `scripts/audit.sh` across all **25 packages** (`17` `.Blood` deps, `0` lint errors/warnings, VM `211/211` + `37/37` 256-seed, Release `247/247` + `40/40` 256-seed, **41 `@budget` attrs** [`40` zero-alloc + `1` `max_steps: 500_000`], 4-binary IR `111`/`46`/`50`/`41` shards)

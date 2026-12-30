@@ -1,4 +1,4 @@
-/// Shared `@repr(C)` FFI contract structs and header generators for Blood Engine (M6).
+/// Shared `@repr(C)` FFI contract structs and header generators for Blood Engine (M7).
 /// All native backends (DirectX 12 on Windows 11, software rasterizer on Linux) consume
 /// `native/blood_engine_abi.h`; HLSL shaders consume `native/shaders_abi.hlsli`.
 namespace blood_abi
@@ -575,6 +575,87 @@ pub fn NetCoDevState.default() -> NetCoDevState {
     }
 }
 
+/// Registered SDK extension metadata, capability flags, identifier, and display title
+/// synced across `gfx_submit_m7_state` (64 bytes, align 4).
+/// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
+@repr(C) @derive(Copy, abi.C)
+pub struct ExtensionInfo {
+    pub ext_index: u32,
+    pub api_major: u16,
+    pub api_minor: u16,
+    pub enabled: u8,
+    pub has_panel: u8,
+    pub has_gizmo: u8,
+    pub has_importer: u8,
+    pub id: [u8; 24],
+    pub title: [u8; 28],
+}
+
+/// Returns a zero-initialized `ExtensionInfo`.
+pub fn ExtensionInfo.empty() -> ExtensionInfo {
+    ExtensionInfo {
+        ext_index: 0u32,
+        api_major: 0u16,
+        api_minor: 0u16,
+        enabled: 0u8,
+        has_panel: 0u8,
+        has_gizmo: 0u8,
+        has_importer: 0u8,
+        id: [0u8; 24],
+        title: [0u8; 28],
+    }
+}
+
+/// Blood Hub project/kit/install telemetry, SDK extension state, modal flags, and action controls
+/// synced across `gfx_submit_m7_state` (128 bytes, align 4).
+/// `active_starter_kit`: `0=None, 1=FPS, 2=ThirdPerson, 3=Platformer2D, 4=TopDownRPG`.
+/// `hub_tab`: `0=Projects, 1=Starter Kits, 2=Installs`.
+/// `act_toggle_ext_idx`: `255u8` = none.
+/// Derived for `abi.C` only: HLSL SM 6.x has no 1-byte `u8` scalar type.
+@repr(C) @derive(Copy, abi.C)
+pub struct HubSdkState {
+    pub project_count: u32,
+    pub kit_count: u32,
+    pub install_count: u32,
+    pub ext_total: u32,
+    pub ext_enabled: u32,
+    pub ext_gizmo_lines: u32,
+    pub selected_kit: u8,
+    pub active_starter_kit: u8,
+    pub hub_tab: u8,
+    pub show_hub_modal: u8,
+    pub show_ext_gizmos: u8,
+    pub act_launch_kit: u8,
+    pub act_scaffold_kit: u8,
+    pub act_toggle_ext_idx: u8,
+    pub active_project_name: [u8; 32],
+    pub install_summary: [u8; 32],
+    pub last_status_msg: [u8; 32],
+}
+
+/// Returns default `HubSdkState` with 4 starter kits, 4 enabled extensions, gizmos visible, and no toggle action.
+pub fn HubSdkState.default() -> HubSdkState {
+    HubSdkState {
+        project_count: 0u32,
+        kit_count: 4u32,
+        install_count: 0u32,
+        ext_total: 4u32,
+        ext_enabled: 4u32,
+        ext_gizmo_lines: 0u32,
+        selected_kit: 0u8,
+        active_starter_kit: 0u8,
+        hub_tab: 0u8,
+        show_hub_modal: 0u8,
+        show_ext_gizmos: 1u8,
+        act_launch_kit: 0u8,
+        act_scaffold_kit: 0u8,
+        act_toggle_ext_idx: 255u8,
+        active_project_name: [0u8; 32],
+        install_summary: [0u8; 32],
+        last_status_msg: [0u8; 32],
+    }
+}
+
 priv fn utf8_char_len(b: u8) -> u64 {
     if (b & 0x80u8) == 0u8 {
         1u64
@@ -617,6 +698,20 @@ priv fn pack_utf8_into(s: str, mut dst: [u8]) {
 /// Packs a UTF-8 string into a NUL-terminated 24-byte ABI buffer without splitting multi-byte characters.
 pub fn pack_bytes_24(s: str) -> [u8; 24] {
     let out: [u8; 24] = [0u8; 24]
+    pack_utf8_into(s, mut out)
+    out
+}
+
+/// Packs a UTF-8 string into a NUL-terminated 28-byte ABI buffer without splitting multi-byte characters.
+pub fn pack_bytes_28(s: str) -> [u8; 28] {
+    let out: [u8; 28] = [0u8; 28]
+    pack_utf8_into(s, mut out)
+    out
+}
+
+/// Packs a UTF-8 string into a NUL-terminated 32-byte ABI buffer without splitting multi-byte characters.
+pub fn pack_bytes_32(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
     pack_utf8_into(s, mut out)
     out
 }
@@ -669,15 +764,16 @@ priv fn c_gfx_prototypes() -> str {
     out.push("void plugin_unload(int32_t handle);\n")
     out.push("void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);\n")
     out.push("void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count, ProfilerState* prof_ui, ExportPakState* export_ui);\n")
-    out.push("void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count, NetCoDevState* net_ui);\n\n")
+    out.push("void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count, NetCoDevState* net_ui);\n")
+    out.push("void gfx_submit_m7_state(const ExtensionInfo* exts, size_t ext_count, HubSdkState* hub_sdk_ui);\n\n")
     out.push("#ifdef __cplusplus\n")
     out.push("}\n")
     out.push("#endif")
     out
 }
 
-/// Generate `native/blood_engine_abi.h` containing all 22 FFI structs, layout assertions,
-/// C++17 compatibility macros, and all 20 `extern "C"` (`gfx_*`, `audio_*`, `plugin_*`) prototypes.
+/// Generate `native/blood_engine_abi.h` containing all 24 FFI structs, layout assertions,
+/// C++17 compatibility macros, and all 21 `extern "C"` (`gfx_*`, `audio_*`, `plugin_*`) prototypes.
 pub fn gen_c_header() -> str {
     let mv: Option<MeshVertex> = Option.None
     let ri: Option<RenderInstance> = Option.None
@@ -701,6 +797,8 @@ pub fn gen_c_header() -> str {
     let exp: Option<ExportPakState> = Option.None
     let collab: Option<CollaboratorBadge> = Option.None
     let netcodev: Option<NetCoDevState> = Option.None
+    let ext_info: Option<ExtensionInfo> = Option.None
+    let hub_sdk: Option<HubSdkState> = Option.None
     let decls: Vec<str> = [
         c_compat_preamble(),
         abi.C.c_decl(mv),
@@ -725,6 +823,8 @@ pub fn gen_c_header() -> str {
         abi.C.c_decl(exp),
         abi.C.c_decl(collab),
         abi.C.c_decl(netcodev),
+        abi.C.c_decl(ext_info),
+        abi.C.c_decl(hub_sdk),
         c_gfx_prototypes(),
     ]
     abi.c_header("BLOOD_ENGINE_ABI_H", decls)
@@ -746,8 +846,8 @@ pub fn gen_hlsl_header() -> str {
     let note: str = "// Generated by blood_abi_gen.main — do not edit by hand.\n"
     note.push("// CPU-only structs (InputSnapshot, EditorUiState, HierarchyItem, AssetEntry, ConsoleEntry,\n")
     note.push("// AudioMixerState, ScriptStudioState, UiQuad2D, WorldStudioState, ProfilerState,\n")
-    note.push("// ExportPakState, CollaboratorBadge, NetCoDevState) contain u8 fields, which HLSL SM 6.x\n")
-    note.push("// does not support, and are emitted only in blood_engine_abi.h.\n")
+    note.push("// ExportPakState, CollaboratorBadge, NetCoDevState, ExtensionInfo, HubSdkState) contain u8 fields,\n")
+    note.push("// which HLSL SM 6.x does not support, and are emitted only in blood_engine_abi.h.\n")
     let decls: Vec<str> = [
         note,
         abi.Hlsl.hlsl_decl(mv),

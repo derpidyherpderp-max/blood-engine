@@ -538,3 +538,136 @@ test "gen_hlsl_header omits M6 CPU-only structs" {
     assert !h.contains("struct CollaboratorBadge {")
     assert !h.contains("struct NetCoDevState {")
 }
+
+test "M7 FFI struct sizes, alignments, and default constructors match the native contract" {
+    assert std.mem.size_of<ExtensionInfo>() == 64
+    assert std.mem.align_of<ExtensionInfo>() == 4
+
+    assert std.mem.size_of<HubSdkState>() == 128
+    assert std.mem.align_of<HubSdkState>() == 4
+
+    let ext = ExtensionInfo.empty()
+    assert ext.ext_index == 0u32
+    assert ext.api_major == 0u16
+    assert ext.api_minor == 0u16
+    assert ext.enabled == 0u8
+    assert ext.has_panel == 0u8
+    assert ext.has_gizmo == 0u8
+    assert ext.has_importer == 0u8
+    assert ext.id[0] == 0u8
+    assert ext.id[23] == 0u8
+    assert ext.title[0] == 0u8
+    assert ext.title[27] == 0u8
+
+    let hub = HubSdkState.default()
+    assert hub.project_count == 0u32
+    assert hub.kit_count == 4u32
+    assert hub.install_count == 0u32
+    assert hub.ext_total == 4u32
+    assert hub.ext_enabled == 4u32
+    assert hub.ext_gizmo_lines == 0u32
+    assert hub.selected_kit == 0u8
+    assert hub.active_starter_kit == 0u8
+    assert hub.hub_tab == 0u8
+    assert hub.show_hub_modal == 0u8
+    assert hub.show_ext_gizmos == 1u8
+    assert hub.act_launch_kit == 0u8
+    assert hub.act_scaffold_kit == 0u8
+    assert hub.act_toggle_ext_idx == 255u8
+    assert hub.active_project_name[0] == 0u8
+    assert hub.active_project_name[31] == 0u8
+    assert hub.install_summary[0] == 0u8
+    assert hub.install_summary[31] == 0u8
+    assert hub.last_status_msg[0] == 0u8
+    assert hub.last_status_msg[31] == 0u8
+}
+
+test "pack_bytes_28 and pack_bytes_32 copy, NUL-terminate, and preserve UTF-8 boundaries" {
+    let empty28 = pack_bytes_28("")
+    assert empty28[0] == 0u8
+    assert empty28[27] == 0u8
+
+    let b28 = pack_bytes_28("Palette Importer")
+    assert b28[0] == 80u8
+    assert b28[15] == 114u8
+    assert b28[16] == 0u8
+    assert b28[27] == 0u8
+
+    let long28 = pack_bytes_28("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    assert long28[0] == 65u8
+    assert long28[26] == 48u8
+    assert long28[27] == 0u8
+
+    let utf28 = pack_bytes_28("aaaaaaaaaaaaaaaaaaaaaaaaaaé")
+    assert utf28[25] == 97u8
+    assert utf28[26] == 0u8
+    assert utf28[27] == 0u8
+
+    let empty32 = pack_bytes_32("")
+    assert empty32[0] == 0u8
+    assert empty32[31] == 0u8
+
+    let b32 = pack_bytes_32("Blood Engine v1.0")
+    assert b32[0] == 66u8
+    assert b32[16] == 48u8
+    assert b32[17] == 0u8
+    assert b32[31] == 0u8
+
+    let long32 = pack_bytes_32("0123456789012345678901234567890123456789")
+    assert long32[0] == 48u8
+    assert long32[30] == 48u8
+    assert long32[31] == 0u8
+
+    let utf32 = pack_bytes_32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé")
+    assert utf32[29] == 97u8
+    assert utf32[30] == 0u8
+    assert utf32[31] == 0u8
+}
+
+test "gen_c_header emits M7 structs, full offset asserts, and gfx_submit_m7_state prototype" {
+    let h = gen_c_header()
+
+    assert h.contains("typedef struct ExtensionInfo {")
+    assert h.contains("_Static_assert(sizeof(ExtensionInfo) == 64, \"ExtensionInfo: size\");")
+    assert h.contains("_Static_assert(_Alignof(ExtensionInfo) == 4, \"ExtensionInfo: align\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, ext_index) == 0, \"ExtensionInfo.ext_index: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, api_major) == 4, \"ExtensionInfo.api_major: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, api_minor) == 6, \"ExtensionInfo.api_minor: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, enabled) == 8, \"ExtensionInfo.enabled: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, has_panel) == 9, \"ExtensionInfo.has_panel: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, has_gizmo) == 10, \"ExtensionInfo.has_gizmo: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, has_importer) == 11, \"ExtensionInfo.has_importer: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, id) == 12, \"ExtensionInfo.id: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExtensionInfo, title) == 36, \"ExtensionInfo.title: offset\");")
+
+    assert h.contains("typedef struct HubSdkState {")
+    assert h.contains("_Static_assert(sizeof(HubSdkState) == 128, \"HubSdkState: size\");")
+    assert h.contains("_Static_assert(_Alignof(HubSdkState) == 4, \"HubSdkState: align\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, project_count) == 0, \"HubSdkState.project_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, kit_count) == 4, \"HubSdkState.kit_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, install_count) == 8, \"HubSdkState.install_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, ext_total) == 12, \"HubSdkState.ext_total: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, ext_enabled) == 16, \"HubSdkState.ext_enabled: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, ext_gizmo_lines) == 20, \"HubSdkState.ext_gizmo_lines: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, selected_kit) == 24, \"HubSdkState.selected_kit: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, active_starter_kit) == 25, \"HubSdkState.active_starter_kit: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, hub_tab) == 26, \"HubSdkState.hub_tab: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, show_hub_modal) == 27, \"HubSdkState.show_hub_modal: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, show_ext_gizmos) == 28, \"HubSdkState.show_ext_gizmos: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, act_launch_kit) == 29, \"HubSdkState.act_launch_kit: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, act_scaffold_kit) == 30, \"HubSdkState.act_scaffold_kit: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, act_toggle_ext_idx) == 31, \"HubSdkState.act_toggle_ext_idx: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, active_project_name) == 32, \"HubSdkState.active_project_name: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, install_summary) == 64, \"HubSdkState.install_summary: offset\");")
+    assert h.contains("_Static_assert(offsetof(HubSdkState, last_status_msg) == 96, \"HubSdkState.last_status_msg: offset\");")
+
+    assert h.contains("void gfx_submit_m7_state(const ExtensionInfo* exts, size_t ext_count, HubSdkState* hub_sdk_ui);")
+}
+
+test "gen_hlsl_header omits M7 CPU-only structs" {
+    let h = gen_hlsl_header()
+    assert h.contains("CollaboratorBadge, NetCoDevState, ExtensionInfo, HubSdkState")
+    assert !h.contains("struct ExtensionInfo {")
+    assert !h.contains("struct HubSdkState {")
+}
+

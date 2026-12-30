@@ -1,4 +1,4 @@
-/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M6 CLI modes.
+/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M7 CLI modes.
 namespace blood_editor
 
 priv struct CliConfig {
@@ -13,6 +13,9 @@ priv struct CliConfig {
     priv export_overlay: bool,
     priv net_overlay: bool,
     priv quick_guide: bool,
+    priv hub_overlay: bool,
+    priv extensions_overlay: bool,
+    priv starter_kit: Option<blood_templates.StarterKitId>,
     priv show_navmesh: bool,
     priv show_game_ui: bool,
     priv world_qa: bool,
@@ -69,6 +72,10 @@ extern service Gfx {
         peers: [blood_abi.CollaboratorBadge],
         mut net_ui: blood_abi.NetCoDevState,
     ) -> () = "gfx_submit_m6_state"
+    fn submit_m7_state(
+        exts: [blood_abi.ExtensionInfo],
+        mut hub_sdk_ui: blood_abi.HubSdkState,
+    ) -> () = "gfx_submit_m7_state"
     fn submit_frame(
         cam: blood_abi.CameraFrame,
         post: blood_abi.PostProcessConfig,
@@ -336,13 +343,25 @@ priv fn step_studio_frame(
     let vp_h = if input.viewport_h > 0i32 { input.viewport_h.to_f32() } else { 720.0 }
     let aspect = if vp_h > 0.5 { vp_w / vp_h } else { 16.0 / 9.0 }
 
-    let cam = if bufs.world_mode != 0u8 {
+    let cam = if bufs.m7.active_kit_u8 != 0u8 {
+        if interactive && bufs.mode_2d == 0u8 {
+            update_camera(mut scene, input, safe_dt)
+            sync_camera_to_starter_kit(scene, mut bufs)
+        }
+        bufs.elapsed_s = bufs.elapsed_s + safe_dt
+        step_m7_hot_sim(mut bufs, safe_dt)
+        bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+        let kit_cam = build_starter_kit_frame(mut bufs, aspect, vp_w, vp_h)
+        bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+        kit_cam
+    } else if bufs.world_mode != 0u8 {
         if interactive {
             update_world_camera(mut bufs, input, safe_dt)
         }
         bufs.elapsed_s = bufs.elapsed_s + safe_dt
         step_m4_hot_sim_profiled(mut bufs, safe_dt, input, vp_w, vp_h)
         step_m6_hot_sim(mut bufs, safe_dt)
+        step_m7_hot_sim(mut bufs, safe_dt)
         bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
         extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
         let world_cam = build_open_world_frame(mut bufs, aspect, safe_dt)
@@ -368,6 +387,7 @@ priv fn step_studio_frame(
             }
             step_m3_hot_sim_profiled(mut scene, mut bufs, raw_dt, false)
         }
+        step_m7_hot_sim(mut bufs, safe_dt)
 
         bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
         let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
@@ -383,6 +403,17 @@ priv fn step_studio_frame(
         bufs.particle_instances.clear()
         bufs.debug_lines.clear()
         bufs.ui_quads.clear()
+        if bufs.hud_overlay_mode == 8u8 && bufs.m7.hub_sdk_ui.show_ext_gizmos != 0u8 {
+            let sdk_lines = blood_sdk.extract_sdk_gizmo_lines(
+                bufs.m7.sdk_registry,
+                math.Vec3.new(0.0, 0.4, 0.0),
+                mut bufs.debug_lines,
+                DEBUG_LINES_CAP,
+            )
+            bufs.m7.hub_sdk_ui.ext_gizmo_lines = sdk_lines.to_u32()
+        } else {
+            bufs.m7.hub_sdk_ui.ext_gizmo_lines = 0u32
+        }
 
         let studio_cam = if bufs.mode_2d != 0u8 {
             build_platformer_2d_frame(mut bufs, aspect)
@@ -427,12 +458,18 @@ priv fn step_studio_frame(
     let world_ui = sync_world_to_ui(bufs)
     let (prof_ui, export_ui) = sync_m5_to_ui(bufs)
     let net_ui = sync_m6_to_ui(bufs)
+    sync_m7_to_ui(mut bufs)
 
-    // Submit M4 world overlays, M5 profiler/export, and M6 net/co-dev state BEFORE submit_frame.
+    // Submit M4 world overlays (or Starter Kit HUD quads), M5, M6, and M7 state BEFORE submit_frame.
+    let active_ui_quads = if bufs.m7.active_kit_u8 != 0u8 {
+        bufs.m7.kit_hud_quads.view_of()
+    } else {
+        bufs.ui_quads.view_of()
+    }
     Gfx.submit_world_overlays(
         bufs.particle_instances.view_of(),
         bufs.debug_lines.view_of(),
-        bufs.ui_quads.view_of(),
+        active_ui_quads,
         mut world_ui,
     )
     Gfx.submit_m5_state(
@@ -443,6 +480,10 @@ priv fn step_studio_frame(
     Gfx.submit_m6_state(
         bufs.m6.collab_badges.view_of(),
         mut net_ui,
+    )
+    Gfx.submit_m7_state(
+        bufs.m7.ext_infos.view_of(),
+        mut bufs.m7.hub_sdk_ui,
     )
 
     Gfx.submit_frame(
@@ -465,6 +506,18 @@ priv fn step_studio_frame(
     apply_m4_ui(mut bufs, world_ui)
     apply_m5_ui(mut bufs, prof_ui, export_ui)
     apply_m6_ui(mut bufs, net_ui)
+    apply_m7_ui(mut bufs)
+    let launch_req = bufs.m7.hub_sdk_ui.act_launch_kit
+    if launch_req != 0u8 {
+        bufs.m7.hub_sdk_ui.act_launch_kit = 0u8
+        if blood_templates.kit_from_u8(launch_req) is .Some(kit_id) {
+            activate_starter_kit(mut scene, mut bufs, kit_id)
+            bufs.m7.hub_sdk_ui.show_hub_modal = 0u8
+            if bufs.hud_overlay_mode == 7u8 {
+                bufs.hud_overlay_mode = 0u8
+            }
+        }
+    }
     handle_io_action(io_action, mut scene, mut bufs.logs)
 }
 
@@ -616,7 +669,7 @@ priv fn populate_export_preview(
 priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let width: i32 = 1280i32
     let height: i32 = 720i32
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M6", width, height)
+    let rc = Gfx.init(c"Blood Engine Studio v1.0 (M7)", width, height)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -642,7 +695,11 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.quick_guide {
+    bufs.hud_overlay_mode = if cfg.extensions_overlay {
+        8u8
+    } else if cfg.hub_overlay {
+        7u8
+    } else if cfg.quick_guide {
         6u8
     } else if cfg.net_overlay {
         5u8
@@ -656,8 +713,13 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
         0u8
     }
     bufs.m6.net_ui.show_quick_guide = if cfg.quick_guide { 1u8 } else { 0u8 }
-    apply_sequence_to_scene(mut scene, mut bufs)
-    populate_physics_3d(scene, mut bufs)
+    bufs.m7.hub_sdk_ui.show_hub_modal = if cfg.hub_overlay { 1u8 } else { 0u8 }
+    if cfg.starter_kit is .Some(kit_id) {
+        activate_starter_kit(mut scene, mut bufs, kit_id)
+    } else {
+        apply_sequence_to_scene(mut scene, mut bufs)
+        populate_physics_3d(scene, mut bufs)
+    }
     if cfg.export_overlay {
         if !populate_export_preview(mut bufs, scene, "/tmp/blood_m5_export/preview") {
             return 1u8
@@ -677,11 +739,15 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
         bufs.plugin_snapshot_bytes = blood_script.PLUGIN_SNAPSHOT_BYTES.to_u32()
     }
 
-    let phys_steps = if cfg.physics_steps > 0i32 && cfg.world_mode == 0u8 { cfg.physics_steps.to_u64() } else { 0u64 }
+    let phys_steps = if cfg.physics_steps > 0i32 && cfg.world_mode == 0u8 && bufs.m7.active_kit_u8 == 0u8 {
+        cfg.physics_steps.to_u64()
+    } else {
+        0u64
+    }
     for _ in 0..phys_steps {
         step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, true)
     }
-    if cfg.hud_overlay && cfg.world_mode == 0u8 {
+    if cfg.hud_overlay && cfg.world_mode == 0u8 && bufs.m7.active_kit_u8 == 0u8 {
         if phys_steps == 0u64 {
             step_m3_hot_sim(mut scene, mut bufs, blood_scene.DEFAULT_FIXED_DT, false)
         }
@@ -725,8 +791,16 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
         return 1u8
     }
     let dc = if bufs.mode_2d != 0u8 && bufs.world_mode == 0u8 { bufs.sprites.len() } else { bufs.instances.len() }
-    let ent = scene.world.alive_count()
-    let mode_lbl = if bufs.world_mode != 0u8 { "world" } else if bufs.mode_2d != 0u8 { "2d" } else { "3d" }
+    let ent = active_entity_count(scene, bufs)
+    let mode_lbl = if bufs.m7.active_kit_u8 != 0u8 {
+        starter_kit_mode_label(bufs.m7.active_kit_u8)
+    } else if bufs.world_mode != 0u8 {
+        "world"
+    } else if bufs.mode_2d != 0u8 {
+        "2d"
+    } else {
+        "3d"
+    }
     write_stdout_line("SCREENSHOT_OK path=$out_path mode=$mode_lbl entities=$ent draws=$dc frames=$frame_count phys_steps=$phys_steps")
     0u8
 }
@@ -789,7 +863,7 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M6", 1280i32, 720i32)
+    let rc = Gfx.init(c"Blood Engine Studio v1.0 (M7)", 1280i32, 720i32)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -815,7 +889,11 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
     bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.quick_guide {
+    bufs.hud_overlay_mode = if cfg.extensions_overlay {
+        8u8
+    } else if cfg.hub_overlay {
+        7u8
+    } else if cfg.quick_guide {
         6u8
     } else if cfg.net_overlay {
         5u8
@@ -829,7 +907,12 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
         0u8
     }
     bufs.m6.net_ui.show_quick_guide = if cfg.quick_guide { 1u8 } else { 0u8 }
-    populate_physics_3d(scene, mut bufs)
+    bufs.m7.hub_sdk_ui.show_hub_modal = if cfg.hub_overlay { 1u8 } else { 0u8 }
+    if cfg.starter_kit is .Some(kit_id) {
+        activate_starter_kit(mut scene, mut bufs, kit_id)
+    } else {
+        populate_physics_3d(scene, mut bufs)
+    }
     if cfg.export_overlay {
         let _ok = populate_export_preview(mut bufs, scene, "/tmp/blood_m5_export/preview")
     }
@@ -2286,6 +2369,9 @@ priv fn cli_error(move msg: str) -> CliConfig {
         export_overlay: false,
         net_overlay: false,
         quick_guide: false,
+        hub_overlay: false,
+        extensions_overlay: false,
+        starter_kit: .None,
         show_navmesh: false,
         show_game_ui: false,
         world_qa: false,
@@ -2315,6 +2401,9 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         export_overlay: false,
         net_overlay: false,
         quick_guide: false,
+        hub_overlay: false,
+        extensions_overlay: false,
+        starter_kit: .None,
         show_navmesh: false,
         show_game_ui: false,
         world_qa: false,
@@ -2388,6 +2477,24 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
             cfg.net_overlay = true
         } else if arg == "--quick-guide" {
             cfg.quick_guide = true
+        } else if arg == "--hub-overlay" {
+            cfg.hub_overlay = true
+        } else if arg == "--extensions-overlay" {
+            cfg.extensions_overlay = true
+        } else if arg == "--starter-kit" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing kit slug after --starter-kit (expected fps|third_person|platformer_2d|top_down_rpg)")
+            }
+            let raw = args[i]
+            match blood_templates.parse_starter_kit_slug(raw) {
+                .Some(kit) => {
+                    cfg.starter_kit = .Some(kit)
+                },
+                .None => {
+                    return cli_error("invalid --starter-kit value '$raw' (expected fps|third_person|platformer_2d|top_down_rpg)")
+                },
+            }
         } else if arg == "--navmesh" {
             cfg.show_navmesh = true
         } else if arg == "--game-ui" {
@@ -2482,7 +2589,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--net-overlay] [--quick-guide] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--net-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--starter-kit fps|third_person|platformer_2d|top_down_rpg] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--net-overlay] [--quick-guide] [--hub-overlay] [--extensions-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--net-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {

@@ -1,0 +1,626 @@
+/// Unit tests, zero-allocation `@budget` proofs, and 256-seed `verify.property` tests for `blood_sdk`.
+namespace blood_sdk
+
+priv fn make_sample_manifest(
+    id: str,
+    title: str,
+    version: SemVer,
+    min_engine: SemVer,
+    api_major: u16,
+    api_minor: u16,
+    has_panel: bool,
+    has_gizmo: bool,
+    has_importer: bool,
+    importer_ext: str,
+) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone(),
+        title: title.clone(),
+        author: "Studio Tools",
+        version,
+        min_engine,
+        api_major,
+        api_minor,
+        has_panel,
+        has_gizmo,
+        has_importer,
+        importer_ext: importer_ext.clone(),
+        description: "Sample extension for test verification.",
+    }
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn assert_cstr_matches(buf: [u8], expected: str) {
+    let n = expected.len()
+    assert n < buf.len()
+    for i in 0u64..n {
+        assert buf[i] == expected.byte(i)
+    }
+    assert buf[n] == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// SemVer Unit Tests
+// ---------------------------------------------------------------------------
+
+test "semver parse format and strict rejections" {
+    let v0 = parse_semver("0.0.0")
+    assert v0 == Option.Some(SemVer { major: 0u16, minor: 0u16, patch: 0u16 })
+    assert format_semver(SemVer { major: 0u16, minor: 0u16, patch: 0u16 }) == "0.0.0"
+
+    let v1 = parse_semver("1.23.456")
+    assert v1 == Option.Some(SemVer { major: 1u16, minor: 23u16, patch: 456u16 })
+    assert format_semver(SemVer { major: 1u16, minor: 23u16, patch: 456u16 }) == "1.23.456"
+
+    let vmax = parse_semver("65535.0.65535")
+    assert vmax == Option.Some(SemVer { major: 65535u16, minor: 0u16, patch: 65535u16 })
+    assert format_semver(SemVer { major: 65535u16, minor: 0u16, patch: 65535u16 }) == "65535.0.65535"
+
+    assert parse_semver("") == Option.None
+    assert parse_semver("1.2") == Option.None
+    assert parse_semver("1.2.3.4") == Option.None
+    assert parse_semver("v1.0.0") == Option.None
+    assert parse_semver("1.0.0-alpha") == Option.None
+    assert parse_semver("1.0.0+build") == Option.None
+    assert parse_semver("01.0.0") == Option.None
+    assert parse_semver("1.02.0") == Option.None
+    assert parse_semver("1.0.03") == Option.None
+    assert parse_semver("65536.0.0") == Option.None
+    assert parse_semver("1.65536.0") == Option.None
+    assert parse_semver("1.0.65536") == Option.None
+    assert parse_semver("999999999999999999999.0.0") == Option.None
+    assert parse_semver("1..0") == Option.None
+    assert parse_semver(".1.0") == Option.None
+    assert parse_semver("1.0.") == Option.None
+    assert parse_semver("1.a.0") == Option.None
+    assert parse_semver(" 1.0.0") == Option.None
+    assert parse_semver("1.0.0 ") == Option.None
+}
+
+test "semver compatibility rules" {
+    let host = SemVer { major: 1u16, minor: 2u16, patch: 3u16 }
+    assert semver_compatible(SemVer { major: 1u16, minor: 0u16, patch: 0u16 }, host)
+    assert semver_compatible(SemVer { major: 1u16, minor: 1u16, patch: 99u16 }, host)
+    assert semver_compatible(SemVer { major: 1u16, minor: 2u16, patch: 3u16 }, host)
+    assert !semver_compatible(SemVer { major: 1u16, minor: 2u16, patch: 4u16 }, host)
+    assert !semver_compatible(SemVer { major: 1u16, minor: 3u16, patch: 0u16 }, host)
+    assert !semver_compatible(SemVer { major: 0u16, minor: 9u16, patch: 9u16 }, host)
+    assert !semver_compatible(SemVer { major: 2u16, minor: 0u16, patch: 0u16 }, host)
+}
+
+// ---------------------------------------------------------------------------
+// `.bext.json` Manifest Unit Tests
+// ---------------------------------------------------------------------------
+
+test "bext json serialize and parse roundtrip with escapes" {
+    let m = ExtensionManifest {
+        id: "com.acme.tools",
+        title: "Acme \"Pro\" \\ Kit",
+        author: "Acme Dev",
+        version: SemVer { major: 2u16, minor: 4u16, patch: 10u16 },
+        min_engine: SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        api_major: 1u16,
+        api_minor: 0u16,
+        has_panel: true,
+        has_gizmo: false,
+        has_importer: true,
+        importer_ext: ".gpl",
+        description: "Loads palettes with \"quotes\" and \\ slashes.",
+    }
+    let json = serialize_bext_json(m)
+    match parse_bext_json(json) {
+        Option.Some(rt) => {
+            assert rt.id == m.id
+            assert rt.title == m.title
+            assert rt.author == m.author
+            assert rt.version == m.version
+            assert rt.min_engine == m.min_engine
+            assert rt.api_major == m.api_major
+            assert rt.api_minor == m.api_minor
+            assert rt.has_panel == m.has_panel
+            assert rt.has_gizmo == m.has_gizmo
+            assert rt.has_importer == m.has_importer
+            assert rt.importer_ext == m.importer_ext
+            assert rt.description == m.description
+        }
+        Option.None => assert false,
+    }
+}
+
+test "bext json rejects invalid manifests" {
+    let ok = serialize_bext_json(make_sample_manifest(
+        "com.ok.ext",
+        "OK Ext",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        1u16,
+        0u16,
+        true,
+        false,
+        false,
+        "",
+    ))
+    assert parse_bext_json(ok).is_some()
+
+    // Malformed / non-object
+    assert parse_bext_json("").is_none()
+    assert parse_bext_json("not json").is_none()
+    assert parse_bext_json("[]").is_none()
+    assert parse_bext_json("{}").is_none()
+    assert parse_bext_json("{\"id\":\"a\"}").is_none()
+
+    // Blank id or title
+    let blank_id = serialize_bext_json(make_sample_manifest(
+        "   ",
+        "Valid Title",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        1u16,
+        0u16,
+        true,
+        false,
+        false,
+        "",
+    ))
+    assert parse_bext_json(blank_id).is_none()
+
+    let empty_title = serialize_bext_json(make_sample_manifest(
+        "com.test.empty",
+        "",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        1u16,
+        0u16,
+        false,
+        true,
+        false,
+        "",
+    ))
+    assert parse_bext_json(empty_title).is_none()
+
+    // Zero capabilities enabled
+    let no_caps = serialize_bext_json(make_sample_manifest(
+        "com.test.nocaps",
+        "No Caps",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        1u16,
+        0u16,
+        false,
+        false,
+        false,
+        "",
+    ))
+    assert parse_bext_json(no_caps).is_none()
+
+    // Invalid semver strings and out-of-range API numbers
+    let bad_ver = "{\"id\":\"a\",\"title\":\"b\",\"version\":\"1.0\",\"min_engine\":\"1.0.0\",\"api_major\":1,\"api_minor\":0,\"has_panel\":true,\"has_gizmo\":false,\"has_importer\":false}"
+    assert parse_bext_json(bad_ver).is_none()
+
+    let bad_min = "{\"id\":\"a\",\"title\":\"b\",\"version\":\"1.0.0\",\"min_engine\":\"01.0.0\",\"api_major\":1,\"api_minor\":0,\"has_panel\":true,\"has_gizmo\":false,\"has_importer\":false}"
+    assert parse_bext_json(bad_min).is_none()
+
+    let huge_api = "{\"id\":\"a\",\"title\":\"b\",\"version\":\"1.0.0\",\"min_engine\":\"1.0.0\",\"api_major\":70000,\"api_minor\":0,\"has_panel\":true,\"has_gizmo\":false,\"has_importer\":false}"
+    assert parse_bext_json(huge_api).is_none()
+
+    let bad_bool = "{\"id\":\"a\",\"title\":\"b\",\"version\":\"1.0.0\",\"min_engine\":\"1.0.0\",\"api_major\":1,\"api_minor\":0,\"has_panel\":\"yes\",\"has_gizmo\":false,\"has_importer\":false}"
+    assert parse_bext_json(bad_bool).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Registry & Built-In Extensions Unit Tests
+// ---------------------------------------------------------------------------
+
+test "registry rejects duplicate ids and incompatible versions" {
+    let reg = ExtensionRegistry.new()
+    assert reg.enabled_count() == 0u32
+
+    let ok_m = make_sample_manifest(
+        "com.example.tool",
+        "Tool",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SDK_HOST_MAJOR,
+        SDK_HOST_MINOR,
+        true,
+        false,
+        false,
+        "",
+    )
+    let r1 = reg.register_manifest(ok_m)
+    assert r1 == Result.Ok(0u32)
+    assert reg.enabled_count() == 1u32
+
+    let dup_m = make_sample_manifest(
+        "com.example.tool",
+        "Tool Dup",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SDK_HOST_MAJOR,
+        SDK_HOST_MINOR,
+        true,
+        false,
+        false,
+        "",
+    )
+    assert reg.register_manifest(dup_m).is_err()
+
+    let bad_major = make_sample_manifest(
+        "com.example.major2",
+        "Major 2",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SDK_HOST_MAJOR + 1u16,
+        0u16,
+        true,
+        false,
+        false,
+        "",
+    )
+    assert reg.register_manifest(bad_major).is_err()
+
+    let bad_minor = make_sample_manifest(
+        "com.example.minor_hi",
+        "Minor Hi",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SDK_HOST_MAJOR,
+        SDK_HOST_MINOR + 1u16,
+        true,
+        false,
+        false,
+        "",
+    )
+    assert reg.register_manifest(bad_minor).is_err()
+
+    let bad_engine = make_sample_manifest(
+        "com.example.new_eng",
+        "New Engine",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 2u16, patch: 0u16 },
+        SDK_HOST_MAJOR,
+        SDK_HOST_MINOR,
+        false,
+        true,
+        false,
+        "",
+    )
+    assert reg.register_manifest(bad_engine).is_err()
+
+    let bad_caps = make_sample_manifest(
+        "com.example.empty",
+        "Empty",
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SemVer { major: 1u16, minor: 0u16, patch: 0u16 },
+        SDK_HOST_MAJOR,
+        SDK_HOST_MINOR,
+        false,
+        false,
+        false,
+        "",
+    )
+    assert reg.register_manifest(bad_caps).is_err()
+
+    assert reg.entries.len() == 1u64
+}
+
+test "default registry ships 4 builtin extensions toggle counts and valley bookmarks" {
+    let reg = build_default_registry()
+    assert reg.entries.len() == 4u64
+    assert reg.enabled_count() == 4u32
+    assert reg.bookmarks.len() == 3u64
+
+    assert reg.entries[0u64].manifest.id == "com.blood.grid_snap"
+    assert reg.entries[0u64].manifest.title == "Grid & Snap Gizmo"
+    assert reg.entries[0u64].manifest.has_panel && reg.entries[0u64].manifest.has_gizmo
+
+    assert reg.entries[1u64].manifest.id == "com.blood.lod_audit"
+    assert reg.entries[1u64].manifest.title == "LOD & Tri Budget"
+    assert reg.entries[1u64].manifest.has_panel && reg.entries[1u64].manifest.has_gizmo
+
+    assert reg.entries[2u64].manifest.id == "com.blood.palette_imp"
+    assert reg.entries[2u64].manifest.title == "Palette Importer"
+    assert reg.entries[2u64].manifest.has_panel && reg.entries[2u64].manifest.has_importer
+    assert reg.entries[2u64].manifest.importer_ext == ".hex"
+
+    assert reg.entries[3u64].manifest.id == "com.blood.cam_bookmarks"
+    assert reg.entries[3u64].manifest.title == "Camera Bookmarks"
+    assert reg.entries[3u64].manifest.has_panel && reg.entries[3u64].manifest.has_gizmo
+
+    // Verify all 4 IDs/titles pack losslessly into fixed ABI arrays.
+    let infos: Vec<blood_abi.ExtensionInfo> = Vec.with_capacity(8u64)
+    let written = fill_extension_infos(reg, mut infos, 8u64)
+    assert written == 4u64
+    assert_cstr_matches(infos[0u64].id, "com.blood.grid_snap")
+    assert_cstr_matches(infos[0u64].title, "Grid & Snap Gizmo")
+    assert_cstr_matches(infos[3u64].id, "com.blood.cam_bookmarks")
+    assert_cstr_matches(infos[3u64].title, "Camera Bookmarks")
+    assert infos[2u64].has_importer == 1u8
+    assert infos[2u64].has_gizmo == 0u8
+
+    // Full gizmo lines = 14 (grid) + 16 (2 octagons) + 24 (3 bookmarks * 8) = 54.
+    let lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(128u64)
+    let center = math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+    let all_n = extract_sdk_gizmo_lines(reg, center, mut lines, 128u64)
+    assert all_n == 54u64
+
+    assert reg.toggle_by_index(0u64)
+    assert reg.enabled_count() == 3u32
+    lines.clear()
+    assert extract_sdk_gizmo_lines(reg, center, mut lines, 128u64) == 40u64
+
+    assert reg.set_enabled("com.blood.lod_audit", false)
+    assert reg.enabled_count() == 2u32
+    lines.clear()
+    assert extract_sdk_gizmo_lines(reg, center, mut lines, 128u64) == 24u64
+
+    assert reg.set_enabled("com.blood.cam_bookmarks", false)
+    assert reg.enabled_count() == 1u32
+    lines.clear()
+    assert extract_sdk_gizmo_lines(reg, center, mut lines, 128u64) == 0u64
+
+    assert !reg.set_enabled("com.blood.missing", true)
+    assert !reg.toggle_by_index(99u64)
+    assert reg.enabled_count() == 1u32
+
+    // Capped extraction never overflows max_lines and preserves pre-existing lines.
+    assert reg.set_enabled("com.blood.grid_snap", true)
+    lines.clear()
+    let capped_n = extract_sdk_gizmo_lines(reg, center, mut lines, 5u64)
+    assert capped_n == 5u64
+    assert lines.len() == 5u64
+    let extra_n = extract_sdk_gizmo_lines(reg, center, mut lines, 5u64)
+    assert extra_n == 0u64
+    assert lines.len() == 5u64
+
+    // Capped ExtensionInfo extraction clears old content first.
+    let cap_infos = fill_extension_infos(reg, mut infos, 2u64)
+    assert cap_infos == 2u64
+    assert infos.len() == 2u64
+    assert infos[0u64].ext_index == 0u32
+    assert infos[1u64].ext_index == 1u32
+}
+
+// ---------------------------------------------------------------------------
+// `.hex` and `.gpl` Palette Importer Tests
+// ---------------------------------------------------------------------------
+
+test "import hex and gpl palettes and reject invalid input" {
+    let hex_txt = "# Valley sunset\r\n#FF8000\r\n00ff80\n  #0000FF  \n\n#FFFFFF\n"
+    match import_hex_palette("Sunset", hex_txt) {
+        Option.Some(pal) => {
+            assert pal.name == "Sunset"
+            assert pal.colors.len() == 4u64
+            assert approx_eq(pal.colors[0u64].x, 1.0f32, 0.004f32)
+            assert approx_eq(pal.colors[0u64].y, 128.0f32 / 255.0f32, 0.004f32)
+            assert approx_eq(pal.colors[0u64].z, 0.0f32, 0.004f32)
+            assert approx_eq(pal.colors[1u64].x, 0.0f32, 0.004f32)
+            assert approx_eq(pal.colors[1u64].y, 1.0f32, 0.004f32)
+            assert approx_eq(pal.colors[1u64].z, 128.0f32 / 255.0f32, 0.004f32)
+            assert approx_eq(pal.colors[2u64].z, 1.0f32, 0.004f32)
+            assert approx_eq(pal.colors[3u64].x, 1.0f32, 0.004f32)
+        }
+        Option.None => assert false,
+    }
+
+    let gpl_txt = "GIMP Palette\nName: Blood Valley\nColumns: 4\n# Generated swatches\n255   0 128\tCoral Pink\n 16  32  64 Deep Slate\n0 255 0\n"
+    match import_hex_palette("Blood Valley", gpl_txt) {
+        Option.Some(pal) => {
+            assert pal.name == "Blood Valley"
+            assert pal.colors.len() == 3u64
+            assert approx_eq(pal.colors[0u64].x, 1.0f32, 0.004f32)
+            assert approx_eq(pal.colors[0u64].y, 0.0f32, 0.004f32)
+            assert approx_eq(pal.colors[0u64].z, 128.0f32 / 255.0f32, 0.004f32)
+            assert approx_eq(pal.colors[1u64].x, 16.0f32 / 255.0f32, 0.004f32)
+            assert approx_eq(pal.colors[1u64].y, 32.0f32 / 255.0f32, 0.004f32)
+            assert approx_eq(pal.colors[1u64].z, 64.0f32 / 255.0f32, 0.004f32)
+            assert approx_eq(pal.colors[2u64].y, 1.0f32, 0.004f32)
+        }
+        Option.None => assert false,
+    }
+
+    assert import_hex_palette("Empty", "").is_none()
+    assert import_hex_palette("Blank", "   \n\t\r\n").is_none()
+    assert import_hex_palette("Comments", "# just a comment\n#GGGGGG\n#12345\n").is_none()
+    assert import_hex_palette("HeaderOnly", "GIMP Palette\nName: None\nColumns: 2\n").is_none()
+    assert import_hex_palette("OutOfRange", "256 0 0 Bad\n-1 10 20 Neg\n12 34\n").is_none()
+    assert import_hex_palette("TrailingGarbage", "#11223344\nabcdefg\n").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn run_sdk_gizmos_budget(
+    reg: ExtensionRegistry,
+    center: math.Vec3,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let total = 0u64
+    for _ in 0u32..16u32 {
+        out_lines.clear()
+        total = extract_sdk_gizmo_lines(reg, center, mut out_lines, max_lines)
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_ext_infos_budget(
+    reg: ExtensionRegistry,
+    mut out_infos: Vec<blood_abi.ExtensionInfo>,
+    max_infos: u64,
+) -> u64 {
+    let total = 0u64
+    for _ in 0u32..16u32 {
+        total = fill_extension_infos(reg, mut out_infos, max_infos)
+    }
+    total
+}
+
+test "budget_zero_alloc_sdk_gizmos" {
+    let reg = build_default_registry()
+    let center = math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+    let lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(128u64)
+    let _warm = extract_sdk_gizmo_lines(reg, center, mut lines, 128u64)
+    let emitted = run_sdk_gizmos_budget(reg, center, mut lines, 128u64)
+    assert emitted == 54u64
+    assert lines.len() == 54u64
+}
+
+test "budget_zero_alloc_ext_infos" {
+    let reg = build_default_registry()
+    let infos: Vec<blood_abi.ExtensionInfo> = Vec.with_capacity(8u64)
+    let _warm = fill_extension_infos(reg, mut infos, 8u64)
+    let count = run_ext_infos_budget(reg, mut infos, 8u64)
+    assert count == 4u64
+    assert infos.len() == 4u64
+    assert infos[0u64].ext_index == 0u32
+    assert infos[0u64].enabled == 1u8
+    assert infos[0u64].id[0u64] == 99u8
+}
+
+// ---------------------------------------------------------------------------
+// 256-seed `verify.property` Tests
+// ---------------------------------------------------------------------------
+
+test "property: semver compatibility monotonicity and parse roundtrip" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "semver_compat_monotonicity") { mut t =>
+        let maj = t.uint_span(0u64, 5u64).to_u16()
+        let req_min = t.uint_span(0u64, 200u64).to_u16()
+        let req_pat = t.uint_span(0u64, 200u64).to_u16()
+        let d_min = t.uint_span(0u64, 50u64).to_u16()
+        let d_pat = t.uint_span(0u64, 50u64).to_u16()
+        let h1_min = t.uint_span(0u64, 200u64).to_u16()
+        let h1_pat = t.uint_span(0u64, 200u64).to_u16()
+
+        let req = SemVer { major: maj, minor: req_min, patch: req_pat }
+        let h1 = SemVer { major: maj, minor: h1_min, patch: h1_pat }
+        let h2 = SemVer {
+            major: maj,
+            minor: h1_min + d_min,
+            patch: if d_min > 0u16 {
+                t.uint_span(0u64, 200u64).to_u16()
+            } else {
+                h1_pat + d_pat
+            },
+        }
+
+        // Reflexivity and format/parse roundtrip.
+        if !semver_compatible(req, req) {
+            return false
+        }
+        if parse_semver(format_semver(req)) != Option.Some(req) {
+            return false
+        }
+        if parse_semver(format_semver(h1)) != Option.Some(h1) {
+            return false
+        }
+        if parse_semver(format_semver(h2)) != Option.Some(h2) {
+            return false
+        }
+
+        // Monotonicity: if h1 satisfies req and h2 >= h1 on the same major, h2 satisfies req.
+        if semver_compatible(req, h1) && !semver_compatible(req, h2) {
+            return false
+        }
+
+        // Major version isolation: different major must never be compatible.
+        let other_major = SemVer { major: maj + 1u16, minor: h2.minor, patch: h2.patch }
+        !semver_compatible(req, other_major)
+    }
+}
+
+test "property: bext json manifest serialize and parse roundtrip" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "bext_json_roundtrip") { mut t =>
+        let tok_alpha: str = "abcdefghijklmnopqrstuvwxyz0123456789_.-"
+        let tok_alen = tok_alpha.len()
+        let id: str = "com.ext."
+        let id_extra = t.uint_span(1u64, 12u64)
+        for _i in 0u64..id_extra {
+            id.push_byte(tok_alpha.byte(t.uint_span(0u64, tok_alen - 1u64)) & 127u8)
+        }
+
+        let txt_alpha: str = "abcxyz ABC 0123_-:/\"\\"
+        let txt_alen = txt_alpha.len()
+
+        let title: str = "T"
+        let title_len = t.uint_span(1u64, 18u64)
+        for _i in 0u64..title_len {
+            title.push_byte(txt_alpha.byte(t.uint_span(0u64, txt_alen - 1u64)) & 127u8)
+        }
+
+        let author: str = "A"
+        let author_len = t.uint_span(1u64, 14u64)
+        for _i in 0u64..author_len {
+            author.push_byte(txt_alpha.byte(t.uint_span(0u64, txt_alen - 1u64)) & 127u8)
+        }
+
+        let desc: str = "D"
+        let desc_len = t.uint_span(1u64, 24u64)
+        for _i in 0u64..desc_len {
+            desc.push_byte(txt_alpha.byte(t.uint_span(0u64, txt_alen - 1u64)) & 127u8)
+        }
+
+        let version = SemVer {
+            major: t.uint_span(0u64, 20u64).to_u16(),
+            minor: t.uint_span(0u64, 200u64).to_u16(),
+            patch: t.uint_span(0u64, 500u64).to_u16(),
+        }
+        let min_engine = SemVer {
+            major: t.uint_span(0u64, 5u64).to_u16(),
+            minor: t.uint_span(0u64, 50u64).to_u16(),
+            patch: t.uint_span(0u64, 50u64).to_u16(),
+        }
+        let api_major = t.uint_span(0u64, 65535u64).to_u16()
+        let api_minor = t.uint_span(0u64, 65535u64).to_u16()
+
+        // Ensure at least one capability flag is true (`mask` in 1..=7).
+        let cap_mask = t.uint_span(1u64, 7u64)
+        let has_panel = (cap_mask & 1u64) != 0u64
+        let has_gizmo = (cap_mask & 2u64) != 0u64
+        let has_importer = (cap_mask & 4u64) != 0u64
+        let importer_ext = if has_importer {
+            if (seed & 1u64) == 0u64 { ".hex" } else { ".gpl" }
+        } else {
+            ""
+        }
+
+        let m = ExtensionManifest {
+            id,
+            title,
+            author,
+            version,
+            min_engine,
+            api_major,
+            api_minor,
+            has_panel,
+            has_gizmo,
+            has_importer,
+            importer_ext,
+            description: desc,
+        }
+        let json = serialize_bext_json(m)
+        match parse_bext_json(json) {
+            Option.Some(rt) => {
+                rt.id == m.id
+                    && rt.title == m.title
+                    && rt.author == m.author
+                    && rt.version == m.version
+                    && rt.min_engine == m.min_engine
+                    && rt.api_major == m.api_major
+                    && rt.api_minor == m.api_minor
+                    && rt.has_panel == m.has_panel
+                    && rt.has_gizmo == m.has_gizmo
+                    && rt.has_importer == m.has_importer
+                    && rt.importer_ext == m.importer_ext
+                    && rt.description == m.description
+            }
+            Option.None => false,
+        }
+    }
+}

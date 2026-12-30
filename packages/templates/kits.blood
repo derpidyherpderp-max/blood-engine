@@ -1,0 +1,1468 @@
+/// 4 playable Genre Starter Kits (FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG)
+/// with scenes, lighting, cameras, conflict-free InputMaps, retained `.bui.json` HUDs,
+/// sandboxed Lua scripts, compiled Blueprint programs, and zero-allocation hot step/HUD extractors.
+namespace blood_templates
+
+// Built-in procedural mesh IDs matching `blood_assets` (`0..=5`; `6` is gizmo axis, unused here).
+priv const MESH_CUBE: u32 = 0u32
+priv const MESH_SPHERE: u32 = 1u32
+priv const MESH_PLANE: u32 = 2u32
+priv const MESH_CYLINDER: u32 = 3u32
+priv const MESH_CAPSULE: u32 = 4u32
+priv const MESH_TORUS: u32 = 5u32
+
+// Light kinds matching `blood_abi.GpuLight.kind` and `blood_ecs.LightComp.kind`.
+priv const LIGHT_KIND_DIR: u32 = 0u32
+priv const LIGHT_KIND_POINT: u32 = 1u32
+
+// Maximum retained UI nodes handled by stack-buffered zero-alloc HUD layout.
+priv const MAX_HUD_NODES: u64 = 64u64
+priv const MAX_UI_LABEL_BYTES: u64 = 24u64
+
+// 2D Platformer tilemap geometry matching `blood_render.Tilemap2D`.
+priv const PLATFORMER_TILE_W: u32 = 24u32
+priv const PLATFORMER_TILE_H: u32 = 12u32
+priv const PLATFORMER_ORIGIN_X: f32 = -12.0
+priv const PLATFORMER_ORIGIN_Y: f32 = -6.0
+
+// Fixed simulation step clamp for deterministic animation updates.
+priv const MAX_HOT_DT: f32 = 0.1
+
+/// Stable identifier for the 4 built-in Genre Starter Kits.
+@derive(Copy, Eq, Hash, Show)
+pub enum StarterKitId {
+    FpsArena
+    ThirdPersonAction
+    Platformer2D
+    TopDownRpg
+}
+
+/// Converts a [[StarterKitId]] into its ABI wire tag (`1..=4`).
+pub fn kit_to_u8(id: StarterKitId) -> u8 {
+    match id {
+        .FpsArena => 1u8
+        .ThirdPersonAction => 2u8
+        .Platformer2D => 3u8
+        .TopDownRpg => 4u8
+    }
+}
+
+/// Converts an ABI wire tag (`1..=4`) back into a [[StarterKitId]].
+pub fn kit_from_u8(v: u8) -> Option<StarterKitId> {
+    match v {
+        1u8 => .Some(.FpsArena)
+        2u8 => .Some(.ThirdPersonAction)
+        3u8 => .Some(.Platformer2D)
+        4u8 => .Some(.TopDownRpg)
+        _ => .None
+    }
+}
+
+/// Parses a CLI/Hub starter kit slug into its canonical [[StarterKitId]].
+pub fn parse_starter_kit_slug(slug: str) -> Option<StarterKitId> {
+    if slug == "fps" || slug == "fps_arena" {
+        .Some(.FpsArena)
+    } else if slug == "third_person" || slug == "third_person_action" {
+        .Some(.ThirdPersonAction)
+    } else if slug == "platformer_2d" || slug == "2d_platformer" {
+        .Some(.Platformer2D)
+    } else if slug == "top_down_rpg" || slug == "rpg" {
+        .Some(.TopDownRpg)
+    } else {
+        .None
+    }
+}
+
+/// Static catalog metadata describing a playable Genre Starter Kit.
+pub struct StarterKitMeta {
+    pub id: StarterKitId
+    pub slug: str
+    pub title: str
+    pub genre: str
+    pub is_2d: bool
+    pub description: str
+    pub default_project_name: str
+    pub hud_summary: str
+    pub controls_summary: str
+}
+
+/// Returns the catalog metadata for all 4 built-in Genre Starter Kits.
+pub fn all_starter_kits() -> Vec<StarterKitMeta> {
+    [
+        StarterKitMeta {
+            id: .FpsArena
+            slug: "fps_arena"
+            title: "FPS Arena"
+            genre: "First-Person Shooter"
+            is_2d: false
+            description: "Symmetric cyber-steel cover arena with center bridge, hovering golden target orbs, team spawn beacons, and crosshair HUD."
+            default_project_name: "NeonArena"
+            hud_summary: "HP 100 | AMMO 24/96 | SCORE 1200 | Center Crosshair"
+            controls_summary: "WASD Move | Space Jump | LMB Fire | RMB Aim | R Reload | Shift Sprint | C Crouch | E Interact | Esc Menu"
+        }
+        StarterKitMeta {
+            id: .ThirdPersonAction
+            slug: "third_person_action"
+            title: "Third-Person Action"
+            genre: "Action Adventure"
+            is_2d: false
+            description: "Sandstone temple courtyard with armored hero rig, sword and shield props, amber braziers, sentinel enemies, and trailing follow camera."
+            default_project_name: "TempleVanguard"
+            hud_summary: "HP 88/100 | STAMINA 72% | COMBO X4 | OBJ: Clear Sentinels"
+            controls_summary: "WASD Move | Space Dodge | LMB Attack | RMB Block | Q Lock-On | E Special | Shift Sprint | F Interact | Esc Menu"
+        }
+        StarterKitMeta {
+            id: .Platformer2D
+            slug: "platformer_2d"
+            title: "2D Platformer"
+            genre: "Side-Scrolling 2D"
+            is_2d: true
+            description: "Sunlit auto-tiled 24x12 Tilemap2D course with clouds, rolling hills, glowing Light2D torches, bobbing coins, moving platform, hero, and goal flag."
+            default_project_name: "SunlitHop"
+            hud_summary: "WORLD 1-1 | COINS 06 | LIVES 3"
+            controls_summary: "A/D or Left/Right Move | Space or Up Jump | S Crouch | Shift Dash | E Interact | Esc Pause"
+        }
+        StarterKitMeta {
+            id: .TopDownRpg
+            slug: "top_down_rpg"
+            title: "Top-Down RPG"
+            genre: "Isometric Action RPG"
+            is_2d: false
+            description: "Dark-moss forest clearing framed by ruins and canopies, three arcane crystal shrines, hero, NPCs, treasure chest, quest tracker, and minimap."
+            default_project_name: "ShrineKeeper"
+            hud_summary: "HP 86/100 | MP 64/100 | XP 450/1000 | QUEST: Activate 3 Shrines | Minimap"
+            controls_summary: "WASD Move | LMB Attack | RMB Spell | Q Potion | E Interact | Space Dodge | F Journal | Shift Sprint | Esc Menu"
+        }
+    ]
+}
+
+/// Complete playable runtime state for a loaded Genre Starter Kit.
+pub struct StarterKitRuntime {
+    pub id: StarterKitId
+    pub is_2d: bool
+    pub scene: blood_scene.SceneDoc
+    pub lights: Vec<blood_abi.GpuLight>
+    pub tilemap: blood_render.Tilemap2D
+    pub sprites: Vec<blood_abi.Sprite2DInstance>
+    pub lights_2d: Vec<blood_abi.Light2DInstance>
+    pub ui_doc: blood_ui_game.UiDocument
+    pub input_map: blood_ui_game.InputMap
+    pub lua_source: str
+    pub bp_program: blood_script.BpProgram
+    pub cam_pos: math.Vec3
+    pub cam_yaw: f32
+    pub cam_pitch: f32
+    pub cam_fov_deg: f32
+    pub sim_time: f32
+    pub score: u32
+    pub primary_entity_ids: Vec<blood_ecs.EntityId>
+    pub animated_base_y: Vec<f32>
+    pub ambient_tint: math.Vec3
+    pub sun_dir: math.Vec3
+    pub animated_sprite_indices: Vec<u64>
+    pub animated_sprite_base_x: Vec<f32>
+    pub animated_sprite_base_y: Vec<f32>
+}
+
+priv fn make_dir_light(dir: math.Vec3, r: f32, g: f32, b: f32, intensity: f32) -> blood_abi.GpuLight {
+    let n = dir.normalize_or_zero()
+    blood_abi.GpuLight {
+        px: 0.0, py: 14.0, pz: 0.0, range: 0.0
+        r, g, b, intensity
+        dx: n.x, dy: n.y, dz: n.z, kind: LIGHT_KIND_DIR
+    }
+}
+
+priv fn make_point_light(
+    px: f32, py: f32, pz: f32,
+    range: f32,
+    r: f32, g: f32, b: f32,
+    intensity: f32,
+) -> blood_abi.GpuLight {
+    blood_abi.GpuLight {
+        px, py, pz, range
+        r, g, b, intensity
+        dx: 0.0, dy: -1.0, dz: 0.0, kind: LIGHT_KIND_POINT
+    }
+}
+
+priv fn add_scene_light(
+    mut scene: blood_scene.SceneDoc,
+    name: str,
+    px: f32, py: f32, pz: f32,
+    kind: u8,
+    r: f32, g: f32, b: f32,
+    intensity: f32,
+    range: f32,
+) {
+    let id = scene.world.spawn(name)
+    let _sl = scene.world.set_local(id, blood_ecs.TransformLocal {
+        px, py, pz
+        rx: 0.0, ry: 0.0, rz: 0.0, rw: 1.0
+        sx: 1.0, sy: 1.0, sz: 1.0
+    })
+    scene.world.lights.insert(id, blood_ecs.LightComp {
+        kind, r, g, b, intensity, range
+    })
+}
+
+priv fn make_ui_node(
+    id: u32,
+    parent: i32,
+    anchor: blood_ui_game.UiAnchor,
+    flex: blood_ui_game.FlexDirection,
+    kind: blood_ui_game.UiWidgetKind,
+    x: f32, y: f32, w: f32, h: f32,
+    padding: f32, gap: f32,
+    r: f32, g: f32, b: f32, a: f32,
+    border_px: f32,
+    value: f32,
+    label: str,
+) -> blood_ui_game.UiNode {
+    blood_ui_game.UiNode {
+        id, parent, anchor, flex, kind
+        x, y, w, h, padding, gap
+        r, g, b, a, border_px, value, label: label.clone()
+    }
+}
+
+priv fn push_sprite_2d(
+    mut out: Vec<blood_abi.Sprite2DInstance>,
+    x: f32, y: f32, w: f32, h: f32,
+    r: f32, g: f32, b: f32, a: f32,
+    tex_id: u32,
+    z_order: i32,
+    flags: u32,
+) {
+    out.push(blood_abi.Sprite2DInstance {
+        x, y, w, h
+        r, g, b, a
+        u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0
+        tex_id
+        tile_mask: 0u32
+        z_order
+        flags
+    })
+}
+
+priv fn push_torch_2d(
+    mut sprites: Vec<blood_abi.Sprite2DInstance>,
+    mut lights_2d: Vec<blood_abi.Light2DInstance>,
+    tx: f32,
+    base_y: f32,
+) {
+    // Wood sconce post, soft radial glow halo, and crisp flame circle.
+    push_sprite_2d(mut sprites, tx - 0.08, base_y, 0.16, 1.05, 0.30, 0.19, 0.12, 1.0, 0u32, 8, 0u32)
+    push_sprite_2d(mut sprites, tx - 1.25, base_y - 0.10, 2.50, 2.50, 1.0, 0.72, 0.24, 0.68, blood_render.TEX_SOFT_GLOW, 9, 0u32)
+    push_sprite_2d(mut sprites, tx - 0.17, base_y + 0.94, 0.34, 0.40, 1.0, 0.92, 0.46, 1.0, blood_render.TEX_SOFT_CIRCLE, 11, 0u32)
+    lights_2d.push((blood_render.Light2D {
+        x: tx, y: base_y + 1.08, radius: 4.8, falloff: 1.45
+        r: 1.0, g: 0.76, b: 0.36, intensity: 1.45, kind: .Point
+    }).to_abi())
+}
+
+priv fn fallback_bp_program(name: str, base_y: f32, amp: f32, freq: f32, sfx_threshold: f32) -> blood_script.BpProgram {
+    let graph = blood_script.build_bob_blueprint(name.clone(), base_y, amp, freq, sfx_threshold)
+    match try blood_script.compile_blueprint(graph) {
+        .Ok(prog) => prog
+        .Err(_) => {
+            let code: Vec<blood_script.BpInstr> = [
+                blood_script.BpInstr.new(.LoadElapsed, 4u16, 0u16, 0u16, 0u16, 0.0, 0u32)
+                blood_script.BpInstr.new(.LoadConst, 5u16, 0u16, 0u16, 0u16, base_y, 0u32)
+                blood_script.BpInstr.new(.EmitSetPosY, 0u16, 5u16, 0u16, 0u16, 0.0, 0u32)
+                blood_script.BpInstr.new(.Halt, 0u16, 0u16, 0u16, 0u16, 0.0, 0u32)
+            ]
+            blood_script.BpProgram {
+                name: name.clone()
+                code
+                reg_count: 6u32
+                var_count: 0u32
+            }
+        }
+    }
+}
+
+priv fn spawn_hero_biped(
+    mut scene: blood_scene.SceneDoc,
+    prefix: str,
+    pos: math.Vec3,
+    torso_color: math.Vec3,
+    accent_color: math.Vec3,
+    with_weapons: bool,
+) -> blood_ecs.EntityId {
+    let torso = scene.spawn_mesh_entity(
+        std.text.concat(prefix, " Torso"),
+        blood_ecs.EntityId.NULL,
+        MESH_CAPSULE,
+        pos,
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.76, 0.68, 0.56),
+        torso_color,
+        0.46, 0.28, 0.0,
+    )
+    let _head = scene.spawn_mesh_entity(
+        std.text.concat(prefix, " Head"),
+        torso,
+        MESH_SPHERE,
+        math.Vec3.new(0.0, 1.08, 0.0),
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.68, 0.68, 0.68),
+        accent_color,
+        0.74, 0.22, 0.08,
+    )
+    let _visor = scene.spawn_mesh_entity(
+        std.text.concat(prefix, " Visor"),
+        torso,
+        MESH_CUBE,
+        math.Vec3.new(0.0, 1.12, -0.28),
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.46, 0.14, 0.18),
+        math.Vec3.new(0.16, 0.90, 1.0),
+        0.20, 0.14, 1.1,
+    )
+    if with_weapons {
+        let _sword = scene.spawn_mesh_entity(
+            std.text.concat(prefix, " Sword"),
+            torso,
+            MESH_CUBE,
+            math.Vec3.new(0.68, 0.30, -0.22),
+            math.Quat.from_euler(.Yxz, 0.0, -0.22, -0.18),
+            math.Vec3.new(0.13, 1.48, 0.20),
+            math.Vec3.new(1.0, 0.84, 0.24),
+            0.90, 0.16, 0.40,
+        )
+        let _shield = scene.spawn_mesh_entity(
+            std.text.concat(prefix, " Shield"),
+            torso,
+            MESH_CYLINDER,
+            math.Vec3.new(-0.66, 0.12, -0.20),
+            math.Quat.from_euler(.Yxz, 0.18, 1.5707964, 0.0),
+            math.Vec3.new(0.84, 0.12, 0.84),
+            math.Vec3.new(0.10, 0.72, 0.78),
+            0.66, 0.24, 0.08,
+        )
+    }
+    torso
+}
+
+priv fn build_fps_arena_kit() -> StarterKitRuntime {
+    let scene = blood_scene.SceneDoc.new("FPS Arena")
+    scene.world.reserve_entities(32u64)
+    let cam_pos = math.Vec3.new(0.0, 1.85, 11.2)
+    let cam_yaw = 0.0
+    let cam_pitch = -0.06
+    let cam_fov_deg = 68.0
+    scene.camera_pos = cam_pos
+    scene.camera_yaw = cam_yaw
+    scene.camera_pitch = cam_pitch
+
+    let sun_dir = math.Vec3.new(0.32, 0.85, 0.42).normalize_or_zero()
+    let ambient_tint = math.Vec3.new(0.30, 0.36, 0.48)
+
+    // Cyber-steel arena floor (32x32 m).
+    let _floor = scene.spawn_mesh_entity(
+        "Arena Floor", blood_ecs.EntityId.NULL, MESH_PLANE,
+        math.Vec3.new(0.0, 0.0, 0.0), math.Quat.IDENTITY, math.Vec3.new(3.2, 1.0, 3.2),
+        math.Vec3.new(0.20, 0.24, 0.32), 0.36, 0.40, 0.0,
+    )
+
+    // 6 symmetric cyan/crimson cover pillars and barriers.
+    let cyan_steel = math.Vec3.new(0.14, 0.72, 0.92)
+    let cyan_cover = math.Vec3.new(0.16, 0.84, 0.98)
+    let crimson_steel = math.Vec3.new(0.88, 0.18, 0.26)
+    let crimson_cover = math.Vec3.new(0.96, 0.24, 0.32)
+
+    let _c1 = scene.spawn_mesh_entity(
+        "Cyan Pillar L", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(-4.8, 2.2, 3.8), math.Quat.IDENTITY, math.Vec3.new(1.5, 4.4, 1.5),
+        cyan_steel, 0.45, 0.28, 0.16,
+    )
+    let _c2 = scene.spawn_mesh_entity(
+        "Cyan Barrier L", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(-2.9, 0.65, 5.2), math.Quat.IDENTITY, math.Vec3.new(2.7, 1.3, 0.62),
+        cyan_cover, 0.32, 0.24, 0.28,
+    )
+    let _c3 = scene.spawn_mesh_entity(
+        "Cyan Pillar Far", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(-5.2, 2.2, -5.2), math.Quat.IDENTITY, math.Vec3.new(1.6, 4.4, 1.6),
+        cyan_steel, 0.45, 0.28, 0.20,
+    )
+    let _r1 = scene.spawn_mesh_entity(
+        "Crimson Pillar R", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(4.8, 2.2, 3.8), math.Quat.IDENTITY, math.Vec3.new(1.5, 4.4, 1.5),
+        crimson_steel, 0.45, 0.28, 0.16,
+    )
+    let _r2 = scene.spawn_mesh_entity(
+        "Crimson Barrier R", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(2.9, 0.65, 5.2), math.Quat.IDENTITY, math.Vec3.new(2.7, 1.3, 0.62),
+        crimson_cover, 0.32, 0.24, 0.28,
+    )
+    let _r3 = scene.spawn_mesh_entity(
+        "Crimson Pillar Far", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(5.2, 2.2, -5.2), math.Quat.IDENTITY, math.Vec3.new(1.6, 4.4, 1.6),
+        crimson_steel, 0.45, 0.28, 0.20,
+    )
+
+    // Elevated center bridge and supporting legs.
+    let _bridge = scene.spawn_mesh_entity(
+        "Center Bridge", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(0.0, 2.4, -1.2), math.Quat.IDENTITY, math.Vec3.new(7.6, 0.55, 2.6),
+        math.Vec3.new(0.48, 0.54, 0.64), 0.70, 0.24, 0.0,
+    )
+    let _bs_l = scene.spawn_mesh_entity(
+        "Bridge Support L", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(-3.2, 1.1, -1.2), math.Quat.IDENTITY, math.Vec3.new(0.68, 2.2, 1.8),
+        math.Vec3.new(0.30, 0.36, 0.44), 0.55, 0.34, 0.0,
+    )
+    let _bs_r = scene.spawn_mesh_entity(
+        "Bridge Support R", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(3.2, 1.1, -1.2), math.Quat.IDENTITY, math.Vec3.new(0.68, 2.2, 1.8),
+        math.Vec3.new(0.30, 0.36, 0.44), 0.55, 0.34, 0.0,
+    )
+
+    // 4 hovering golden target orbs (animated via step_starter_kit_hot).
+    let gold = math.Vec3.new(1.0, 0.80, 0.18)
+    let orb1 = scene.spawn_mesh_entity(
+        "Target Orb 1", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(-2.2, 3.85, -1.2), math.Quat.IDENTITY, math.Vec3.new(0.84, 0.84, 0.84),
+        gold, 0.75, 0.16, 2.2,
+    )
+    let orb2 = scene.spawn_mesh_entity(
+        "Target Orb 2", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(2.2, 4.05, -1.2), math.Quat.IDENTITY, math.Vec3.new(0.84, 0.84, 0.84),
+        gold, 0.75, 0.16, 2.2,
+    )
+    let orb3 = scene.spawn_mesh_entity(
+        "Target Orb 3", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(0.0, 1.70, 1.8), math.Quat.IDENTITY, math.Vec3.new(0.76, 0.76, 0.76),
+        math.Vec3.new(1.0, 0.84, 0.22), 0.75, 0.16, 2.4,
+    )
+    let orb4 = scene.spawn_mesh_entity(
+        "Target Orb 4", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(0.0, 3.90, -6.2), math.Quat.IDENTITY, math.Vec3.new(0.92, 0.92, 0.92),
+        gold, 0.75, 0.16, 2.5,
+    )
+
+    // 2 team spawn beacons (Cylinder + Torus).
+    let _b_cyan = scene.spawn_mesh_entity(
+        "Cyan Spawn Base", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(-6.8, 0.25, 0.0), math.Quat.IDENTITY, math.Vec3.new(1.9, 0.5, 1.9),
+        math.Vec3.new(0.12, 0.42, 0.56), 0.52, 0.30, 0.0,
+    )
+    let _r_cyan = scene.spawn_mesh_entity(
+        "Cyan Spawn Ring", blood_ecs.EntityId.NULL, MESH_TORUS,
+        math.Vec3.new(-6.8, 0.65, 0.0), math.Quat.IDENTITY, math.Vec3.new(1.3, 1.3, 1.3),
+        math.Vec3.new(0.14, 0.90, 1.0), 0.40, 0.18, 1.8,
+    )
+    let _b_crim = scene.spawn_mesh_entity(
+        "Crimson Spawn Base", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(6.8, 0.25, 0.0), math.Quat.IDENTITY, math.Vec3.new(1.9, 0.5, 1.9),
+        math.Vec3.new(0.52, 0.14, 0.20), 0.52, 0.30, 0.0,
+    )
+    let _r_crim = scene.spawn_mesh_entity(
+        "Crimson Spawn Ring", blood_ecs.EntityId.NULL, MESH_TORUS,
+        math.Vec3.new(6.8, 0.65, 0.0), math.Quat.IDENTITY, math.Vec3.new(1.3, 1.3, 1.3),
+        math.Vec3.new(1.0, 0.22, 0.32), 0.40, 0.18, 1.8,
+    )
+
+    // Scene light metadata for `.bscene.json` round-tripping.
+    add_scene_light(mut scene, "Arena Key Sun", 0.0, 14.0, 0.0, LIGHT_KIND_DIR.to_u8(), 0.96, 0.98, 1.0, 1.15, 0.0)
+    add_scene_light(mut scene, "Cyan Lane Light", -5.2, 3.6, 2.2, LIGHT_KIND_POINT.to_u8(), 0.14, 0.86, 1.0, 4.4, 15.0)
+    add_scene_light(mut scene, "Crimson Lane Light", 5.2, 3.6, 2.2, LIGHT_KIND_POINT.to_u8(), 1.0, 0.22, 0.34, 4.4, 15.0)
+    add_scene_light(mut scene, "Bridge Gold Light", 0.0, 4.8, -1.2, LIGHT_KIND_POINT.to_u8(), 1.0, 0.82, 0.24, 4.0, 14.0)
+    add_scene_light(mut scene, "Far Target Light", 0.0, 4.2, -6.2, LIGHT_KIND_POINT.to_u8(), 1.0, 0.78, 0.20, 3.6, 12.0)
+
+    scene.signals.clear()
+    blood_ecs.propagate_transforms(mut scene.world)
+
+    let lights: Vec<blood_abi.GpuLight> = [
+        make_dir_light(sun_dir, 0.96, 0.98, 1.0, 1.15)
+        make_point_light(-5.2, 3.6, 2.2, 15.0, 0.14, 0.86, 1.0, 4.4)
+        make_point_light(5.2, 3.6, 2.2, 15.0, 1.0, 0.22, 0.34, 4.4)
+        make_point_light(0.0, 4.8, -1.2, 14.0, 1.0, 0.82, 0.24, 4.0)
+        make_point_light(0.0, 4.2, -6.2, 12.0, 1.0, 0.78, 0.20, 3.6)
+    ]
+
+    let ui_nodes: Vec<blood_ui_game.UiNode> = [
+        make_ui_node(1u32, -1, .TopLeft, .Column, .Panel, 16.0, 48.0, 232.0, 114.0, 10.0, 6.0, 0.05, 0.08, 0.13, 0.88, 1.5, 0.0, "")
+        make_ui_node(2u32, 0, .Stretch, .None, .Badge, 0.0, 0.0, 212.0, 24.0, 0.0, 0.0, 0.08, 0.44, 0.62, 0.95, 1.0, 0.0, "FPS ARENA")
+        make_ui_node(3u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 212.0, 28.0, 0.0, 0.0, 0.16, 0.86, 0.44, 0.96, 1.0, 1.0, "HP 100")
+        make_ui_node(4u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 212.0, 28.0, 0.0, 0.0, 0.98, 0.76, 0.18, 0.96, 1.0, 0.25, "AMMO 24/96")
+        make_ui_node(5u32, -1, .TopRight, .None, .Badge, 16.0, 48.0, 172.0, 36.0, 0.0, 0.0, 0.12, 0.16, 0.24, 0.92, 1.5, 0.0, "SCORE 1200")
+        make_ui_node(6u32, -1, .Center, .None, .Panel, 0.0, 0.0, 22.0, 2.0, 0.0, 0.0, 0.20, 0.94, 1.0, 0.95, 0.0, 0.0, "")
+        make_ui_node(7u32, -1, .Center, .None, .Panel, 0.0, 0.0, 2.0, 22.0, 0.0, 0.0, 0.20, 0.94, 1.0, 0.95, 0.0, 0.0, "")
+        make_ui_node(8u32, -1, .Center, .None, .Panel, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 1.0, 0.90, 0.34, 1.0, 0.0, 0.0, "")
+        make_ui_node(9u32, -1, .BottomLeft, .None, .Badge, 16.0, 54.0, 248.0, 34.0, 0.0, 0.0, 0.08, 0.12, 0.20, 0.88, 1.2, 0.0, "WASD LMB FIRE R RELOAD")
+    ]
+    let ui_doc = blood_ui_game.UiDocument {
+        version: blood_ui_game.BUI_SCHEMA_VERSION
+        title: "FPS Arena HUD"
+        nodes: ui_nodes
+    }
+
+    let input_map = blood_ui_game.InputMap.new()
+    input_map.bind("move_forward", .Key { code: blood_ui_game.KEY_W }, 1.0)
+    input_map.bind("move_back", .Key { code: blood_ui_game.KEY_S }, -1.0)
+    input_map.bind("move_left", .Key { code: blood_ui_game.KEY_A }, -1.0)
+    input_map.bind("move_right", .Key { code: blood_ui_game.KEY_D }, 1.0)
+    input_map.bind("jump", .Key { code: blood_ui_game.KEY_SPACE }, 1.0)
+    input_map.bind("sprint", .Key { code: blood_ui_game.KEY_SHIFT }, 1.0)
+    input_map.bind("crouch", .Key { code: blood_ui_game.KEY_C }, 1.0)
+    input_map.bind("reload", .Key { code: blood_ui_game.KEY_R }, 1.0)
+    input_map.bind("interact", .Key { code: blood_ui_game.KEY_E }, 1.0)
+    input_map.bind("scoreboard", .Key { code: blood_ui_game.KEY_F }, 1.0)
+    input_map.bind("fire", .MouseButton { button: blood_ui_game.MOUSE_LMB }, 1.0)
+    input_map.bind("aim_ads", .MouseButton { button: blood_ui_game.MOUSE_RMB }, 1.0)
+    input_map.bind("menu", .Key { code: blood_ui_game.KEY_ESC }, 1.0)
+
+    let lua_source = "local t = blood_get_time()\nlocal y = blood_get_pos_y()\nlocal target_y = y + math.sin(t * 2.4) * 0.22\nblood_set_pos_y(target_y)\nblood_log(101, target_y)\n"
+    let bp_program = fallback_bp_program("fps_target_orb_bob", 3.85, 0.28, 2.4, 4.05)
+
+    let primary_entity_ids: Vec<blood_ecs.EntityId> = [orb1, orb2, orb3, orb4]
+    let animated_base_y: Vec<f32> = [3.85, 4.05, 1.70, 3.90]
+
+    StarterKitRuntime {
+        id: .FpsArena
+        is_2d: false
+        scene
+        lights
+        tilemap: blood_render.Tilemap2D.new(1u32, 1u32, 1.0)
+        sprites: Vec.new()
+        lights_2d: Vec.new()
+        ui_doc
+        input_map
+        lua_source
+        bp_program
+        cam_pos
+        cam_yaw
+        cam_pitch
+        cam_fov_deg
+        sim_time: 0.0
+        score: 1200u32
+        primary_entity_ids
+        animated_base_y
+        ambient_tint
+        sun_dir
+        animated_sprite_indices: Vec.new()
+        animated_sprite_base_x: Vec.new()
+        animated_sprite_base_y: Vec.new()
+    }
+}
+
+priv fn build_third_person_kit() -> StarterKitRuntime {
+    let scene = blood_scene.SceneDoc.new("Third-Person Action")
+    scene.world.reserve_entities(36u64)
+    let cam_pos = math.Vec3.new(1.35, 3.35, 7.6)
+    let cam_yaw = -0.14
+    let cam_pitch = -0.22
+    let cam_fov_deg = 56.0
+    scene.camera_pos = cam_pos
+    scene.camera_yaw = cam_yaw
+    scene.camera_pitch = cam_pitch
+
+    let sun_dir = math.Vec3.new(0.45, 0.78, 0.42).normalize_or_zero()
+    let ambient_tint = math.Vec3.new(0.36, 0.28, 0.20)
+
+    // Warm sandstone temple courtyard (30x30 m).
+    let _floor = scene.spawn_mesh_entity(
+        "Temple Courtyard", blood_ecs.EntityId.NULL, MESH_PLANE,
+        math.Vec3.new(0.0, 0.0, 0.0), math.Quat.IDENTITY, math.Vec3.new(3.0, 1.0, 3.0),
+        math.Vec3.new(0.70, 0.56, 0.38), 0.04, 0.62, 0.0,
+    )
+
+    // Stylized armored hero rig in foreground (uses real meshes 0..=4, zero gizmo axis).
+    let hero = spawn_hero_biped(
+        mut scene,
+        "Hero",
+        math.Vec3.new(0.0, 1.0, 2.2),
+        math.Vec3.new(0.08, 0.66, 0.74),
+        math.Vec3.new(0.94, 0.78, 0.28),
+        true,
+    )
+
+    // 4 sandstone temple columns.
+    let col_rgb = math.Vec3.new(0.74, 0.62, 0.44)
+    let _col1 = scene.spawn_mesh_entity(
+        "Temple Column FL", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(-5.2, 2.6, 0.4), math.Quat.IDENTITY, math.Vec3.new(1.15, 5.2, 1.15),
+        col_rgb, 0.04, 0.58, 0.0,
+    )
+    let _col2 = scene.spawn_mesh_entity(
+        "Temple Column FR", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(5.2, 2.6, 0.4), math.Quat.IDENTITY, math.Vec3.new(1.15, 5.2, 1.15),
+        col_rgb, 0.04, 0.58, 0.0,
+    )
+    let _col3 = scene.spawn_mesh_entity(
+        "Temple Column BL", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(-5.2, 2.6, -5.8), math.Quat.IDENTITY, math.Vec3.new(1.15, 5.2, 1.15),
+        col_rgb, 0.04, 0.58, 0.0,
+    )
+    let _col4 = scene.spawn_mesh_entity(
+        "Temple Column BR", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(5.2, 2.6, -5.8), math.Quat.IDENTITY, math.Vec3.new(1.15, 5.2, 1.15),
+        col_rgb, 0.04, 0.58, 0.0,
+    )
+
+    // 2 glowing amber braziers (pedestal + torus ring + animated flame sphere).
+    let bronze = math.Vec3.new(0.42, 0.28, 0.16)
+    let amber = math.Vec3.new(1.0, 0.64, 0.16)
+    let _bz1 = scene.spawn_mesh_entity(
+        "Brazier L Base", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(-2.8, 0.65, -0.6), math.Quat.IDENTITY, math.Vec3.new(0.84, 1.3, 0.84),
+        bronze, 0.68, 0.36, 0.0,
+    )
+    let _bz1r = scene.spawn_mesh_entity(
+        "Brazier L Ring", blood_ecs.EntityId.NULL, MESH_TORUS,
+        math.Vec3.new(-2.8, 1.38, -0.6), math.Quat.IDENTITY, math.Vec3.new(0.92, 0.92, 0.92),
+        amber, 0.30, 0.20, 1.9,
+    )
+    let _bz2 = scene.spawn_mesh_entity(
+        "Brazier R Base", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(2.8, 0.65, -0.6), math.Quat.IDENTITY, math.Vec3.new(0.84, 1.3, 0.84),
+        bronze, 0.68, 0.36, 0.0,
+    )
+    let _bz2r = scene.spawn_mesh_entity(
+        "Brazier R Ring", blood_ecs.EntityId.NULL, MESH_TORUS,
+        math.Vec3.new(2.8, 1.38, -0.6), math.Quat.IDENTITY, math.Vec3.new(0.92, 0.92, 0.92),
+        amber, 0.30, 0.20, 1.9,
+    )
+
+    // 3 crimson/violet sentinel enemies (Capsule body + floating Sphere core).
+    let crimson = math.Vec3.new(0.92, 0.16, 0.28)
+    let violet = math.Vec3.new(0.62, 0.22, 0.94)
+    let _s1b = scene.spawn_mesh_entity(
+        "Sentinel 1 Body", blood_ecs.EntityId.NULL, MESH_CAPSULE,
+        math.Vec3.new(-2.5, 1.05, -3.4), math.Quat.IDENTITY, math.Vec3.new(0.86, 0.86, 0.86),
+        crimson, 0.42, 0.28, 0.12,
+    )
+    let s1c = scene.spawn_mesh_entity(
+        "Sentinel 1 Core", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(-2.5, 2.38, -3.4), math.Quat.IDENTITY, math.Vec3.new(0.62, 0.62, 0.62),
+        math.Vec3.new(1.0, 0.34, 0.40), 0.20, 0.18, 1.9,
+    )
+    let _s2b = scene.spawn_mesh_entity(
+        "Sentinel 2 Body", blood_ecs.EntityId.NULL, MESH_CAPSULE,
+        math.Vec3.new(0.0, 1.15, -4.6), math.Quat.IDENTITY, math.Vec3.new(0.98, 0.98, 0.98),
+        violet, 0.48, 0.24, 0.18,
+    )
+    let s2c = scene.spawn_mesh_entity(
+        "Sentinel 2 Core", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(0.0, 2.62, -4.6), math.Quat.IDENTITY, math.Vec3.new(0.72, 0.72, 0.72),
+        math.Vec3.new(0.78, 0.42, 1.0), 0.25, 0.16, 2.2,
+    )
+    let _s3b = scene.spawn_mesh_entity(
+        "Sentinel 3 Body", blood_ecs.EntityId.NULL, MESH_CAPSULE,
+        math.Vec3.new(2.5, 1.05, -3.4), math.Quat.IDENTITY, math.Vec3.new(0.86, 0.86, 0.86),
+        crimson, 0.42, 0.28, 0.12,
+    )
+    let s3c = scene.spawn_mesh_entity(
+        "Sentinel 3 Core", blood_ecs.EntityId.NULL, MESH_SPHERE,
+        math.Vec3.new(2.5, 2.38, -3.4), math.Quat.IDENTITY, math.Vec3.new(0.62, 0.62, 0.62),
+        math.Vec3.new(1.0, 0.34, 0.40), 0.20, 0.18, 1.9,
+    )
+
+    add_scene_light(mut scene, "Temple Sun", 0.0, 14.0, 0.0, LIGHT_KIND_DIR.to_u8(), 1.0, 0.90, 0.76, 1.25, 0.0)
+    add_scene_light(mut scene, "Brazier L Light", -2.8, 2.3, -0.6, LIGHT_KIND_POINT.to_u8(), 1.0, 0.62, 0.18, 4.6, 13.0)
+    add_scene_light(mut scene, "Brazier R Light", 2.8, 2.3, -0.6, LIGHT_KIND_POINT.to_u8(), 1.0, 0.62, 0.18, 4.6, 13.0)
+    add_scene_light(mut scene, "Sentinel Fill", 0.0, 3.4, -4.6, LIGHT_KIND_POINT.to_u8(), 0.72, 0.30, 1.0, 4.0, 13.0)
+    add_scene_light(mut scene, "Hero Rim Light", -1.4, 2.8, 4.4, LIGHT_KIND_POINT.to_u8(), 0.22, 0.88, 0.92, 3.2, 11.0)
+
+    scene.signals.clear()
+    blood_ecs.propagate_transforms(mut scene.world)
+
+    let lights: Vec<blood_abi.GpuLight> = [
+        make_dir_light(sun_dir, 1.0, 0.90, 0.76, 1.25)
+        make_point_light(-2.8, 2.3, -0.6, 13.0, 1.0, 0.62, 0.18, 4.6)
+        make_point_light(2.8, 2.3, -0.6, 13.0, 1.0, 0.62, 0.18, 4.6)
+        make_point_light(0.0, 3.4, -4.6, 13.0, 0.72, 0.30, 1.0, 4.0)
+        make_point_light(-1.4, 2.8, 4.4, 11.0, 0.22, 0.88, 0.92, 3.2)
+    ]
+
+    let ui_nodes: Vec<blood_ui_game.UiNode> = [
+        make_ui_node(1u32, -1, .TopLeft, .Column, .Panel, 16.0, 48.0, 248.0, 114.0, 10.0, 6.0, 0.08, 0.06, 0.05, 0.88, 1.5, 0.0, "")
+        make_ui_node(2u32, 0, .Stretch, .None, .Badge, 0.0, 0.0, 228.0, 24.0, 0.0, 0.0, 0.74, 0.44, 0.10, 0.95, 1.0, 0.0, "THIRD-PERSON ACTION")
+        make_ui_node(3u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 228.0, 28.0, 0.0, 0.0, 0.90, 0.24, 0.28, 0.96, 1.0, 0.88, "HP 88/100")
+        make_ui_node(4u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 228.0, 28.0, 0.0, 0.0, 0.14, 0.82, 0.88, 0.96, 1.0, 0.72, "STAMINA 72%")
+        make_ui_node(5u32, -1, .TopRight, .Column, .Panel, 16.0, 48.0, 240.0, 78.0, 10.0, 6.0, 0.08, 0.06, 0.05, 0.88, 1.5, 0.0, "")
+        make_ui_node(6u32, 4, .Stretch, .None, .Badge, 0.0, 0.0, 220.0, 26.0, 0.0, 0.0, 0.82, 0.56, 0.12, 0.96, 1.0, 0.0, "COMBO X4")
+        make_ui_node(7u32, 4, .Stretch, .None, .Label, 0.0, 0.0, 220.0, 24.0, 0.0, 0.0, 0.96, 0.92, 0.82, 1.0, 0.0, 0.0, "OBJ: CLEAR SENTINELS")
+        make_ui_node(8u32, -1, .BottomLeft, .None, .Badge, 16.0, 54.0, 256.0, 34.0, 0.0, 0.0, 0.10, 0.08, 0.07, 0.88, 1.2, 0.0, "WASD LMB HIT SPACE DODGE")
+    ]
+    let ui_doc = blood_ui_game.UiDocument {
+        version: blood_ui_game.BUI_SCHEMA_VERSION
+        title: "Third-Person Action HUD"
+        nodes: ui_nodes
+    }
+
+    let input_map = blood_ui_game.InputMap.new()
+    input_map.bind("move_forward", .Key { code: blood_ui_game.KEY_W }, 1.0)
+    input_map.bind("move_back", .Key { code: blood_ui_game.KEY_S }, -1.0)
+    input_map.bind("move_left", .Key { code: blood_ui_game.KEY_A }, -1.0)
+    input_map.bind("move_right", .Key { code: blood_ui_game.KEY_D }, 1.0)
+    input_map.bind("dodge", .Key { code: blood_ui_game.KEY_SPACE }, 1.0)
+    input_map.bind("sprint", .Key { code: blood_ui_game.KEY_SHIFT }, 1.0)
+    input_map.bind("lock_on", .Key { code: blood_ui_game.KEY_Q }, 1.0)
+    input_map.bind("special", .Key { code: blood_ui_game.KEY_E }, 1.0)
+    input_map.bind("interact", .Key { code: blood_ui_game.KEY_F }, 1.0)
+    input_map.bind("attack", .MouseButton { button: blood_ui_game.MOUSE_LMB }, 1.0)
+    input_map.bind("block", .MouseButton { button: blood_ui_game.MOUSE_RMB }, 1.0)
+    input_map.bind("menu", .Key { code: blood_ui_game.KEY_ESC }, 1.0)
+
+    let lua_source = "local t = blood_get_time()\nlocal y = blood_get_pos_y()\nlocal hover = y + math.sin(t * 2.0) * 0.20\nblood_set_pos_y(hover)\nblood_log(201, hover)\n"
+    let bp_program = fallback_bp_program("sentinel_hover", 2.38, 0.22, 2.0, 2.54)
+
+    let primary_entity_ids: Vec<blood_ecs.EntityId> = [s1c, s2c, s3c, hero]
+    let animated_base_y: Vec<f32> = [2.38, 2.62, 2.38, 1.00]
+
+    StarterKitRuntime {
+        id: .ThirdPersonAction
+        is_2d: false
+        scene
+        lights
+        tilemap: blood_render.Tilemap2D.new(1u32, 1u32, 1.0)
+        sprites: Vec.new()
+        lights_2d: Vec.new()
+        ui_doc
+        input_map
+        lua_source
+        bp_program
+        cam_pos
+        cam_yaw
+        cam_pitch
+        cam_fov_deg
+        sim_time: 0.0
+        score: 400u32
+        primary_entity_ids
+        animated_base_y
+        ambient_tint
+        sun_dir
+        animated_sprite_indices: Vec.new()
+        animated_sprite_base_x: Vec.new()
+        animated_sprite_base_y: Vec.new()
+    }
+}
+
+priv fn build_kit_platformer_tilemap() -> blood_render.Tilemap2D {
+    let tm = blood_render.Tilemap2D.new(PLATFORMER_TILE_W, PLATFORMER_TILE_H, 1.0)
+    // Left grass/dirt island (x: 0..=6).
+    for x in 0u32..7u32 {
+        tm.set_tile(x, 0u32, 2u16)
+        tm.set_tile(x, 1u32, 2u16)
+        tm.set_tile(x, 2u32, 1u16)
+    }
+    // Jump gap at x: 7..=8.
+    // Middle grass/dirt island (x: 9..=14).
+    for x in 9u32..15u32 {
+        tm.set_tile(x, 0u32, 2u16)
+        tm.set_tile(x, 1u32, 2u16)
+        tm.set_tile(x, 2u32, 1u16)
+    }
+    // Jump gap at x: 15..=16.
+    // Stepped goal terrace (x: 17..=23).
+    for x in 17u32..24u32 {
+        tm.set_tile(x, 0u32, 2u16)
+        tm.set_tile(x, 1u32, 2u16)
+        tm.set_tile(x, 2u32, 1u16)
+    }
+    for x in 19u32..24u32 {
+        tm.set_tile(x, 2u32, 2u16)
+        tm.set_tile(x, 3u32, 1u16)
+    }
+    for x in 21u32..24u32 {
+        tm.set_tile(x, 3u32, 2u16)
+        tm.set_tile(x, 4u32, 1u16)
+    }
+    // Stepping stones and high bonus ledge.
+    for x in 3u32..5u32 {
+        tm.set_tile(x, 4u32, 3u16)
+    }
+    for x in 7u32..10u32 {
+        tm.set_tile(x, 5u32, 3u16)
+    }
+    for x in 11u32..16u32 {
+        tm.set_tile(x, 7u32, 3u16)
+    }
+    tm.recompute_auto_tiles()
+    tm
+}
+
+priv fn build_platformer_2d_kit() -> StarterKitRuntime {
+    let scene = blood_scene.SceneDoc.new("2D Platformer")
+    scene.world.reserve_entities(16u64)
+    let cam_pos = math.Vec3.new(0.0, 0.0, 10.0)
+    let cam_yaw = 0.0
+    let cam_pitch = 0.0
+    let cam_fov_deg = 50.0
+    scene.camera_pos = cam_pos
+    scene.camera_yaw = cam_yaw
+    scene.camera_pitch = cam_pitch
+
+    let sun_dir = math.Vec3.new(0.0, 1.0, 0.0)
+    let ambient_tint = math.Vec3.new(0.88, 0.94, 1.0)
+
+    // Minimal proxy ECS scene so scaffolded `main.bscene.json` describes the level clearly.
+    let _hero_ent = scene.spawn_mesh_entity(
+        "Platformer Hero", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(-8.5, -2.35, 0.0), math.Quat.IDENTITY, math.Vec3.new(0.78, 1.28, 0.4),
+        math.Vec3.new(0.92, 0.20, 0.28), 0.10, 0.45, 0.0,
+    )
+    let _plat_ent = scene.spawn_mesh_entity(
+        "Moving Platform", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(2.2, 0.15, 0.0), math.Quat.IDENTITY, math.Vec3.new(2.2, 0.48, 0.6),
+        math.Vec3.new(0.18, 0.86, 0.56), 0.12, 0.36, 0.10,
+    )
+    let _goal_ent = scene.spawn_mesh_entity(
+        "Goal Flag", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(10.0, 0.2, 0.0), math.Quat.IDENTITY, math.Vec3.new(0.22, 2.9, 0.22),
+        math.Vec3.new(0.98, 0.84, 0.18), 0.60, 0.25, 0.35,
+    )
+    add_scene_light(mut scene, "Daylight Sun", 0.0, 10.0, 6.0, LIGHT_KIND_DIR.to_u8(), 0.98, 0.98, 1.0, 1.0, 0.0)
+    scene.signals.clear()
+    blood_ecs.propagate_transforms(mut scene.world)
+
+    let lights: Vec<blood_abi.GpuLight> = [
+        make_dir_light(sun_dir, 0.98, 0.98, 1.0, 1.0)
+    ]
+
+    let tilemap = build_kit_platformer_tilemap()
+    let sprites: Vec<blood_abi.Sprite2DInstance> = Vec.with_capacity(192u64)
+    let lights_2d: Vec<blood_abi.Light2DInstance> = Vec.with_capacity(8u64)
+
+    // Soft sky clouds (`TEX_SOFT_CLOUD`).
+    push_sprite_2d(mut sprites, -10.2, 3.35, 5.4, 2.3, 0.98, 0.99, 1.0, 0.94, blood_render.TEX_SOFT_CLOUD, -30, 0u32)
+    push_sprite_2d(mut sprites, -1.6, 3.60, 6.4, 2.5, 0.99, 1.0, 1.0, 0.95, blood_render.TEX_SOFT_CLOUD, -30, 0u32)
+    push_sprite_2d(mut sprites, 5.8, 3.15, 5.0, 2.1, 0.98, 0.99, 1.0, 0.92, blood_render.TEX_SOFT_CLOUD, -30, 0u32)
+
+    // Distant rolling parallax hills (`TEX_SOFT_HILL`).
+    push_sprite_2d(mut sprites, -13.4, -6.0, 16.4, 8.4, 0.62, 0.95, 0.98, 0.92, blood_render.TEX_SOFT_HILL, -20, 0u32)
+    push_sprite_2d(mut sprites, -1.0, -6.0, 16.0, 7.8, 0.52, 0.90, 0.88, 0.95, blood_render.TEX_SOFT_HILL, -19, 0u32)
+
+    // Auto-tiled grass, dirt, and oak bonus/stepping ledges.
+    let tile_start = sprites.len()
+    tilemap.emit_sprites(PLATFORMER_ORIGIN_X, PLATFORMER_ORIGIN_Y, 0u32, 0, mut sprites)
+    for i in tile_start..sprites.len() {
+        let shade = sprites[i].r
+        if shade > 0.92 {
+            sprites[i].r = 0.24
+            sprites[i].g = 0.74
+            sprites[i].b = 0.30
+            sprites[i].tex_id = 0u32
+        } else if shade > 0.78 {
+            sprites[i].r = 0.52
+            sprites[i].g = 0.34
+            sprites[i].b = 0.20
+            sprites[i].tex_id = 0u32
+        } else {
+            sprites[i].r = 0.95
+            sprites[i].g = 0.78
+            sprites[i].b = 0.52
+            sprites[i].tex_id = blood_render.TEX_OPENPBR_OAK
+        }
+    }
+
+    // Daylight ambient light + 3 warm Light2D torch sconces.
+    lights_2d.push((blood_render.Light2D {
+        x: 0.0, y: 0.0, radius: 100.0, falloff: 0.0
+        r: 0.96, g: 0.98, b: 1.0, intensity: 0.88, kind: .Ambient
+    }).to_abi())
+    push_torch_2d(mut sprites, mut lights_2d, -5.8, -3.0)
+    push_torch_2d(mut sprites, mut lights_2d, -0.5, -3.0)
+    push_torch_2d(mut sprites, mut lights_2d, 9.2, -1.0)
+
+    // 6 golden bobbing coin sprites (`TEX_SOFT_CIRCLE`).
+    let coin_xs: [f32; 6] = [-8.2, -7.2, -3.8, 0.4, 1.6, 2.8]
+    let coin_ys: [f32; 6] = [-0.8, -0.8, 0.2, 2.1, 2.1, 2.1]
+    let animated_sprite_indices: Vec<u64> = Vec.with_capacity(7u64)
+    let animated_sprite_base_x: Vec<f32> = Vec.with_capacity(7u64)
+    let animated_sprite_base_y: Vec<f32> = Vec.with_capacity(7u64)
+    for ci in 0..6u64 {
+        let s_idx = sprites.len()
+        push_sprite_2d(mut sprites, coin_xs[ci], coin_ys[ci], 0.64, 0.64, 1.0, 0.86, 0.18, 1.0, blood_render.TEX_SOFT_CIRCLE, 12, 0u32)
+        animated_sprite_indices.push(s_idx)
+        animated_sprite_base_x.push(coin_xs[ci])
+        animated_sprite_base_y.push(coin_ys[ci])
+    }
+
+    // Emerald moving platform sprite (oscillates along X).
+    let mp_idx = sprites.len()
+    push_sprite_2d(mut sprites, 2.2, 0.15, 2.2, 0.46, 0.18, 0.88, 0.56, 1.0, blood_render.TEX_OPENPBR_OAK, 10, 0u32)
+    animated_sprite_indices.push(mp_idx)
+    animated_sprite_base_x.push(2.2)
+    animated_sprite_base_y.push(0.15)
+
+    // Crimson hero sprite + bright visor highlight.
+    push_sprite_2d(mut sprites, -9.2, -3.0, 0.82, 1.32, 0.92, 0.18, 0.28, 1.0, 0u32, 15, 0u32)
+    push_sprite_2d(mut sprites, -8.92, -2.10, 0.48, 0.22, 0.96, 0.98, 1.0, 1.0, 0u32, 16, 0u32)
+
+    // Golden goal flagpole + banner flag + top finial.
+    push_sprite_2d(mut sprites, 9.95, -1.0, 0.16, 3.05, 0.96, 0.97, 0.99, 1.0, 0u32, 14, 0u32)
+    push_sprite_2d(mut sprites, 10.11, 1.18, 1.24, 0.74, 1.0, 0.84, 0.18, 1.0, 0u32, 14, 0u32)
+    push_sprite_2d(mut sprites, 9.88, 1.98, 0.32, 0.32, 1.0, 0.90, 0.26, 1.0, blood_render.TEX_SOFT_CIRCLE, 15, 0u32)
+
+    let ui_nodes: Vec<blood_ui_game.UiNode> = [
+        make_ui_node(1u32, -1, .TopLeft, .Column, .Panel, 16.0, 48.0, 212.0, 108.0, 10.0, 6.0, 0.05, 0.10, 0.08, 0.86, 1.5, 0.0, "")
+        make_ui_node(2u32, 0, .Stretch, .None, .Badge, 0.0, 0.0, 192.0, 24.0, 0.0, 0.0, 0.12, 0.62, 0.40, 0.95, 1.0, 0.0, "WORLD 1-1")
+        make_ui_node(3u32, 0, .Stretch, .None, .Badge, 0.0, 0.0, 192.0, 24.0, 0.0, 0.0, 0.76, 0.56, 0.10, 0.95, 1.0, 0.0, "COINS 06")
+        make_ui_node(4u32, 0, .Stretch, .None, .Badge, 0.0, 0.0, 192.0, 24.0, 0.0, 0.0, 0.78, 0.20, 0.26, 0.95, 1.0, 0.0, "LIVES 3")
+        make_ui_node(5u32, -1, .BottomLeft, .None, .Badge, 16.0, 54.0, 224.0, 34.0, 0.0, 0.0, 0.06, 0.12, 0.10, 0.86, 1.2, 0.0, "A/D MOVE  SPACE JUMP")
+    ]
+    let ui_doc = blood_ui_game.UiDocument {
+        version: blood_ui_game.BUI_SCHEMA_VERSION
+        title: "2D Platformer HUD"
+        nodes: ui_nodes
+    }
+
+    let input_map = blood_ui_game.InputMap.new()
+    input_map.bind("move_left", .Key { code: blood_ui_game.KEY_A }, -1.0)
+    input_map.bind("move_right", .Key { code: blood_ui_game.KEY_D }, 1.0)
+    input_map.bind("move_left_alt", .Key { code: blood_ui_game.KEY_LEFT }, -1.0)
+    input_map.bind("move_right_alt", .Key { code: blood_ui_game.KEY_RIGHT }, 1.0)
+    input_map.bind("jump", .Key { code: blood_ui_game.KEY_SPACE }, 1.0)
+    input_map.bind("jump_alt", .Key { code: blood_ui_game.KEY_UP }, 1.0)
+    input_map.bind("crouch", .Key { code: blood_ui_game.KEY_S }, -1.0)
+    input_map.bind("dash", .Key { code: blood_ui_game.KEY_SHIFT }, 1.0)
+    input_map.bind("interact", .Key { code: blood_ui_game.KEY_E }, 1.0)
+    input_map.bind("pause", .Key { code: blood_ui_game.KEY_ESC }, 1.0)
+
+    let lua_source = "local t = blood_get_time()\nlocal y = blood_get_pos_y()\nlocal coin_y = y + math.sin(t * 3.0) * 0.18\nblood_set_pos_y(coin_y)\nblood_log(301, coin_y)\n"
+    let bp_program = fallback_bp_program("coin_bob_2d", 1.2, 0.28, 3.0, 1.42)
+
+    StarterKitRuntime {
+        id: .Platformer2D
+        is_2d: true
+        scene
+        lights
+        tilemap
+        sprites
+        lights_2d
+        ui_doc
+        input_map
+        lua_source
+        bp_program
+        cam_pos
+        cam_yaw
+        cam_pitch
+        cam_fov_deg
+        sim_time: 0.0
+        score: 600u32
+        primary_entity_ids: Vec.new()
+        animated_base_y: Vec.new()
+        ambient_tint
+        sun_dir
+        animated_sprite_indices
+        animated_sprite_base_x
+        animated_sprite_base_y
+    }
+}
+
+priv fn build_top_down_rpg_kit() -> StarterKitRuntime {
+    let scene = blood_scene.SceneDoc.new("Top-Down RPG")
+    scene.world.reserve_entities(40u64)
+    let cam_pos = math.Vec3.new(0.0, 12.8, 11.4)
+    let cam_yaw = 0.0
+    let cam_pitch = -0.82
+    let cam_fov_deg = 48.0
+    scene.camera_pos = cam_pos
+    scene.camera_yaw = cam_yaw
+    scene.camera_pitch = cam_pitch
+
+    let sun_dir = math.Vec3.new(-0.35, 0.88, 0.30).normalize_or_zero()
+    let ambient_tint = math.Vec3.new(0.22, 0.32, 0.26)
+
+    // Lush dark-moss forest clearing (34x34 m) + central slate dais.
+    let _ground = scene.spawn_mesh_entity(
+        "Forest Clearing", blood_ecs.EntityId.NULL, MESH_PLANE,
+        math.Vec3.new(0.0, 0.0, 0.0), math.Quat.IDENTITY, math.Vec3.new(3.4, 1.0, 3.4),
+        math.Vec3.new(0.14, 0.28, 0.19), 0.02, 0.78, 0.0,
+    )
+    let _dais = scene.spawn_mesh_entity(
+        "Clearing Dais", blood_ecs.EntityId.NULL, MESH_CYLINDER,
+        math.Vec3.new(0.0, 0.06, -0.4), math.Quat.IDENTITY, math.Vec3.new(4.8, 0.12, 4.8),
+        math.Vec3.new(0.30, 0.34, 0.32), 0.06, 0.62, 0.0,
+    )
+
+    // 6 stylized forest/ruin pillars framing the clearing.
+    let bark = math.Vec3.new(0.36, 0.22, 0.14)
+    let leaf = math.Vec3.new(0.16, 0.50, 0.24)
+    let stone = math.Vec3.new(0.46, 0.50, 0.48)
+
+    let _t1 = scene.spawn_mesh_entity("Tree Trunk NW", blood_ecs.EntityId.NULL, MESH_CYLINDER, math.Vec3.new(-6.8, 1.6, -4.4), math.Quat.IDENTITY, math.Vec3.new(0.85, 3.2, 0.85), bark, 0.0, 0.82, 0.0)
+    let _c1 = scene.spawn_mesh_entity("Tree Canopy NW", blood_ecs.EntityId.NULL, MESH_SPHERE, math.Vec3.new(-6.8, 3.7, -4.4), math.Quat.IDENTITY, math.Vec3.new(2.8, 2.4, 2.8), leaf, 0.0, 0.76, 0.0)
+    let _t2 = scene.spawn_mesh_entity("Tree Trunk NE", blood_ecs.EntityId.NULL, MESH_CYLINDER, math.Vec3.new(6.8, 1.6, -4.4), math.Quat.IDENTITY, math.Vec3.new(0.85, 3.2, 0.85), bark, 0.0, 0.82, 0.0)
+    let _c2 = scene.spawn_mesh_entity("Tree Canopy NE", blood_ecs.EntityId.NULL, MESH_SPHERE, math.Vec3.new(6.8, 3.7, -4.4), math.Quat.IDENTITY, math.Vec3.new(2.8, 2.4, 2.8), leaf, 0.0, 0.76, 0.0)
+    let _t3 = scene.spawn_mesh_entity("Tree Trunk SW", blood_ecs.EntityId.NULL, MESH_CYLINDER, math.Vec3.new(-7.0, 1.5, 2.6), math.Quat.IDENTITY, math.Vec3.new(0.80, 3.0, 0.80), bark, 0.0, 0.82, 0.0)
+    let _c3 = scene.spawn_mesh_entity("Tree Canopy SW", blood_ecs.EntityId.NULL, MESH_SPHERE, math.Vec3.new(-7.0, 3.5, 2.6), math.Quat.IDENTITY, math.Vec3.new(2.6, 2.2, 2.6), leaf, 0.0, 0.76, 0.0)
+
+    let _p1 = scene.spawn_mesh_entity("Ruin Pillar N", blood_ecs.EntityId.NULL, MESH_CYLINDER, math.Vec3.new(-2.8, 1.8, -7.2), math.Quat.IDENTITY, math.Vec3.new(1.05, 3.6, 1.05), stone, 0.06, 0.56, 0.0)
+    let _p2 = scene.spawn_mesh_entity("Ruin Pillar N2", blood_ecs.EntityId.NULL, MESH_CYLINDER, math.Vec3.new(2.8, 1.8, -7.2), math.Quat.IDENTITY, math.Vec3.new(1.05, 3.6, 1.05), stone, 0.06, 0.56, 0.0)
+    let _p3 = scene.spawn_mesh_entity("Ruin Pillar SE", blood_ecs.EntityId.NULL, MESH_CYLINDER, math.Vec3.new(7.0, 1.5, 2.6), math.Quat.IDENTITY, math.Vec3.new(1.05, 3.0, 1.05), stone, 0.06, 0.56, 0.0)
+
+    // 3 glowing arcane crystal shrines (Torus base + bobbing Sphere crystal).
+    let cyan_shrine = math.Vec3.new(0.14, 0.88, 1.0)
+    let violet_shrine = math.Vec3.new(0.76, 0.30, 1.0)
+    let gold_shrine = math.Vec3.new(1.0, 0.82, 0.22)
+
+    let _sr1 = scene.spawn_mesh_entity("Cyan Shrine Ring", blood_ecs.EntityId.NULL, MESH_TORUS, math.Vec3.new(-4.2, 0.38, -2.6), math.Quat.IDENTITY, math.Vec3.new(1.4, 1.4, 1.4), cyan_shrine, 0.35, 0.18, 1.8)
+    let sc1 = scene.spawn_mesh_entity("Cyan Shrine Crystal", blood_ecs.EntityId.NULL, MESH_SPHERE, math.Vec3.new(-4.2, 1.45, -2.6), math.Quat.IDENTITY, math.Vec3.new(0.78, 1.18, 0.78), cyan_shrine, 0.20, 0.12, 2.3)
+
+    let _sr2 = scene.spawn_mesh_entity("Violet Shrine Ring", blood_ecs.EntityId.NULL, MESH_TORUS, math.Vec3.new(4.2, 0.38, -2.6), math.Quat.IDENTITY, math.Vec3.new(1.4, 1.4, 1.4), violet_shrine, 0.35, 0.18, 1.8)
+    let sc2 = scene.spawn_mesh_entity("Violet Shrine Crystal", blood_ecs.EntityId.NULL, MESH_SPHERE, math.Vec3.new(4.2, 1.45, -2.6), math.Quat.IDENTITY, math.Vec3.new(0.78, 1.18, 0.78), violet_shrine, 0.20, 0.12, 2.3)
+
+    let _sr3 = scene.spawn_mesh_entity("Gold Shrine Ring", blood_ecs.EntityId.NULL, MESH_TORUS, math.Vec3.new(0.0, 0.38, -5.2), math.Quat.IDENTITY, math.Vec3.new(1.5, 1.5, 1.5), gold_shrine, 0.55, 0.18, 2.0)
+    let sc3 = scene.spawn_mesh_entity("Gold Shrine Crystal", blood_ecs.EntityId.NULL, MESH_SPHERE, math.Vec3.new(0.0, 1.55, -5.2), math.Quat.IDENTITY, math.Vec3.new(0.84, 1.26, 0.84), gold_shrine, 0.35, 0.12, 2.5)
+
+    // Center hero + 2 friendly NPCs + golden treasure chest.
+    let _hero = spawn_hero_biped(
+        mut scene,
+        "RPG Hero",
+        math.Vec3.new(0.0, 1.0, 0.8),
+        math.Vec3.new(0.14, 0.68, 0.44),
+        math.Vec3.new(0.96, 0.82, 0.32),
+        false,
+    )
+    let _npc1 = spawn_hero_biped(
+        mut scene,
+        "Elder NPC",
+        math.Vec3.new(-2.1, 0.96, 1.8),
+        math.Vec3.new(0.86, 0.60, 0.24),
+        math.Vec3.new(0.92, 0.86, 0.76),
+        false,
+    )
+    let _npc2 = spawn_hero_biped(
+        mut scene,
+        "Arcanist NPC",
+        math.Vec3.new(2.1, 0.96, 1.8),
+        math.Vec3.new(0.24, 0.54, 0.88),
+        math.Vec3.new(0.84, 0.90, 0.98),
+        false,
+    )
+    let _chest = scene.spawn_mesh_entity(
+        "Golden Treasure Chest", blood_ecs.EntityId.NULL, MESH_CUBE,
+        math.Vec3.new(0.0, 0.46, -1.7), math.Quat.IDENTITY, math.Vec3.new(1.1, 0.82, 0.76),
+        math.Vec3.new(0.94, 0.72, 0.22), 0.86, 0.22, 0.38,
+    )
+
+    add_scene_light(mut scene, "Clearing Moonlight", 0.0, 16.0, 0.0, LIGHT_KIND_DIR.to_u8(), 0.78, 0.90, 0.96, 0.95, 0.0)
+    add_scene_light(mut scene, "Cyan Shrine Light", -4.2, 2.2, -2.6, LIGHT_KIND_POINT.to_u8(), 0.14, 0.88, 1.0, 4.6, 13.0)
+    add_scene_light(mut scene, "Violet Shrine Light", 4.2, 2.2, -2.6, LIGHT_KIND_POINT.to_u8(), 0.76, 0.30, 1.0, 4.6, 13.0)
+    add_scene_light(mut scene, "Gold Shrine Light", 0.0, 2.4, -5.2, LIGHT_KIND_POINT.to_u8(), 1.0, 0.82, 0.22, 4.8, 13.5)
+    add_scene_light(mut scene, "Chest Warm Fill", 0.0, 1.8, 0.2, LIGHT_KIND_POINT.to_u8(), 1.0, 0.76, 0.34, 2.8, 9.5)
+
+    scene.signals.clear()
+    blood_ecs.propagate_transforms(mut scene.world)
+
+    let lights: Vec<blood_abi.GpuLight> = [
+        make_dir_light(sun_dir, 0.78, 0.90, 0.96, 0.95)
+        make_point_light(-4.2, 2.2, -2.6, 13.0, 0.14, 0.88, 1.0, 4.6)
+        make_point_light(4.2, 2.2, -2.6, 13.0, 0.76, 0.30, 1.0, 4.6)
+        make_point_light(0.0, 2.4, -5.2, 13.5, 1.0, 0.82, 0.22, 4.8)
+        make_point_light(0.0, 1.8, 0.2, 9.5, 1.0, 0.76, 0.34, 2.8)
+    ]
+
+    let ui_nodes: Vec<blood_ui_game.UiNode> = [
+        // Top-left HP / MP / XP panel.
+        make_ui_node(1u32, -1, .TopLeft, .Column, .Panel, 16.0, 48.0, 236.0, 138.0, 10.0, 5.0, 0.05, 0.08, 0.07, 0.88, 1.5, 0.0, "")
+        make_ui_node(2u32, 0, .Stretch, .None, .Badge, 0.0, 0.0, 216.0, 22.0, 0.0, 0.0, 0.44, 0.24, 0.68, 0.95, 1.0, 0.0, "TOP-DOWN RPG")
+        make_ui_node(3u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 216.0, 24.0, 0.0, 0.0, 0.18, 0.82, 0.44, 0.96, 1.0, 0.86, "HP 86/100")
+        make_ui_node(4u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 216.0, 24.0, 0.0, 0.0, 0.22, 0.56, 0.98, 0.96, 1.0, 0.64, "MP 64/100")
+        make_ui_node(5u32, 0, .Stretch, .None, .ProgressBar, 0.0, 0.0, 216.0, 24.0, 0.0, 0.0, 0.96, 0.78, 0.20, 0.96, 1.0, 0.45, "XP 450/1000")
+        // Bottom-left quest tracker card.
+        make_ui_node(6u32, -1, .BottomLeft, .Column, .Panel, 16.0, 54.0, 236.0, 68.0, 8.0, 4.0, 0.05, 0.08, 0.07, 0.88, 1.5, 0.0, "")
+        make_ui_node(7u32, 5, .Stretch, .None, .Badge, 0.0, 0.0, 220.0, 22.0, 0.0, 0.0, 0.64, 0.42, 0.10, 0.95, 1.0, 0.0, "QUEST TRACKER")
+        make_ui_node(8u32, 5, .Stretch, .None, .Label, 0.0, 0.0, 220.0, 22.0, 0.0, 0.0, 0.96, 0.94, 0.84, 1.0, 0.0, 0.0, "ACTIVATE 3 SHRINES")
+        // Top-right minimap panel with shrine/chest/hero pips.
+        make_ui_node(9u32, -1, .TopRight, .None, .Panel, 16.0, 48.0, 156.0, 156.0, 6.0, 0.0, 0.04, 0.08, 0.07, 0.90, 1.5, 0.0, "")
+        make_ui_node(10u32, 8, .TopCenter, .None, .Badge, 0.0, 2.0, 138.0, 20.0, 0.0, 0.0, 0.14, 0.28, 0.24, 0.96, 1.0, 0.0, "MINIMAP")
+        make_ui_node(11u32, 8, .TopLeft, .None, .Panel, 2.0, 28.0, 140.0, 112.0, 0.0, 0.0, 0.09, 0.18, 0.13, 0.96, 1.0, 0.0, "")
+        make_ui_node(12u32, 10, .TopLeft, .None, .Badge, 24.0, 32.0, 10.0, 10.0, 0.0, 0.0, 0.14, 0.90, 1.0, 1.0, 0.0, 0.0, "")
+        make_ui_node(13u32, 10, .TopLeft, .None, .Badge, 106.0, 32.0, 10.0, 10.0, 0.0, 0.0, 0.78, 0.34, 1.0, 1.0, 0.0, 0.0, "")
+        make_ui_node(14u32, 10, .TopLeft, .None, .Badge, 65.0, 16.0, 10.0, 10.0, 0.0, 0.0, 1.0, 0.84, 0.22, 1.0, 0.0, 0.0, "")
+        make_ui_node(15u32, 10, .TopLeft, .None, .Badge, 66.0, 48.0, 8.0, 8.0, 0.0, 0.0, 0.94, 0.72, 0.22, 1.0, 0.0, 0.0, "")
+        make_ui_node(16u32, 10, .TopLeft, .None, .Badge, 65.0, 74.0, 10.0, 10.0, 0.0, 0.0, 0.96, 1.0, 0.96, 1.0, 1.0, 0.0, "")
+    ]
+    let ui_doc = blood_ui_game.UiDocument {
+        version: blood_ui_game.BUI_SCHEMA_VERSION
+        title: "Top-Down RPG HUD"
+        nodes: ui_nodes
+    }
+
+    let input_map = blood_ui_game.InputMap.new()
+    input_map.bind("move_up", .Key { code: blood_ui_game.KEY_W }, 1.0)
+    input_map.bind("move_down", .Key { code: blood_ui_game.KEY_S }, -1.0)
+    input_map.bind("move_left", .Key { code: blood_ui_game.KEY_A }, -1.0)
+    input_map.bind("move_right", .Key { code: blood_ui_game.KEY_D }, 1.0)
+    input_map.bind("interact", .Key { code: blood_ui_game.KEY_E }, 1.0)
+    input_map.bind("potion", .Key { code: blood_ui_game.KEY_Q }, 1.0)
+    input_map.bind("dodge", .Key { code: blood_ui_game.KEY_SPACE }, 1.0)
+    input_map.bind("journal", .Key { code: blood_ui_game.KEY_F }, 1.0)
+    input_map.bind("sprint", .Key { code: blood_ui_game.KEY_SHIFT }, 1.0)
+    input_map.bind("attack", .MouseButton { button: blood_ui_game.MOUSE_LMB }, 1.0)
+    input_map.bind("cast_spell", .MouseButton { button: blood_ui_game.MOUSE_RMB }, 1.0)
+    input_map.bind("menu", .Key { code: blood_ui_game.KEY_ESC }, 1.0)
+
+    let lua_source = "local t = blood_get_time()\nlocal y = blood_get_pos_y()\nlocal crystal_y = y + math.sin(t * 1.8) * 0.28\nblood_set_pos_y(crystal_y)\nblood_log(401, crystal_y)\n"
+    let bp_program = fallback_bp_program("shrine_crystal_bob", 1.45, 0.28, 1.8, 1.66)
+
+    let primary_entity_ids: Vec<blood_ecs.EntityId> = [sc1, sc2, sc3]
+    let animated_base_y: Vec<f32> = [1.45, 1.45, 1.55]
+
+    StarterKitRuntime {
+        id: .TopDownRpg
+        is_2d: false
+        scene
+        lights
+        tilemap: blood_render.Tilemap2D.new(1u32, 1u32, 1.0)
+        sprites: Vec.new()
+        lights_2d: Vec.new()
+        ui_doc
+        input_map
+        lua_source
+        bp_program
+        cam_pos
+        cam_yaw
+        cam_pitch
+        cam_fov_deg
+        sim_time: 0.0
+        score: 0u32
+        primary_entity_ids
+        animated_base_y
+        ambient_tint
+        sun_dir
+        animated_sprite_indices: Vec.new()
+        animated_sprite_base_x: Vec.new()
+        animated_sprite_base_y: Vec.new()
+    }
+}
+
+/// Builds a rich, immediately playable runtime instance for the selected [[StarterKitId]].
+pub fn build_starter_kit(id: StarterKitId) -> StarterKitRuntime {
+    match id {
+        .FpsArena => build_fps_arena_kit()
+        .ThirdPersonAction => build_third_person_kit()
+        .Platformer2D => build_platformer_2d_kit()
+        .TopDownRpg => build_top_down_rpg_kit()
+    }
+}
+
+/// Advances animated starter-kit props (`3D` target orbs/sentinels/crystals or `2D` coins/platform)
+/// deterministically with zero heap allocations.
+pub fn step_starter_kit_hot(mut rt: StarterKitRuntime, dt: f32) {
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 {
+        if dt > MAX_HOT_DT { MAX_HOT_DT } else { dt }
+    } else {
+        0.0
+    }
+    rt.sim_time = rt.sim_time + safe_dt
+
+    let t = rt.sim_time
+    let ent_count = rt.primary_entity_ids.len()
+    let base_count = rt.animated_base_y.len()
+    let lim = if ent_count < base_count { ent_count } else { base_count }
+
+    if lim > 0u64 {
+        for i in 0..lim {
+            let e = rt.primary_entity_ids[i]
+            if rt.scene.world.is_alive(e) {
+                match rt.scene.world.locals.slot_of(e) {
+                    .Some(lslot) => {
+                        let loc = rt.scene.world.locals.get_at(lslot.to_u64())
+                        let phase = i.to_f32() * 1.15
+                        let amp = if rt.id == .ThirdPersonAction && i == 3u64 { 0.05 } else { 0.22 }
+                        let bob_y = rt.animated_base_y[i] + std.f32.sin(t * 2.4 + phase) * amp
+                        let _sl = rt.scene.world.set_local(e, blood_ecs.TransformLocal {
+                            px: loc.px, py: bob_y, pz: loc.pz
+                            rx: loc.rx, ry: loc.ry, rz: loc.rz, rw: loc.rw
+                            sx: loc.sx, sy: loc.sy, sz: loc.sz
+                        })
+                    }
+                    .None => {}
+                }
+            }
+        }
+        blood_ecs.propagate_transforms(mut rt.scene.world)
+    }
+
+    if rt.is_2d {
+        let s_count = rt.animated_sprite_indices.len()
+        let bx_count = rt.animated_sprite_base_x.len()
+        let by_count = rt.animated_sprite_base_y.len()
+        let s_lim = if s_count < bx_count { s_count } else { bx_count }
+        let s_lim2 = if s_lim < by_count { s_lim } else { by_count }
+        for i in 0..s_lim2 {
+            let s_idx = rt.animated_sprite_indices[i]
+            if s_idx < rt.sprites.len() {
+                if i < 6u64 {
+                    let phase = i.to_f32() * 0.85
+                    rt.sprites[s_idx].y = rt.animated_sprite_base_y[i] + std.f32.sin(t * 3.0 + phase) * 0.18
+                } else {
+                    rt.sprites[s_idx].x = rt.animated_sprite_base_x[i] + std.f32.sin(t * 1.4) * 1.65
+                }
+            }
+        }
+    }
+}
+
+priv fn finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+priv fn nonneg_finite(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        lo
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn empty_label_24() -> [u8; 24] {
+    [0u8; 24]
+}
+
+priv fn copy_label_24_view(s: view str) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    let lim = if s.len() < MAX_UI_LABEL_BYTES { s.len() } else { MAX_UI_LABEL_BYTES }
+    for i in 0..lim {
+        out[i] = s.byte(i)
+    }
+    out
+}
+
+priv fn zero_ui_rect() -> blood_ui_game.UiRect {
+    blood_ui_game.UiRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn push_quad_capped(
+    mut out_quads: Vec<blood_abi.UiQuad2D>,
+    max_quads: u64,
+    quad: blood_abi.UiQuad2D,
+) {
+    if out_quads.len() < max_quads {
+        out_quads.push(quad)
+    }
+}
+
+/// Computes retained HUD layout and writes `blood_abi.UiQuad2D` records into pre-reserved
+/// `out_quads` (capped at `max_quads`) with strictly zero heap allocations.
+pub fn extract_kit_hud_quads(
+    rt: StarterKitRuntime,
+    viewport_w: f32,
+    viewport_h: f32,
+    mut out_quads: Vec<blood_abi.UiQuad2D>,
+    max_quads: u64,
+) -> u64 {
+    out_quads.clear()
+    if max_quads == 0u64 {
+        return 0u64
+    }
+
+    let safe_vp_w = nonneg_finite(viewport_w)
+    let safe_vp_h = nonneg_finite(viewport_h)
+    let raw_n = rt.ui_doc.nodes.len()
+    let n = if raw_n < MAX_HUD_NODES { raw_n } else { MAX_HUD_NODES }
+
+    let rects: [blood_ui_game.UiRect; 64] = [zero_ui_rect(); 64]
+    let cursor_x: [f32; 64] = [0.0; 64]
+    let cursor_y: [f32; 64] = [0.0; 64]
+
+    for i in 0..n {
+        match rt.ui_doc.nodes.get_view(i) {
+            .None => {}
+            .Some(nd) => {
+                let parent_i32 = nd.parent
+                let has_valid_parent = parent_i32 >= 0 && parent_i32.to_u64() < i
+                let cx = 0.0
+                let cy = 0.0
+                let cw = safe_vp_w
+                let ch = safe_vp_h
+                let parent_flex = blood_ui_game.FlexDirection.None
+                let parent_gap = 0.0
+                let p_idx = 0u64
+
+                if has_valid_parent {
+                    p_idx = parent_i32.to_u64()
+                    let pr = rects[p_idx]
+                    match rt.ui_doc.nodes.get_view(p_idx) {
+                        .Some(pn) => {
+                            let ppad = nonneg_finite(pn.padding)
+                            parent_gap = nonneg_finite(pn.gap)
+                            parent_flex = pn.flex
+                            let max_px = pr.w * 0.5
+                            let max_py = pr.h * 0.5
+                            let eff_px = if ppad < max_px { ppad } else { max_px }
+                            let eff_py = if ppad < max_py { ppad } else { max_py }
+                            cx = pr.x + eff_px
+                            cy = pr.y + eff_py
+                            cw = nonneg_finite(pr.w - eff_px * 2.0)
+                            ch = nonneg_finite(pr.h - eff_py * 2.0)
+                        }
+                        .None => {}
+                    }
+                }
+
+                let off_x = finite_or_zero(nd.x)
+                let off_y = finite_or_zero(nd.y)
+                let want_w = nonneg_finite(nd.w)
+                let want_h = nonneg_finite(nd.h)
+                let rx = cx
+                let ry = cy
+                let rw = want_w
+                let rh = want_h
+
+                match parent_flex {
+                    .Row => {
+                        rx = cx + cursor_x[p_idx] + off_x
+                        ry = cy + off_y
+                        if nd.anchor == .Stretch {
+                            rh = ch
+                        }
+                    }
+                    .Column => {
+                        rx = cx + off_x
+                        ry = cy + cursor_y[p_idx] + off_y
+                        if nd.anchor == .Stretch {
+                            rw = cw
+                        }
+                    }
+                    .None => {
+                        match nd.anchor {
+                            .TopLeft => {
+                                rx = cx + off_x
+                                ry = cy + off_y
+                            }
+                            .TopCenter => {
+                                rx = cx + (cw - want_w) * 0.5 + off_x
+                                ry = cy + off_y
+                            }
+                            .TopRight => {
+                                rx = cx + cw - want_w - off_x
+                                ry = cy + off_y
+                            }
+                            .Center => {
+                                rx = cx + (cw - want_w) * 0.5 + off_x
+                                ry = cy + (ch - want_h) * 0.5 + off_y
+                            }
+                            .BottomLeft => {
+                                rx = cx + off_x
+                                ry = cy + ch - want_h - off_y
+                            }
+                            .BottomCenter => {
+                                rx = cx + (cw - want_w) * 0.5 + off_x
+                                ry = cy + ch - want_h - off_y
+                            }
+                            .BottomRight => {
+                                rx = cx + cw - want_w - off_x
+                                ry = cy + ch - want_h - off_y
+                            }
+                            .Stretch => {
+                                let ix = nonneg_finite(off_x)
+                                let iy = nonneg_finite(off_y)
+                                rx = cx + ix
+                                ry = cy + iy
+                                rw = nonneg_finite(cw - ix * 2.0)
+                                rh = nonneg_finite(ch - iy * 2.0)
+                            }
+                        }
+                    }
+                }
+
+                let max_x = cx + cw
+                let max_y = cy + ch
+                let clamped_x = clamp_f32(rx, cx, max_x)
+                let clamped_y = clamp_f32(ry, cy, max_y)
+                let clamped_w = clamp_f32(rw, 0.0, max_x - clamped_x)
+                let clamped_h = clamp_f32(rh, 0.0, max_y - clamped_y)
+                rects[i] = blood_ui_game.UiRect {
+                    x: clamped_x, y: clamped_y, w: clamped_w, h: clamped_h
+                }
+
+                if has_valid_parent {
+                    match parent_flex {
+                        .Row => cursor_x[p_idx] = (clamped_x - cx) + clamped_w + parent_gap
+                        .Column => cursor_y[p_idx] = (clamped_y - cy) + clamped_h + parent_gap
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        if out_quads.len() >= max_quads {
+            break
+        }
+        let r = rects[i]
+        if r.w <= 0.0 || r.h <= 0.0 {
+            continue
+        }
+        match rt.ui_doc.nodes.get_view(i) {
+            .None => {}
+            .Some(nd) => {
+                let cr = clamp_f32(nd.r, 0.0, 1.0)
+                let cg = clamp_f32(nd.g, 0.0, 1.0)
+                let cb = clamp_f32(nd.b, 0.0, 1.0)
+                let ca = clamp_f32(nd.a, 0.0, 1.0)
+                let bpx = nonneg_finite(nd.border_px)
+                let lbl = copy_label_24_view(nd.label)
+
+                match nd.kind {
+                    .Panel => push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                        x: r.x, y: r.y, w: r.w, h: r.h
+                        r: cr, g: cg, b: cb, a: ca
+                        border_px: bpx, kind: blood_ui_game.UI_QUAD_PANEL, label: lbl
+                    })
+                    .Badge => push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                        x: r.x, y: r.y, w: r.w, h: r.h
+                        r: cr, g: cg, b: cb, a: ca
+                        border_px: bpx, kind: blood_ui_game.UI_QUAD_BADGE, label: lbl
+                    })
+                    .Button => push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                        x: r.x, y: r.y, w: r.w, h: r.h
+                        r: cr, g: cg, b: cb, a: ca
+                        border_px: bpx, kind: blood_ui_game.UI_QUAD_BADGE, label: lbl
+                    })
+                    .Label => push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                        x: r.x, y: r.y, w: r.w, h: r.h
+                        r: cr, g: cg, b: cb, a: ca
+                        border_px: 0.0, kind: blood_ui_game.UI_QUAD_LABEL, label: lbl
+                    })
+                    .ProgressBar => {
+                        push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                            x: r.x, y: r.y, w: r.w, h: r.h
+                            r: 0.075, g: 0.098, b: 0.145, a: 0.94
+                            border_px: bpx, kind: blood_ui_game.UI_QUAD_PANEL, label: empty_label_24()
+                        })
+                        let v = clamp_f32(nd.value, 0.0, 1.0)
+                        let pad = if r.w >= 6.0 && r.h >= 6.0 { 2.0 } else { 0.0 }
+                        let inner_w = nonneg_finite(r.w - pad * 2.0)
+                        let inner_h = nonneg_finite(r.h - pad * 2.0)
+                        let fill_w = inner_w * v
+                        if fill_w > 0.0 && inner_h > 0.0 {
+                            push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                                x: r.x + pad, y: r.y + pad, w: fill_w, h: inner_h
+                                r: cr, g: cg, b: cb, a: ca
+                                border_px: 0.0, kind: blood_ui_game.UI_QUAD_BAR_FILL, label: empty_label_24()
+                            })
+                        }
+                        if nd.label.len() > 0u64 {
+                            let tx_pad = if r.w > 12.0 { 6.0 } else { 0.0 }
+                            push_quad_capped(mut out_quads, max_quads, blood_abi.UiQuad2D {
+                                x: r.x + tx_pad, y: r.y, w: nonneg_finite(r.w - tx_pad * 2.0), h: r.h
+                                r: 0.95, g: 0.98, b: 1.0, a: 1.0
+                                border_px: 0.0, kind: blood_ui_game.UI_QUAD_LABEL, label: lbl
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out_quads.len()
+}

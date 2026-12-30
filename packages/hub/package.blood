@@ -1,0 +1,17 @@
+/// Standalone Blood Hub v1.0 launcher (`Projects`, `Starter Kits`, `Installs`, bundled binary auto-discovery, CLI scaffolding & QA) (Milestone 7).
+Package {
+    name: "blood_hub"
+    version: "0.1.0"
+    entry: "blood_hub.main"
+    src: "."
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "blood_templates", caps: [.Fs] }
+        Dep { name: "blood_sdk" }
+        Dep { name: "blood_abi" }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

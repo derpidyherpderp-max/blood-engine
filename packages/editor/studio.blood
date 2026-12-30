@@ -78,6 +78,8 @@ pub const WORLD_PARTICLE_CAP: u64 = 320u64
 pub const WORLD_CROWD_COUNT: u64 = 6u64
 pub const DEBUG_LINES_CAP: u64 = 2560u64
 pub const COLLAB_BADGES_CAP: u64 = 8u64
+pub const EXT_INFOS_CAP: u64 = 8u64
+pub const KIT_HUD_QUADS_CAP: u64 = 256u64
 
 /// Pre-allocated Milestone 6 networking, WAN security telemetry, Co-Dev session,
 /// prediction/lag-comp, and Multi-Client PIE state stored inside `EditorBuffers`.
@@ -92,6 +94,17 @@ pub struct M6StudioState {
     pub sim_seq: u32,
 }
 
+/// Pre-allocated Milestone 7 Extension SDK registry, Blood Hub / SDK UI state,
+/// and playable Starter Kit runtime stored inside `EditorBuffers`.
+pub struct M7StudioState {
+    pub sdk_registry: blood_sdk.ExtensionRegistry,
+    pub ext_infos: Vec<blood_abi.ExtensionInfo>,
+    pub hub_sdk_ui: blood_abi.HubSdkState,
+    pub starter_kit: Option<blood_templates.StarterKitRuntime>,
+    pub active_kit_u8: u8,
+    pub kit_hud_quads: Vec<blood_abi.UiQuad2D>,
+}
+
 /// Deferred filesystem action returned by `apply_ui_to_scene` so studio logic stays pure.
 @derive(Copy, Eq, Show)
 pub enum UiIoAction {
@@ -100,7 +113,7 @@ pub enum UiIoAction {
     Load,
 }
 
-/// Pre-allocated scratch buffers, M2/M3/M4/M5/M6 subsystem state, and render toggles reused across frames
+/// Pre-allocated scratch buffers, M2/M3/M4/M5/M6/M7 subsystem state, and render toggles reused across frames
 /// for strictly zero-allocation warm extraction and simulation.
 pub struct EditorBuffers {
     pub instances: Vec<blood_abi.RenderInstance>,
@@ -194,6 +207,7 @@ pub struct EditorBuffers {
     pub last_gpu_pbr_us: f32,
     pub last_gpu_post_us: f32,
     pub m6: M6StudioState,
+    pub m7: M7StudioState,
 }
 
 /// Builds the deterministic 4-second showcase sequence animating torus spin, orb bob, and torch pulse.
@@ -978,10 +992,11 @@ priv fn build_editor_buffers(
         last_gpu_pbr_us: 0.0,
         last_gpu_post_us: 0.0,
         m6: M6StudioState.new(),
+        m7: M7StudioState.new(),
     }
     populate_physics_2d(mut buffers)
     populate_builtin_assets(mut buffers.assets)
-    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M6 initialized (Net + WAN Crypto + Co-Dev + Multi-PIE)")
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio v1.0 (M7) initialized (Hub + SDK + 4 Starter Kits)")
     buffers
 }
 
@@ -1299,11 +1314,12 @@ pub fn default_sun_dir() -> math.Vec3 {
     math.Vec3.new(0.45, 0.85, 0.55).normalize_or_zero()
 }
 
-/// Builds a right-handed infinite reverse-Z `CameraFrame` (`[0, 1]` clip depth, near -> `1.0`).
-pub fn build_camera_frame(
+/// Builds a right-handed infinite reverse-Z `CameraFrame` with explicit vertical FOV in degrees.
+pub fn build_camera_frame_fov(
     cam_pos: math.Vec3,
     yaw: f32,
     pitch: f32,
+    fov_deg: f32,
     aspect: f32,
     sun_dir: math.Vec3,
 ) -> blood_abi.CameraFrame {
@@ -1312,6 +1328,11 @@ pub fn build_camera_frame(
     } else {
         16.0 / 9.0
     }
+    let safe_fov = if std.f32.is_finite(fov_deg) && fov_deg >= 20.0 && fov_deg <= 120.0 {
+        fov_deg
+    } else {
+        DEFAULT_FOV_DEG
+    }
     let forward = camera_forward(yaw, pitch)
     let dir = if forward.length_sq() > 1.0e-6 {
         forward
@@ -1319,7 +1340,7 @@ pub fn build_camera_frame(
         math.Vec3.new(0.0, 0.0, -1.0)
     }
     let view = math.Mat4.look_at_rh(cam_pos, cam_pos.add(dir), math.Vec3.Y)
-    let fov_rad = DEFAULT_FOV_DEG * (std.f32.PI / 180.0)
+    let fov_rad = safe_fov * (std.f32.PI / 180.0)
     let proj = math.Mat4.perspective_infinite_reverse_rh(fov_rad, safe_aspect, DEFAULT_NEAR_Z)
     let vp = proj.mul(view)
     let inv_vp = match vp.try_inverse() {
@@ -1342,6 +1363,17 @@ pub fn build_camera_frame(
         sun_dz: sun.z,
         sun_intensity: 2.0,
     }
+}
+
+/// Builds a right-handed infinite reverse-Z `CameraFrame` (`[0, 1]` clip depth, near -> `1.0`).
+pub fn build_camera_frame(
+    cam_pos: math.Vec3,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+    sun_dir: math.Vec3,
+) -> blood_abi.CameraFrame {
+    build_camera_frame_fov(cam_pos, yaw, pitch, DEFAULT_FOV_DEG, aspect, sun_dir)
 }
 
 /// Converts a quaternion to intrinsic `Yxz` Euler angles `(pitch_x, yaw_y, roll_z)` in degrees.
@@ -1661,6 +1693,54 @@ pub fn build_active_post_config(bufs: EditorBuffers) -> blood_abi.PostProcessCon
     if bufs.enable_shadows != 0u8 { flags = flags | blood_render.POST_FLAG_CSM }
     if bufs.enable_ssao != 0u8 { flags = flags | blood_render.POST_FLAG_SSAO }
     if bufs.enable_bloom != 0u8 { flags = flags | blood_render.POST_FLAG_BLOOM }
+    if bufs.m7.active_kit_u8 == 1u8 {
+        return blood_abi.PostProcessConfig {
+            render_path: bufs.render_path.to_u32(),
+            shading_mode: bufs.shading_mode.to_u32(),
+            flags,
+            bloom_threshold: 0.95,
+            bloom_intensity: 0.32,
+            exposure: 1.12,
+            ssao_radius: 0.45,
+            ssao_strength: 0.58,
+            fog_density: 0.008,
+            fog_r: 0.06,
+            fog_g: 0.10,
+            fog_b: 0.18,
+        }
+    }
+    if bufs.m7.active_kit_u8 == 2u8 {
+        return blood_abi.PostProcessConfig {
+            render_path: bufs.render_path.to_u32(),
+            shading_mode: bufs.shading_mode.to_u32(),
+            flags,
+            bloom_threshold: 1.00,
+            bloom_intensity: 0.26,
+            exposure: 1.08,
+            ssao_radius: 0.48,
+            ssao_strength: 0.58,
+            fog_density: 0.006,
+            fog_r: 0.24,
+            fog_g: 0.19,
+            fog_b: 0.14,
+        }
+    }
+    if bufs.m7.active_kit_u8 == 4u8 {
+        return blood_abi.PostProcessConfig {
+            render_path: bufs.render_path.to_u32(),
+            shading_mode: bufs.shading_mode.to_u32(),
+            flags,
+            bloom_threshold: 0.92,
+            bloom_intensity: 0.34,
+            exposure: 1.12,
+            ssao_radius: 0.48,
+            ssao_strength: 0.56,
+            fog_density: 0.006,
+            fog_r: 0.06,
+            fog_g: 0.11,
+            fog_b: 0.09,
+        }
+    }
     blood_abi.PostProcessConfig {
         render_path: bufs.render_path.to_u32(),
         shading_mode: bufs.shading_mode.to_u32(),
@@ -2086,7 +2166,7 @@ pub fn sync_scene_to_ui(
     }
     let ui = blood_abi.EditorUiState {
         selected_entity_id: selected_id,
-        entity_count: scene.world.alive_count().to_u32(),
+        entity_count: active_entity_count(scene, bufs).to_u32(),
         draw_calls,
         tri_count,
         frame_heap_allocs: heap_allocs,
@@ -2559,7 +2639,7 @@ pub fn apply_m3_ui(
         bufs.plugin_reload_count = bufs.plugin_reload_count + 1u32
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Plugin reload requested")
     }
-    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 6u8 {
+    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 8u8 {
         script_ui.hud_overlay_mode
     } else {
         0u8
@@ -2598,18 +2678,24 @@ pub fn update_world_camera(mut bufs: EditorBuffers, input: blood_abi.InputSnapsh
     }
 }
 
-/// Refreshes the `16x9x24` `ClusterGrid` against an explicit camera pose with zero heap allocation.
-pub fn update_cluster_grid_cam(
+/// Refreshes the `16x9x24` `ClusterGrid` against an explicit camera pose and vertical FOV with zero heap allocation.
+pub fn update_cluster_grid_cam_fov(
     mut bufs: EditorBuffers,
     cam_pos: math.Vec3,
     yaw: f32,
     pitch: f32,
+    fov_deg: f32,
     aspect: f32,
 ) {
     let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 {
         aspect
     } else {
         16.0 / 9.0
+    }
+    let safe_fov = if std.f32.is_finite(fov_deg) && fov_deg >= 20.0 && fov_deg <= 120.0 {
+        fov_deg
+    } else {
+        DEFAULT_FOV_DEG
     }
     let forward = camera_forward(yaw, pitch)
     let dir = if forward.length_sq() > 1.0e-6 {
@@ -2618,7 +2704,7 @@ pub fn update_cluster_grid_cam(
         math.Vec3.new(0.0, 0.0, -1.0)
     }
     let view_mat = math.Mat4.look_at_rh(cam_pos, cam_pos.add(dir), math.Vec3.Y)
-    let fov_rad = DEFAULT_FOV_DEG * (std.f32.PI / 180.0)
+    let fov_rad = safe_fov * (std.f32.PI / 180.0)
     blood_render.assign_lights(
         mut bufs.cluster_grid,
         view_mat,
@@ -2628,6 +2714,17 @@ pub fn update_cluster_grid_cam(
         safe_aspect,
         bufs.lights.view_of(),
     )
+}
+
+/// Refreshes the `16x9x24` `ClusterGrid` against an explicit camera pose with zero heap allocation.
+pub fn update_cluster_grid_cam(
+    mut bufs: EditorBuffers,
+    cam_pos: math.Vec3,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) {
+    update_cluster_grid_cam_fov(mut bufs, cam_pos, yaw, pitch, DEFAULT_FOV_DEG, aspect)
 }
 
 /// Refills `out` with the 6 sunlit golden-hour valley, campfire, cave brazier, and sky bounce lights.
@@ -2721,6 +2818,17 @@ priv fn step_m4_ui_nav(mut bufs: EditorBuffers, vp_w: f32, vp_h: f32) {
             mut bufs.debug_lines,
             DEBUG_LINES_CAP,
         )
+    }
+    if bufs.hud_overlay_mode == 8u8 && bufs.m7.hub_sdk_ui.show_ext_gizmos != 0u8 {
+        let sdk_lines = blood_sdk.extract_sdk_gizmo_lines(
+            bufs.m7.sdk_registry,
+            math.Vec3.new(0.0, 0.4, 0.0),
+            mut bufs.debug_lines,
+            DEBUG_LINES_CAP,
+        )
+        bufs.m7.hub_sdk_ui.ext_gizmo_lines = sdk_lines.to_u32()
+    } else {
+        bufs.m7.hub_sdk_ui.ext_gizmo_lines = 0u32
     }
 }
 
@@ -3061,7 +3169,7 @@ pub fn sync_world_to_ui(bufs: EditorBuffers) -> blood_abi.WorldStudioState {
         spline_points: bufs.spline_road.len().to_u32(),
         world_mode: bufs.world_mode,
         show_navmesh: bufs.show_navmesh,
-        show_game_ui: bufs.show_game_ui,
+        show_game_ui: if bufs.m7.active_kit_u8 != 0u8 { 1u8 } else { bufs.show_game_ui },
         show_particles: bufs.show_particles,
         brush_mode: bufs.brush_mode,
         act_erode: 0u8,
@@ -3387,6 +3495,381 @@ pub fn apply_m6_ui(mut bufs: EditorBuffers, net_ui: blood_abi.NetCoDevState) {
         bufs.m6.net_ui.chat_count = bufs.m6.codev_session.chat.len().to_u32()
         bufs.m6.net_ui.last_chat_msg = blood_abi.pack_bytes_48(bufs.m6.codev_session.last_chat_text())
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Sent Co-Dev team chat message")
+    }
+}
+
+/// Constructs pre-allocated Milestone 7 Extension SDK registry, ABI descriptors, Blood Hub UI state,
+/// and Starter Kit HUD scratch buffer.
+pub fn M7StudioState.new() -> M7StudioState {
+    let sdk_registry = blood_sdk.build_default_registry()
+    let ext_infos: Vec<blood_abi.ExtensionInfo> = Vec.with_capacity(EXT_INFOS_CAP)
+    let ext_written = blood_sdk.fill_extension_infos(sdk_registry, mut ext_infos, EXT_INFOS_CAP)
+
+    let hub_sdk_ui = blood_abi.HubSdkState.default()
+    hub_sdk_ui.project_count = 4u32
+    hub_sdk_ui.kit_count = 4u32
+    hub_sdk_ui.install_count = 1u32
+    hub_sdk_ui.ext_total = ext_written.to_u32()
+    hub_sdk_ui.ext_enabled = sdk_registry.enabled_count()
+    hub_sdk_ui.ext_gizmo_lines = 0u32
+    hub_sdk_ui.selected_kit = 0u8
+    hub_sdk_ui.active_starter_kit = 0u8
+    hub_sdk_ui.hub_tab = 1u8
+    hub_sdk_ui.show_hub_modal = 0u8
+    hub_sdk_ui.show_ext_gizmos = 1u8
+    hub_sdk_ui.act_launch_kit = 0u8
+    hub_sdk_ui.act_scaffold_kit = 0u8
+    hub_sdk_ui.act_toggle_ext_idx = 255u8
+    hub_sdk_ui.active_project_name = blood_abi.pack_bytes_32("BLOOD VALLEY SHOWCASE")
+    hub_sdk_ui.install_summary = blood_abi.pack_bytes_32("V1.0.0 DX12+LINUX+WASM")
+    hub_sdk_ui.last_status_msg = blood_abi.pack_bytes_32("PALETTE .HEX/.GPL + 4 BEXT OK")
+
+    M7StudioState {
+        sdk_registry,
+        ext_infos,
+        hub_sdk_ui,
+        starter_kit: .None,
+        active_kit_u8: 0u8,
+        kit_hud_quads: Vec.with_capacity(KIT_HUD_QUADS_CAP),
+    }
+}
+
+/// Returns the uppercase Starter Kit display title for crisp bitmap-font HUD rendering.
+pub fn starter_kit_upper_title(kit_id: blood_templates.StarterKitId) -> str {
+    match kit_id {
+        .FpsArena => "FPS ARENA",
+        .ThirdPersonAction => "THIRD-PERSON ACTION",
+        .Platformer2D => "2D PLATFORMER",
+        .TopDownRpg => "TOP-DOWN RPG",
+    }
+}
+
+/// Returns the CLI screenshot mode tag for an active Starter Kit wire ID (`1..=4`).
+pub fn starter_kit_mode_label(kit_u8: u8) -> str {
+    match kit_u8 {
+        1u8 => "kit_fps_arena",
+        2u8 => "kit_third_person",
+        3u8 => "kit_platformer_2d",
+        4u8 => "kit_top_down_rpg",
+        _ => "3d",
+    }
+}
+
+/// Returns the live entity count of the active Starter Kit scene (if loaded) or the main editor `scene`.
+pub fn active_entity_count(scene: blood_scene.SceneDoc, bufs: EditorBuffers) -> u64 {
+    match bufs.m7.starter_kit {
+        .Some(rt) => rt.scene.world.alive_count(),
+        .None => scene.world.alive_count(),
+    }
+}
+
+/// Maps Starter Kit mesh IDs to neutral OpenPBR surface textures while keeping emissive props untextured.
+priv fn starter_kit_texture_for_mesh(kit_u8: u8, mesh_id: u32, emissive: f32) -> (u32, u32) {
+    let _kit = kit_u8
+    if emissive > 0.5 {
+        return (0u32, 0u32)
+    }
+    if mesh_id == blood_assets.MESH_PLANE {
+        (blood_render.TEX_OPENPBR_TERRAZZO, 3u32)
+    } else if mesh_id == blood_assets.MESH_CUBE || mesh_id == blood_assets.MESH_CYLINDER {
+        (blood_render.TEX_OPENPBR_MARBLE, 1u32)
+    } else {
+        (0u32, 0u32)
+    }
+}
+
+/// Extracts all visible mesh entities from a 3D Starter Kit scene into pre-reserved `out` with zero allocations.
+pub fn extract_starter_kit_instances(
+    mut kit_scene: blood_scene.SceneDoc,
+    kit_u8: u8,
+    mut out: Vec<blood_abi.RenderInstance>,
+) {
+    blood_ecs.propagate_transforms(mut kit_scene.world)
+    out.clear()
+
+    let mesh_count = kit_scene.world.meshes.len()
+    for s in 0..mesh_count {
+        let e = kit_scene.world.meshes.entity_at(s)
+        if !kit_scene.world.is_alive(e) {
+            continue
+        }
+        let mc = kit_scene.world.meshes.get_at(s)
+        if (mc.flags & blood_ecs.MESH_FLAG_VISIBLE) == 0u32 {
+            continue
+        }
+        let tw = match kit_scene.world.worlds.slot_of(e) {
+            .Some(wslot) => kit_scene.world.worlds.get_at(wslot.to_u64()),
+            .None => blood_ecs.TransformWorld.identity(),
+        }
+        let pick_id = if (mc.flags & blood_ecs.MESH_FLAG_SELECTABLE) != 0u32 {
+            e.index
+        } else {
+            NO_ENTITY_ID
+        }
+        let (tex_id, material_id) = starter_kit_texture_for_mesh(kit_u8, mc.mesh_id, mc.emissive)
+        let uv_scale = if mc.mesh_id == blood_assets.MESH_PLANE { FLOOR_UV_SCALE } else { 1.0 }
+        out.push(blood_abi.RenderInstance {
+            model_c0: [tw.c0x, tw.c0y, tw.c0z, tw.c0w],
+            model_c1: [tw.c1x, tw.c1y, tw.c1z, tw.c1w],
+            model_c2: [tw.c2x, tw.c2y, tw.c2z, tw.c2w],
+            model_c3: [tw.c3x, tw.c3y, tw.c3z, tw.c3w],
+            r: mc.r,
+            g: mc.g,
+            b: mc.b,
+            metallic: mc.metallic,
+            roughness: mc.roughness,
+            emissive: mc.emissive,
+            mesh_id: mc.mesh_id,
+            entity_id: pick_id,
+            tex_id,
+            material_id,
+            flags: mc.flags,
+            uv_scale,
+        })
+    }
+}
+
+/// Copies the interactive editor camera pose back into an active 3D Starter Kit runtime with zero allocations.
+pub fn sync_camera_to_starter_kit(scene: blood_scene.SceneDoc, mut bufs: EditorBuffers) {
+    let taken = std.mem.replace(mut bufs.m7.starter_kit, .None)
+    if taken is .Some(rt) {
+        if !rt.is_2d {
+            rt.cam_pos = scene.camera_pos
+            rt.cam_yaw = scene.camera_yaw
+            rt.cam_pitch = scene.camera_pitch
+        }
+        bufs.m7.starter_kit = .Some(move rt)
+    }
+}
+
+/// Builds and activates one of the 4 playable Genre Starter Kits inside `bufs.m7`, configuring
+/// render mode (`3D` vs `2D`), camera pose, lights/sprites, and initial Retained Game UI HUD quads.
+pub fn activate_starter_kit(
+    mut scene: blood_scene.SceneDoc,
+    mut bufs: EditorBuffers,
+    kit_id: blood_templates.StarterKitId,
+) {
+    let rt = blood_templates.build_starter_kit(kit_id)
+    let kit_u8 = blood_templates.kit_to_u8(kit_id)
+    bufs.m7.active_kit_u8 = kit_u8
+    bufs.m7.hub_sdk_ui.active_starter_kit = kit_u8
+    bufs.m7.hub_sdk_ui.selected_kit = if kit_u8 > 0u8 { kit_u8 - 1u8 } else { 0u8 }
+    bufs.m7.hub_sdk_ui.active_project_name = blood_abi.pack_bytes_32(starter_kit_upper_title(kit_id))
+    bufs.m7.hub_sdk_ui.last_status_msg = blood_abi.pack_bytes_32("STARTER KIT LOADED + HUD OK")
+
+    bufs.world_mode = 0u8
+    bufs.mode_2d = if rt.is_2d { 1u8 } else { 0u8 }
+    bufs.show_game_ui = 1u8
+
+    scene.camera_pos = rt.cam_pos
+    scene.camera_yaw = rt.cam_yaw
+    scene.camera_pitch = rt.cam_pitch
+
+    bufs.lights.clear()
+    for i in 0u64..rt.lights.len() {
+        bufs.lights.push(rt.lights[i])
+    }
+    bufs.sprites.clear()
+    bufs.lights2d.clear()
+    if rt.is_2d {
+        bufs.instances.clear()
+        for i in 0u64..rt.sprites.len() {
+            bufs.sprites.push(rt.sprites[i])
+        }
+        for i in 0u64..rt.lights_2d.len() {
+            bufs.lights2d.push(rt.lights_2d[i])
+        }
+    } else {
+        extract_starter_kit_instances(mut rt.scene, kit_u8, mut bufs.instances)
+    }
+    extract_hierarchy(rt.scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+    let _hud_n = blood_templates.extract_kit_hud_quads(
+        rt,
+        1280.0,
+        720.0,
+        mut bufs.m7.kit_hud_quads,
+        KIT_HUD_QUADS_CAP,
+    )
+    bufs.m7.starter_kit = .Some(move rt)
+    push_log(mut bufs.logs, LOG_LEVEL_INFO, "Activated M7 Starter Kit runtime")
+}
+
+/// Extracts the active Starter Kit's 3D instances/lights (or 2D sprites/lights) and Retained Game HUD quads
+/// into pre-reserved buffers with strictly zero heap allocations.
+pub fn build_starter_kit_frame(
+    mut bufs: EditorBuffers,
+    aspect: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> blood_abi.CameraFrame {
+    let taken = std.mem.replace(mut bufs.m7.starter_kit, .None)
+    match taken {
+        .None => build_camera_frame(
+            math.Vec3.new(0.0, 2.0, 6.0),
+            0.0,
+            -0.15,
+            aspect,
+            default_sun_dir(),
+        ),
+        .Some(rt) => {
+            bufs.particle_instances.clear()
+            bufs.debug_lines.clear()
+            bufs.ui_quads.clear()
+
+            let _hud_n = blood_templates.extract_kit_hud_quads(
+                rt,
+                vp_w,
+                vp_h,
+                mut bufs.m7.kit_hud_quads,
+                KIT_HUD_QUADS_CAP,
+            )
+
+            let cam = if rt.is_2d {
+                bufs.instances.clear()
+                bufs.lights.clear()
+                bufs.sprites.clear()
+                for i in 0u64..rt.sprites.len() {
+                    bufs.sprites.push(rt.sprites[i])
+                }
+                bufs.lights2d.clear()
+                for i in 0u64..rt.lights_2d.len() {
+                    bufs.lights2d.push(rt.lights_2d[i])
+                }
+                extract_hierarchy(rt.scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+                bufs.m7.hub_sdk_ui.ext_gizmo_lines = 0u32
+
+                let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.01 {
+                    aspect
+                } else {
+                    16.0 / 9.0
+                }
+                let view_h = PLATFORMER_VIEW_H
+                let view_w = view_h * safe_aspect
+                let cam2d = blood_render.Camera2D.new(0.0, 0.25, 1.0, view_w, view_h)
+                let vp = cam2d.view_proj()
+                let inv_vp = match vp.try_inverse() {
+                    .Some(inv) => inv,
+                    .None => math.Mat4.IDENTITY,
+                }
+                blood_abi.CameraFrame {
+                    view_proj: mat4_to_cols_array(vp),
+                    inv_view_proj: mat4_to_cols_array(inv_vp),
+                    eye_x: 0.0,
+                    eye_y: 0.25,
+                    eye_z: 10.0,
+                    near_z: -100.0,
+                    sun_dx: 0.0,
+                    sun_dy: 1.0,
+                    sun_dz: 0.0,
+                    sun_intensity: 1.0,
+                }
+            } else {
+                bufs.sprites.clear()
+                bufs.lights2d.clear()
+                bufs.lights.clear()
+                for i in 0u64..rt.lights.len() {
+                    bufs.lights.push(rt.lights[i])
+                }
+                extract_starter_kit_instances(mut rt.scene, bufs.m7.active_kit_u8, mut bufs.instances)
+                extract_hierarchy(rt.scene, mut bufs.hierarchy, mut bufs.dfs_stack)
+                update_cluster_grid_cam_fov(
+                    mut bufs,
+                    rt.cam_pos,
+                    rt.cam_yaw,
+                    rt.cam_pitch,
+                    rt.cam_fov_deg,
+                    aspect,
+                )
+                if bufs.hud_overlay_mode == 8u8 && bufs.m7.hub_sdk_ui.show_ext_gizmos != 0u8 {
+                    let sdk_lines = blood_sdk.extract_sdk_gizmo_lines(
+                        bufs.m7.sdk_registry,
+                        math.Vec3.new(0.0, 0.4, 0.0),
+                        mut bufs.debug_lines,
+                        DEBUG_LINES_CAP,
+                    )
+                    bufs.m7.hub_sdk_ui.ext_gizmo_lines = sdk_lines.to_u32()
+                } else {
+                    bufs.m7.hub_sdk_ui.ext_gizmo_lines = 0u32
+                }
+                build_camera_frame_fov(
+                    rt.cam_pos,
+                    rt.cam_yaw,
+                    rt.cam_pitch,
+                    rt.cam_fov_deg,
+                    aspect,
+                    rt.sun_dir,
+                )
+            }
+            bufs.m7.starter_kit = .Some(move rt)
+            cam
+        },
+    }
+}
+
+/// Steps the active Starter Kit animation (if any) and refreshes SDK extension descriptors and counters
+/// with strictly zero heap allocations.
+pub fn step_m7_hot_sim(mut bufs: EditorBuffers, dt: f32) {
+    let safe_dt = sanitize_sim_dt(dt)
+    let taken = std.mem.replace(mut bufs.m7.starter_kit, .None)
+    if taken is .Some(rt) {
+        blood_templates.step_starter_kit_hot(mut rt, safe_dt)
+        bufs.m7.starter_kit = .Some(move rt)
+    }
+    let ext_written = blood_sdk.fill_extension_infos(
+        bufs.m7.sdk_registry,
+        mut bufs.m7.ext_infos,
+        EXT_INFOS_CAP,
+    )
+    bufs.m7.hub_sdk_ui.ext_total = ext_written.to_u32()
+    bufs.m7.hub_sdk_ui.ext_enabled = bufs.m7.sdk_registry.enabled_count()
+    bufs.m7.hub_sdk_ui.active_starter_kit = bufs.m7.active_kit_u8
+}
+
+/// Synchronizes outbound M7 `HubSdkState` fields and clears one-shot action flags prior to `gfx_submit_m7_state`
+/// with strictly zero heap allocations.
+pub fn sync_m7_to_ui(mut bufs: EditorBuffers) {
+    bufs.m7.hub_sdk_ui.ext_total = bufs.m7.ext_infos.len().to_u32()
+    bufs.m7.hub_sdk_ui.ext_enabled = bufs.m7.sdk_registry.enabled_count()
+    bufs.m7.hub_sdk_ui.active_starter_kit = bufs.m7.active_kit_u8
+    bufs.m7.hub_sdk_ui.act_launch_kit = 0u8
+    bufs.m7.hub_sdk_ui.act_scaffold_kit = 0u8
+    bufs.m7.hub_sdk_ui.act_toggle_ext_idx = 255u8
+}
+
+/// Applies returned M7 Hub/Extensions SDK toggles and one-shot actions written back by `gfx_submit_m7_state`.
+pub fn apply_m7_ui(mut bufs: EditorBuffers) {
+    bufs.m7.hub_sdk_ui.show_ext_gizmos = if bufs.m7.hub_sdk_ui.show_ext_gizmos != 0u8 { 1u8 } else { 0u8 }
+    bufs.m7.hub_sdk_ui.show_hub_modal = if bufs.m7.hub_sdk_ui.show_hub_modal != 0u8 { 1u8 } else { 0u8 }
+    if bufs.m7.hub_sdk_ui.hub_tab > 3u8 {
+        bufs.m7.hub_sdk_ui.hub_tab = 1u8
+    }
+    if bufs.m7.hub_sdk_ui.selected_kit > 3u8 {
+        bufs.m7.hub_sdk_ui.selected_kit = 0u8
+    }
+
+    if bufs.m7.hub_sdk_ui.show_hub_modal != 0u8 && bufs.hud_overlay_mode != 7u8 {
+        bufs.hud_overlay_mode = 7u8
+    } else if bufs.m7.hub_sdk_ui.show_hub_modal == 0u8 && bufs.hud_overlay_mode == 7u8 {
+        bufs.hud_overlay_mode = 0u8
+    }
+
+    let toggle_idx = bufs.m7.hub_sdk_ui.act_toggle_ext_idx
+    if toggle_idx != 255u8 {
+        let _ok = bufs.m7.sdk_registry.toggle_by_index(toggle_idx.to_u64())
+        let written = blood_sdk.fill_extension_infos(
+            bufs.m7.sdk_registry,
+            mut bufs.m7.ext_infos,
+            EXT_INFOS_CAP,
+        )
+        bufs.m7.hub_sdk_ui.ext_total = written.to_u32()
+        bufs.m7.hub_sdk_ui.ext_enabled = bufs.m7.sdk_registry.enabled_count()
+        bufs.m7.hub_sdk_ui.act_toggle_ext_idx = 255u8
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Toggled M7 SDK extension state")
+    }
+
+    if bufs.m7.hub_sdk_ui.act_scaffold_kit >= 1u8 && bufs.m7.hub_sdk_ui.act_scaffold_kit <= 4u8 {
+        bufs.m7.hub_sdk_ui.act_scaffold_kit = 0u8
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Starter Kit scaffold queued (use blood-hub --scaffold)")
     }
 }
 
