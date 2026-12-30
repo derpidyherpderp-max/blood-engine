@@ -1,0 +1,805 @@
+/// Unit tests, `MemFs` & `TempDir` `open_mmap` tests, `@budget(max_heap_allocs: 0)` proof, and 256-seed `verify.property` tests for `blood_pak`.
+namespace blood_pak
+
+priv fn slices_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_repetitive_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    for i in 0..len {
+        let v = ((i % 16u64) + 65u64).to_u8()
+        out.push(v)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn xorshift32(state: u32) -> u32 {
+    let x = if state == 0u32 { 0xA341_316Cu32 } else { state }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    x
+}
+
+priv fn make_incompressible_bytes(len: u64, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let st = seed
+    for _ in 0..len {
+        st = xorshift32(st)
+        out.push((st & 0xFFu32).to_u8())
+    }
+    out
+}
+
+priv fn expect_err_kind<T>(res: Result<T, PakError>, expected: PakErrorKind) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == expected,
+    }
+}
+
+priv fn close_pak_checked(move pak: PakArchive) -> bool {
+    let res: Result<(), PakError> = try {
+        pak.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn close_vfs_checked(move vfs: PakVfs) -> bool {
+    let res: Result<(), PakError> = try {
+        vfs.close_all()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn make_path_for_index(idx: u64) -> str {
+    let s = std.text.with_capacity(16u64)
+    s.push("assets/item_")
+    let digits = "0123456789abcdef"
+    let hi = (idx / 16u64) % 16u64
+    let lo = idx % 16u64
+    s.push_byte(digits.byte(hi) & 127u8)
+    s.push_byte(digits.byte(lo) & 127u8)
+    s.push(".bin")
+    s
+}
+
+priv fn prop_roundtrip_inner(mut tape: std.Tape) -> bool fails { PakError } {
+    let count = tape.uint_span(1u64, 8u64)
+    let paths: Vec<str> = Vec.with_capacity(count)
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let codecs: Vec<PakCodec> = Vec.with_capacity(count)
+
+    for i in 0..count {
+        paths.push(make_path_for_index(i))
+        let mode = tape.uint_span(0u64, 2u64)
+        let data = if mode == 0u64 {
+            let sz = tape.uint_span(0u64, 64u64)
+            tape.bytes(sz)
+        } else if mode == 1u64 {
+            let sz = tape.uint_span(16u64, 512u64)
+            make_repetitive_bytes(sz)
+        } else {
+            let sz = tape.uint_span(0u64, 192u64)
+            let sd = tape.uint_span(1u64, 0xFFFF_FFFFu64).to_u32()
+            make_incompressible_bytes(sz, sd)
+        }
+        payloads.push(move data)
+        let c_pick = tape.uint_span(0u64, 2u64)
+        let codec = match c_pick {
+            0u64 => PakCodec.Store,
+            1u64 => PakCodec.Lz4,
+            _ => PakCodec.Zstd,
+        }
+        codecs.push(codec)
+    }
+
+    let b_fwd = PakBuilder.new()
+    for i in 0..count {
+        b_fwd.add_entry(paths[i].clone(), payloads[i].view_of(), codecs[i])?
+    }
+
+    let b_rev = PakBuilder.new()
+    let ri = count
+    while ri > 0u64 {
+        ri -= 1u64
+        b_rev.add_entry(paths[ri].clone(), payloads[ri].view_of(), codecs[ri])?
+    }
+
+    let bytes_fwd = b_fwd.build_bytes()?
+    let bytes_rev = b_rev.build_bytes()?
+    if !slices_equal(bytes_fwd.view_of(), bytes_rev.view_of()) {
+        return false
+    }
+
+    let pak = PakArchive.from_bytes(bytes_fwd)?
+    defer {
+        let _ok = close_pak_checked(move pak)
+    }
+
+    let verified = pak.verify_all()?
+    if !verified.all_ok || verified.entry_count.to_u64() != count {
+        return false
+    }
+
+    for i in 0..count {
+        let got = pak.read_entry_bytes(paths[i])?
+        if !slices_equal(got.view_of(), payloads[i].view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prop_corrupt_inner(mut tape: std.Tape) -> bool fails { PakError } {
+    let raw_a = make_repetitive_bytes(tape.uint_span(64u64, 512u64))
+    let raw_b = make_repetitive_bytes(tape.uint_span(64u64, 512u64))
+    let raw_c = make_incompressible_bytes(
+        tape.uint_span(32u64, 160u64),
+        tape.uint_span(1u64, 0xFFFF_FFFFu64).to_u32(),
+    )
+
+    let b = PakBuilder.new()
+    b.add_entry("a/lz4.bin", raw_a.view_of(), .Lz4)?
+    b.add_entry("b/zstd.bin", raw_b.view_of(), .Zstd)?
+    b.add_entry("c/store.bin", raw_c.view_of(), .Store)?
+
+    let archive = b.build_bytes()?
+    let toc_offset = read_u64_le(archive.view_of(), 12u64)
+    let toc_size = read_u64_le(archive.view_of(), 20u64)
+    let corrupt_toc = tape.bool()
+    let bit_mask = 1u8 << tape.uint_span(0u64, 7u64).to_u8()
+
+    if corrupt_toc {
+        let off = toc_offset + tape.uint_span(0u64, toc_size - 1u64)
+        archive[off] = archive[off] ^ bit_mask
+        let open_res: Result<PakArchive, PakError> = try {
+            Result.Ok(PakArchive.from_bytes(archive)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match open_res {
+            .Ok(p) => {
+                let _ok = close_pak_checked(move p)
+                false
+            }
+            .Err(e) => e.kind == .CorruptToc,
+        }
+    } else {
+        let payload_len = toc_offset - BPAK_HEADER_BYTES
+        let off = BPAK_HEADER_BYTES + tape.uint_span(0u64, payload_len - 1u64)
+        archive[off] = archive[off] ^ bit_mask
+        let pak = PakArchive.from_bytes(archive)?
+        defer {
+            let _ok = close_pak_checked(move pak)
+        }
+        let ver_res: Result<PakVerifyReport, PakError> = try {
+            Result.Ok(pak.verify_all()?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match ver_res {
+            .Ok(_) => false,
+            .Err(e) => e.kind == .CorruptPayload || e.kind == .CodecFailed,
+        }
+    }
+}
+
+test "crc32_ieee standard check vectors and codec tags" {
+    let empty: Vec<u8> = Vec.new()
+    assert crc32_ieee(empty.view_of()) == 0u32
+
+    let check = std.bytes.Bytes.new()
+    check.push_str("123456789")
+    assert crc32_ieee(check.view_of()) == 0xCBF4_3926u32
+
+    assert PakCodec.Store.to_u8() == 0u8
+    assert PakCodec.Lz4.to_u8() == 1u8
+    assert PakCodec.Zstd.to_u8() == 2u8
+    assert PakCodec.from_u8(0u8) == .Some(.Store)
+    assert PakCodec.from_u8(1u8) == .Some(.Lz4)
+    assert PakCodec.from_u8(2u8) == .Some(.Zstd)
+    assert PakCodec.from_u8(3u8) == .None
+    assert PakCodec.Store.codec_name() == "store"
+    assert PakCodec.Lz4.codec_name() == "lz4"
+    assert PakCodec.Zstd.codec_name() == "zstd"
+}
+
+test "normalize_virtual_path canonicalizes separators and rejects traversal" {
+    assert normalize_virtual_path("textures\\albedo.png")? == "textures/albedo.png"
+    assert normalize_virtual_path("a//b/./c.txt")? == "a/b/c.txt"
+    assert normalize_virtual_path("single.bin")? == "single.bin"
+
+    let bad_empty: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path("")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_empty, .InvalidPath)
+
+    let bad_abs_slash: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path("/etc/passwd")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_abs_slash, .InvalidPath)
+
+    let bad_abs_back: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path("\\windows\\system32")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_abs_back, .InvalidPath)
+
+    let bad_trail: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path("dir/sub/")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_trail, .InvalidPath)
+
+    let bad_dotdot: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path("assets/../secret.key")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_dotdot, .InvalidPath)
+
+    let bad_dotdot_back: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path("..\\secret.key")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_dotdot_back, .InvalidPath)
+
+    let bad_dot_only: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path(".")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_dot_only, .InvalidPath)
+
+    let nul_buf = std.bytes.Bytes.new()
+    nul_buf.push_byte(97u8)
+    nul_buf.push_byte(0u8)
+    nul_buf.push_byte(98u8)
+    let nul_str = nul_buf.into_str()?
+    let bad_nul: Result<str, PakError> = try {
+        Result.Ok(normalize_virtual_path(nul_str)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(bad_nul, .InvalidPath)
+}
+
+@tag("native")
+test "Store, LZ4, and Zstd round-trips plus empty entry and Store fallback" {
+    let raw_store = make_repetitive_bytes(128u64)
+    let raw_lz4 = make_repetitive_bytes(4096u64)
+    let raw_zstd = make_repetitive_bytes(4096u64)
+    let raw_incomp_lz4 = make_incompressible_bytes(1024u64, 0x1234_5678u32)
+    let raw_incomp_zstd = make_incompressible_bytes(1024u64, 0x9E37_79B9u32)
+    let raw_empty: Vec<u8> = Vec.new()
+
+    let b = PakBuilder.new()
+    b.add_entry("raw/data.bin", raw_store.view_of(), .Store)?
+    b.add_entry("comp\\lz4.bin", raw_lz4.view_of(), .Lz4)?
+    b.add_entry("comp/zstd.bin", raw_zstd.view_of(), .Zstd)?
+    b.add_entry("rand/lz4.bin", raw_incomp_lz4.view_of(), .Lz4)?
+    b.add_entry("rand/zstd.bin", raw_incomp_zstd.view_of(), .Zstd)?
+    b.add_entry("empty.bin", raw_empty.view_of(), .Zstd)?
+
+    // Normalized duplicate path must be rejected immediately.
+    let dup_res: Result<(), PakError> = try {
+        b.add_entry("comp/lz4.bin", raw_empty.view_of(), .Store)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(dup_res, .DuplicatePath)
+
+    let bytes = b.build_bytes()?
+    let pak = PakArchive.from_bytes(bytes)?
+    defer {
+        assert close_pak_checked(move pak)
+    }
+
+    assert !pak.is_mmap()
+    assert pak.entry_count() == 6u64
+
+    let report = pak.verify_all()?
+    assert report.all_ok
+    assert report.entry_count == 6u32
+    assert report.toc_crc32 == pak.toc_crc32()
+
+    // Confirm LZ4 & Zstd actually compressed repetitive data.
+    let lz4_idx = match pak.find_entry_index("comp/lz4.bin") {
+        .Some(i) => i,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    let lz4_meta = match pak.entry_view(lz4_idx) {
+        .Some(e) => e,
+        .None => {
+            assert false
+            fail PakError.new(.EntryNotFound, "unreachable")
+        }
+    }
+    assert lz4_meta.codec == .Lz4
+    assert lz4_meta.packed_size < lz4_meta.raw_size
+
+    let zstd_idx = match pak.find_entry_index("comp/zstd.bin") {
+        .Some(i) => i,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    let zstd_meta = match pak.entry_view(zstd_idx) {
+        .Some(e) => e,
+        .None => {
+            assert false
+            fail PakError.new(.EntryNotFound, "unreachable")
+        }
+    }
+    assert zstd_meta.codec == .Zstd
+    assert zstd_meta.packed_size < zstd_meta.raw_size
+
+    // Confirm incompressible and empty entries auto-fell back to Store.
+    for path in ["rand/lz4.bin", "rand/zstd.bin", "empty.bin"] {
+        let idx = match pak.find_entry_index(path) {
+            .Some(i) => i,
+            .None => {
+                assert false
+                0u64
+            }
+        }
+        let meta = match pak.entry_view(idx) {
+            .Some(e) => e,
+            .None => {
+                assert false
+                fail PakError.new(.EntryNotFound, "unreachable")
+            }
+        }
+        assert meta.codec == .Store
+        assert meta.packed_size == meta.raw_size
+    }
+
+    // Zero-copy read_stored_slice works on Store, fails NotStored on LZ4/Zstd.
+    let stored = pak.read_stored_slice("raw/data.bin")?
+    assert slices_equal(stored, raw_store.view_of())
+
+    let not_stored_res: Result<u64, PakError> = try {
+        let s = pak.read_stored_slice("comp/lz4.bin")?
+        Result.Ok(s.len())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(not_stored_res, .NotStored)
+
+    // Verify read_entry_bytes and appending read_entry_into.
+    let got_lz4 = pak.read_entry_bytes("comp/lz4.bin")?
+    assert slices_equal(got_lz4.view_of(), raw_lz4.view_of())
+
+    let prefilled: Vec<u8> = Vec.new()
+    prefilled.push(0xAAu8)
+    prefilled.push(0xBBu8)
+    let appended = pak.read_entry_into("comp/zstd.bin", mut prefilled)?
+    assert appended == raw_zstd.len()
+    assert prefilled.len() == 2u64 + raw_zstd.len()
+    assert prefilled[0u64] == 0xAAu8
+    assert prefilled[1u64] == 0xBBu8
+    assert slices_equal(prefilled.view_of()[2u64..prefilled.len()], raw_zstd.view_of())
+
+    let got_empty = pak.read_entry_bytes("empty.bin")?
+    assert got_empty.len() == 0u64
+
+    let missing_res: Result<u64, PakError> = try {
+        let v = pak.read_entry_bytes("missing/nope.bin")?
+        Result.Ok(v.len())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(missing_res, .EntryNotFound)
+}
+
+test "deterministic archive output regardless of insertion order" {
+    let d1 = make_repetitive_bytes(512u64)
+    let d2 = make_incompressible_bytes(100u64, 42u32)
+    let d3 = make_repetitive_bytes(300u64)
+
+    let b1 = PakBuilder.new()
+    b1.add_entry("alpha/one.bin", d1.view_of(), .Lz4)?
+    b1.add_entry("middle/two.bin", d2.view_of(), .Store)?
+    b1.add_entry("zeta/three.bin", d3.view_of(), .Zstd)?
+
+    let b2 = PakBuilder.new()
+    b2.add_entry("zeta/three.bin", d3.view_of(), .Zstd)?
+    b2.add_entry("alpha\\one.bin", d1.view_of(), .Lz4)?
+    b2.add_entry("middle/./two.bin", d2.view_of(), .Store)?
+
+    let bytes1 = b1.build_bytes()?
+    let bytes2 = b2.build_bytes()?
+    assert slices_equal(bytes1.view_of(), bytes2.view_of())
+}
+
+@tag("native")
+test "rejects truncated header, bad magic, bad version, bad flags, bad TOC CRC, and bad payload CRC" {
+    let short_vec: Vec<u8> = Vec.new()
+    for _ in 0..12u64 {
+        short_vec.push(0u8)
+    }
+    let short_res: Result<(), PakError> = try {
+        let p = PakArchive.from_bytes(short_vec)?
+        p.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(short_res, .Truncated)
+
+    let payload = make_repetitive_bytes(256u64)
+    let b = PakBuilder.new()
+    b.add_entry("a/store.bin", payload.view_of(), .Store)?
+    let good = b.build_bytes()?
+
+    // Bad magic.
+    let bad_magic: Vec<u8> = Vec.with_capacity_u8(good.len())
+    bad_magic.push_bytes(good.view_of())
+    bad_magic[0u64] = bad_magic[0u64] ^ 1u8
+    let magic_res: Result<(), PakError> = try {
+        let p = PakArchive.from_bytes(bad_magic)?
+        p.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(magic_res, .BadMagic)
+
+    // Bad version.
+    let bad_ver: Vec<u8> = Vec.with_capacity_u8(good.len())
+    bad_ver.push_bytes(good.view_of())
+    bad_ver[5u64] = 99u8
+    let ver_res: Result<(), PakError> = try {
+        let p = PakArchive.from_bytes(bad_ver)?
+        p.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(ver_res, .BadVersion)
+
+    // Bad flags.
+    let bad_flags: Vec<u8> = Vec.with_capacity_u8(good.len())
+    bad_flags.push_bytes(good.view_of())
+    bad_flags[6u64] = 1u8
+    let flags_res: Result<(), PakError> = try {
+        let p = PakArchive.from_bytes(bad_flags)?
+        p.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(flags_res, .BadVersion)
+
+    // Bad TOC CRC32 (flip last byte in TOC).
+    let bad_toc: Vec<u8> = Vec.with_capacity_u8(good.len())
+    bad_toc.push_bytes(good.view_of())
+    let last = bad_toc.len() - 1u64
+    bad_toc[last] = bad_toc[last] ^ 0x01u8
+    let toc_res: Result<(), PakError> = try {
+        let p = PakArchive.from_bytes(bad_toc)?
+        p.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(toc_res, .CorruptToc)
+
+    // Truncated file (drop last byte).
+    let trunc: Vec<u8> = Vec.with_capacity_u8(good.len() - 1u64)
+    trunc.push_bytes(good.view_of()[0u64..(good.len() - 1u64)])
+    let trunc_res: Result<(), PakError> = try {
+        let p = PakArchive.from_bytes(trunc)?
+        p.close()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(trunc_res, .Truncated)
+
+    // Bad Store payload CRC32 (flip byte inside payload at offset 32).
+    let bad_payload: Vec<u8> = Vec.with_capacity_u8(good.len())
+    bad_payload.push_bytes(good.view_of())
+    bad_payload[BPAK_HEADER_BYTES] = bad_payload[BPAK_HEADER_BYTES] ^ 0x80u8
+    let p_bad = PakArchive.from_bytes(bad_payload)?
+    defer {
+        assert close_pak_checked(move p_bad)
+    }
+    let read_res: Result<u64, PakError> = try {
+        let v = p_bad.read_entry_bytes("a/store.bin")?
+        Result.Ok(v.len())
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(read_res, .CorruptPayload)
+
+    let verify_res: Result<PakVerifyReport, PakError> = try {
+        Result.Ok(p_bad.verify_all()?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(verify_res, .CorruptPayload)
+}
+
+@tag("native")
+test "PakVfs overlay gives latest mount priority" {
+    let base_a = make_repetitive_bytes(64u64)
+    let base_b = make_incompressible_bytes(48u64, 11u32)
+    let patch_b = make_incompressible_bytes(96u64, 22u32)
+    let patch_c = make_repetitive_bytes(256u64)
+
+    let b_base = PakBuilder.new()
+    b_base.add_entry("a.bin", base_a.view_of(), .Store)?
+    b_base.add_entry("b.bin", base_b.view_of(), .Store)?
+    let base_bytes = b_base.build_bytes()?
+
+    let b_patch = PakBuilder.new()
+    b_patch.add_entry("b.bin", patch_b.view_of(), .Store)?
+    b_patch.add_entry("c.bin", patch_c.view_of(), .Zstd)?
+    let patch_bytes = b_patch.build_bytes()?
+
+    let pak_base = PakArchive.from_bytes(base_bytes)?
+    let vfs = PakVfs.new()
+    defer {
+        assert close_vfs_checked(move vfs)
+    }
+    vfs.mount(move pak_base)
+    let pak_patch = PakArchive.from_bytes(patch_bytes)?
+    vfs.mount(move pak_patch)
+
+    assert vfs.total_entries() == 4u64
+    assert vfs.exists("a.bin")
+    assert vfs.exists("b.bin")
+    assert vfs.exists("c.bin")
+    assert !vfs.exists("missing.bin")
+
+    let out: Vec<u8> = Vec.new()
+    let n_a = vfs.read_into("a.bin", mut out)?
+    assert n_a == base_a.len()
+    assert slices_equal(out.view_of(), base_a.view_of())
+
+    out.clear()
+    let n_b = vfs.read_into("b.bin", mut out)?
+    assert n_b == patch_b.len()
+    assert slices_equal(out.view_of(), patch_b.view_of())
+
+    out.clear()
+    let n_c = vfs.read_into("c.bin", mut out)?
+    assert n_c == patch_c.len()
+    assert slices_equal(out.view_of(), patch_c.view_of())
+
+    out.clear()
+    let miss_res: Result<u64, PakError> = try {
+        Result.Ok(vfs.read_into("missing.bin", mut out)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    expect_err_kind(miss_res, .EntryNotFound)
+}
+
+@tag("native")
+test "MemFs virtual write_file and read back via PakArchive.from_bytes" {
+    provide { std.sys.MemFs() } {
+        let data = make_repetitive_bytes(1024u64)
+        let b = PakBuilder.new()
+        b.add_entry("levels/intro.bin", data.view_of(), .Lz4)?
+        std.sys.Fs.make_dir_all("bundles")?
+        let summary = b.write_file("bundles/game.bpak")?
+        assert summary.entry_count == 1u32
+        assert summary.raw_bytes == 1024u64
+        assert summary.packed_bytes < summary.raw_bytes
+        assert summary.file_bytes > BPAK_HEADER_BYTES
+
+        let disk_bytes = std.sys.Fs.read("bundles/game.bpak")?
+        assert disk_bytes.len() == summary.file_bytes
+        let pak = PakArchive.from_bytes(disk_bytes)?
+        defer {
+            assert close_pak_checked(move pak)
+        }
+        assert pak.toc_crc32() == summary.toc_crc32
+        let got = pak.read_entry_bytes("levels/intro.bin")?
+        assert slices_equal(got.view_of(), data.view_of())
+    }
+}
+
+@tag("native")
+test "TempDir OS write_file and open_mmap zero-copy round-trip" {
+    provide { std.sys.SystemFs } {
+        let dir = std.test.TempDir.new_in("/tmp", "blood_pak_test_")?
+        defer {
+            dir.close_quiet()
+        }
+        let path = dir.join("assets.bpak")?
+        let stored_data = make_incompressible_bytes(512u64, 0xCAFE_BABEu32)
+        let zstd_data = make_repetitive_bytes(2048u64)
+
+        let b = PakBuilder.new()
+        b.add_entry("tex/noise.bin", stored_data.view_of(), .Store)?
+        b.add_entry("mesh/hero.bin", zstd_data.view_of(), .Zstd)?
+        let summary = b.write_file(path)?
+        assert summary.entry_count == 2u32
+
+        let pak = PakArchive.open_mmap(path)?
+        defer {
+            assert close_pak_checked(move pak)
+        }
+        assert pak.is_mmap()
+        assert pak.toc_crc32() == summary.toc_crc32
+
+        let slice = pak.read_stored_slice("tex/noise.bin")?
+        assert slices_equal(slice, stored_data.view_of())
+
+        let got_mesh = pak.read_entry_bytes("mesh/hero.bin")?
+        assert slices_equal(got_mesh.view_of(), zstd_data.view_of())
+
+        let report = pak.verify_all()?
+        assert report.all_ok
+        assert report.entry_count == 2u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_lookup_and_slice_budget(
+    pak: view PakArchive,
+    p0: view str,
+    p1: view str,
+) -> u64 fails { PakError } {
+    let acc = 0u64
+    for _ in 0..32u64 {
+        if pak.find_entry_index(p0) is .Some(i) {
+            acc += i + 1u64
+        }
+        let s0 = pak.read_stored_slice(p0)?
+        let s1 = pak.read_stored_slice(p1)?
+        if s0.len() > 0u64 {
+            acc += s0[0u64].to_u64()
+        }
+        if s1.len() > 0u64 {
+            acc += s1[s1.len() - 1u64].to_u64()
+        }
+    }
+    acc
+}
+
+@tag("native")
+test "zero-allocation @budget proof for warm find_entry_index and zero-copy read_stored_slice" {
+    let b = PakBuilder.new()
+    for i in 0..16u64 {
+        let d = make_incompressible_bytes(64u64, (i + 1u64).to_u32() * 997u32)
+        b.add_entry(make_path_for_index(i), d.view_of(), .Store)?
+    }
+    let pak = PakArchive.from_bytes(b.build_bytes()?)?
+    defer {
+        assert close_pak_checked(move pak)
+    }
+    let score = warm_lookup_and_slice_budget(pak, "assets/item_03.bin", "assets/item_0c.bin")?
+    assert score > 0u64
+}
+
+@tag("native")
+test "property: deterministic pack/unpack round-trip across codecs and insertion orderings" (
+    seed: u64,
+) {
+    verify.property(seed: seed, trials: 1u64, name: "bpak_pack_unpack_determinism") { mut tape =>
+        let res: Result<bool, PakError> = try {
+            Result.Ok(prop_roundtrip_inner(mut tape)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(ok) => ok,
+            .Err(_) => false,
+        }
+    }
+}
+
+@tag("native")
+test "property: single-bit TOC or payload corruption is always rejected" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "bpak_single_bit_corruption_rejected") { mut tape =>
+        let res: Result<bool, PakError> = try {
+            Result.Ok(prop_corrupt_inner(mut tape)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(ok) => ok,
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn prop_vm_builder_and_crc_inner(mut tape: std.Tape) -> bool fails { PakError } {
+    let raw_a = tape.bytes(tape.uint_span(0u64, 128u64))
+    let raw_b = make_repetitive_bytes(tape.uint_span(16u64, 256u64))
+    let crc_a1 = crc32_ieee(raw_a.view_of())
+    let crc_a2 = crc32_ieee(raw_a.view_of())
+    if crc_a1 != crc_a2 {
+        return false
+    }
+
+    let b1 = PakBuilder.new()
+    b1.add_entry("dir\\a.bin", raw_a.view_of(), .Store)?
+    b1.add_entry("dir/./b.bin", raw_b.view_of(), .Lz4)?
+
+    let b2 = PakBuilder.new()
+    b2.add_entry("dir/b.bin", raw_b.view_of(), .Lz4)?
+    b2.add_entry("dir/a.bin", raw_a.view_of(), .Store)?
+
+    let out1 = b1.build_bytes()?
+    let out2 = b2.build_bytes()?
+    if !slices_equal(out1.view_of(), out2.view_of()) {
+        return false
+    }
+    if out1.len() < BPAK_HEADER_BYTES {
+        return false
+    }
+    let v1 = out1.view_of()
+    for i in 0..5u64 {
+        if v1[i] != BPAK_MAGIC[i] {
+            return false
+        }
+    }
+    if v1[5u64] != BPAK_VERSION || read_u32_le(v1, 8u64) != 2u32 {
+        return false
+    }
+    let toc_offset = read_u64_le(v1, 12u64)
+    let toc_size = read_u64_le(v1, 20u64)
+    let toc_crc = read_u32_le(v1, 28u64)
+    if toc_offset < BPAK_HEADER_BYTES || toc_offset + toc_size != out1.len() {
+        return false
+    }
+    if crc32_ieee(v1[toc_offset..(toc_offset + toc_size)]) != toc_crc {
+        return false
+    }
+    let norm = normalize_virtual_path("foo//bar\\./baz.bin")?
+    norm == "foo/bar/baz.bin"
+}
+
+test "property: VM-safe path normalization, CRC32, and builder header determinism" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "bpak_vm_builder_crc_determinism") { mut tape =>
+        let res: Result<bool, PakError> = try {
+            Result.Ok(prop_vm_builder_and_crc_inner(mut tape)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(ok) => ok,
+            .Err(_) => false,
+        }
+    }
+}

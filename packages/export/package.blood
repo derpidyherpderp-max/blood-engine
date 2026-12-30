@@ -1,0 +1,15 @@
+/// Multi-platform `.bpak` exporter (Windows 11 x64 DX12, Linux x64, macOS arm64, WebAssembly/WebGPU) (Milestone 5).
+Package {
+    name: "blood_export"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "blood_pak", caps: [.Fs] }
+        Dep { name: "blood_scene", caps: [.Fs] }
+        Dep { name: "blood_ui_game" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

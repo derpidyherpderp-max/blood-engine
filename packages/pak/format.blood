@@ -1,0 +1,259 @@
+/// Binary format constants, codecs, errors, IEEE 802.3 CRC32, and virtual path normalization for `.bpak` archives.
+namespace blood_pak
+
+/// Magic header bytes identifying a `.bpak` archive (`"BPAK\0"`).
+pub const BPAK_MAGIC: [u8; 5] = [0x42u8, 0x50u8, 0x41u8, 0x4Bu8, 0x00u8]
+
+/// Current `.bpak` binary container format version.
+pub const BPAK_VERSION: u8 = 1u8
+
+/// Fixed size of the `.bpak` archive header in bytes.
+pub const BPAK_HEADER_BYTES: u64 = 32u64
+
+/// Fixed tail metadata size per TOC entry (`offset`, `packed_size`, `raw_size`, `raw_crc32`, `codec`, 3 reserved bytes).
+priv const BPAK_TOC_FIXED_BYTES: u64 = 32u64
+
+/// Upper bound on declared uncompressed entry size to guard against corrupt or hostile headers (512 MiB).
+priv const BPAK_MAX_ENTRY_RAW_BYTES: u64 = 536_870_912u64
+
+/// Reflected IEEE 802.3 CRC32 (polynomial `0xEDB88320`) 4-bit nibble lookup table.
+priv const CRC32_NIBBLE_TABLE: [u32; 16] = [
+    0x0000_0000u32, 0x1DB7_1064u32, 0x3B6E_20C8u32, 0x26D9_30ACu32,
+    0x76DC_4190u32, 0x6B6B_51F4u32, 0x4DB2_6158u32, 0x5005_713Cu32,
+    0xEDB8_8320u32, 0xF00F_9344u32, 0xD6D6_A3E8u32, 0xCB61_B38Cu32,
+    0x9B64_C2B0u32, 0x86D3_D2D4u32, 0xA00A_E278u32, 0xBDBD_F21Cu32,
+]
+
+/// Compression codec used to store an individual `.bpak` entry payload.
+@derive(Copy, Eq, Show)
+pub enum PakCodec {
+    Store,
+    Lz4,
+    Zstd,
+}
+
+/// Encodes a `PakCodec` to its on-disk tag byte.
+pub fn PakCodec.to_u8(c: PakCodec) -> u8 {
+    match c {
+        .Store => 0u8,
+        .Lz4 => 1u8,
+        .Zstd => 2u8,
+    }
+}
+
+/// Decodes an on-disk codec tag byte into `PakCodec`, returning `.None` for unknown tags.
+pub fn PakCodec.from_u8(tag: u8) -> Option<PakCodec> {
+    match tag {
+        0u8 => .Some(.Store),
+        1u8 => .Some(.Lz4),
+        2u8 => .Some(.Zstd),
+        _ => .None,
+    }
+}
+
+/// Returns the lowercase canonical name for a `PakCodec`.
+pub fn PakCodec.codec_name(c: PakCodec) -> str {
+    match c {
+        .Store => "store",
+        .Lz4 => "lz4",
+        .Zstd => "zstd",
+    }
+}
+
+/// Structured error category returned by `.bpak` builders, readers, and VFS operations.
+@derive(Copy, Eq, Show)
+pub enum PakErrorKind {
+    InvalidPath,
+    DuplicatePath,
+    BadMagic,
+    BadVersion,
+    Truncated,
+    CorruptToc,
+    CorruptPayload,
+    EntryNotFound,
+    NotStored,
+    IoFailed,
+    CodecFailed,
+}
+
+/// Typed failure value returned by all fallible `blood_pak` operations.
+@derive(Eq, Show)
+pub struct PakError {
+    pub kind: PakErrorKind,
+    pub msg: str,
+}
+
+/// Constructs a `PakError` with the given kind and human-readable message.
+pub fn PakError.new(kind: PakErrorKind, msg: str) -> PakError {
+    PakError { kind, msg: msg.clone() }
+}
+
+/// Parsed table-of-contents metadata record for one `.bpak` archive entry.
+pub struct PakTocEntry {
+    pub path: str,
+    pub offset: u64,
+    pub packed_size: u64,
+    pub raw_size: u64,
+    pub raw_crc32: u32,
+    pub codec: PakCodec,
+}
+
+/// Summary metrics emitted after writing a `.bpak` archive file.
+@derive(Copy, Eq, Show)
+pub struct PakBuildSummary {
+    pub entry_count: u32,
+    pub raw_bytes: u64,
+    pub packed_bytes: u64,
+    pub file_bytes: u64,
+    pub toc_crc32: u32,
+}
+
+/// Integrity verification summary returned by `PakArchive.verify_all`.
+@derive(Copy, Eq, Show)
+pub struct PakVerifyReport {
+    pub entry_count: u32,
+    pub raw_bytes: u64,
+    pub packed_bytes: u64,
+    pub toc_crc32: u32,
+    pub all_ok: bool,
+}
+
+/// Computes the standard IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`).
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        crc = (crc >> 4u32) ^ CRC32_NIBBLE_TABLE[(crc & 0x0Fu32).to_u64()]
+        crc = (crc >> 4u32) ^ CRC32_NIBBLE_TABLE[(crc & 0x0Fu32).to_u64()]
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Validates and canonicalizes a virtual archive path, converting `\` to `/` and rejecting empty, absolute, NUL, trailing-slash, or `..` traversal paths.
+pub fn normalize_virtual_path(raw: view str) -> str fails { PakError } {
+    let n = raw.len()
+    if n == 0u64 {
+        fail PakError.new(.InvalidPath, "virtual path must not be empty")
+    }
+    let first = raw.byte(0u64)
+    if first == 47u8 || first == 92u8 {
+        fail PakError.new(.InvalidPath, "virtual path must not start with '/' or '\\'")
+    }
+    let last = raw.byte(n - 1u64)
+    if last == 47u8 || last == 92u8 {
+        fail PakError.new(.InvalidPath, "virtual path must not end with '/' or '\\'")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let seg_start = i
+        while i < n {
+            let ch = raw.byte(i)
+            if ch == 0u8 {
+                fail PakError.new(.InvalidPath, "virtual path must not contain NUL bytes")
+            }
+            if ch == 47u8 || ch == 92u8 {
+                break
+            }
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 0u64 {
+            i += 1u64
+            continue
+        }
+        if seg_len == 1u64 && raw.byte(seg_start) == 46u8 {
+            i += 1u64
+            continue
+        }
+        if seg_len == 2u64
+            && raw.byte(seg_start) == 46u8
+            && raw.byte(seg_start + 1u64) == 46u8
+        {
+            fail PakError.new(.InvalidPath, "virtual path must not contain '..' traversal")
+        }
+        if out.len() > 0u64 {
+            out.push_byte(47u8)
+        }
+        let j = seg_start
+        while j < seg_start + seg_len {
+            out.push_byte(raw.byte(j))
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    if out.len() == 0u64 {
+        fail PakError.new(.InvalidPath, "virtual path resolves to empty")
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed => fail PakError.new(.InvalidPath, "virtual path contains invalid UTF-8"),
+    }
+}
+
+priv fn cmp_str_bytes(a: view str, b: view str) -> std.Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let min_len = if al < bl { al } else { bl }
+    let i = 0u64
+    while i < min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn eq_str_bytes(a: view str, b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < b.len() {
+        if a.byte(i) != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    read_u32_le(bytes, off).to_u64() | (read_u32_le(bytes, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn io_error_to_pak(err: std.sys.IoError) -> PakError {
+    let msg = std.text.concat("I/O error on ", err.path)
+    PakError.new(.IoFailed, msg)
+}
+
+priv fn errno_to_pak(err: std.os.Errno) -> PakError {
+    let msg = std.text.concat("OS mmap error: ", err.message())
+    PakError.new(.IoFailed, msg)
+}

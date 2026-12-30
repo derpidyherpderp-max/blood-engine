@@ -1,0 +1,442 @@
+/// Unit tests and 256-seed `verify.property` tests for `blood_export`.
+namespace blood_export
+
+priv fn test_str_bytes(s: view str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(haystack: view str, needle: view str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_safe_html_escaped(s: view str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x3Cu8 || b == 0x3Eu8 || b == 0x22u8 || b == 0x27u8 {
+            return false
+        }
+        if b == 0x26u8 {
+            let is_amp = i + 5u64 <= s.len()
+                && s.byte(i + 1u64) == 0x61u8
+                && s.byte(i + 2u64) == 0x6Du8
+                && s.byte(i + 3u64) == 0x70u8
+                && s.byte(i + 4u64) == 0x3Bu8
+            let is_lt = i + 4u64 <= s.len()
+                && s.byte(i + 1u64) == 0x6Cu8
+                && s.byte(i + 2u64) == 0x74u8
+                && s.byte(i + 3u64) == 0x3Bu8
+            let is_gt = i + 4u64 <= s.len()
+                && s.byte(i + 1u64) == 0x67u8
+                && s.byte(i + 2u64) == 0x74u8
+                && s.byte(i + 3u64) == 0x3Bu8
+            let is_quot = i + 6u64 <= s.len()
+                && s.byte(i + 1u64) == 0x71u8
+                && s.byte(i + 2u64) == 0x75u8
+                && s.byte(i + 3u64) == 0x6Fu8
+                && s.byte(i + 4u64) == 0x74u8
+                && s.byte(i + 5u64) == 0x3Bu8
+            let is_apos = i + 5u64 <= s.len()
+                && s.byte(i + 1u64) == 0x23u8
+                && s.byte(i + 2u64) == 0x33u8
+                && s.byte(i + 3u64) == 0x39u8
+                && s.byte(i + 4u64) == 0x3Bu8
+            if !is_amp && !is_lt && !is_gt && !is_quot && !is_apos {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn target_from_idx(idx: u64) -> ExportTarget {
+    match idx % 4u64 {
+        0u64 => .WindowsX64
+        1u64 => .LinuxX64
+        2u64 => .MacosArm64
+        _ => .Wasm32WebGpu
+    }
+}
+
+priv fn codec_from_idx(idx: u64) -> blood_pak.PakCodec {
+    match idx % 3u64 {
+        0u64 => .Store
+        1u64 => .Lz4
+        _ => .Zstd
+    }
+}
+
+priv fn out_dir_for_target(t: ExportTarget) -> str {
+    match t {
+        .WindowsX64 => "dist/win"
+        .LinuxX64 => "dist/linux"
+        .MacosArm64 => "dist/macos"
+        .Wasm32WebGpu => "dist/webgpu"
+    }
+}
+
+priv fn sample_scene_json() -> str {
+    let scene = blood_scene.SceneDoc.new("ExportDemoScene")
+    blood_scene.encode_scene_json(scene)
+}
+
+priv fn sample_hud_json() -> str {
+    let hud = blood_ui_game.build_open_world_hud()
+    blood_ui_game.encode_bui_json(hud)
+}
+
+priv fn sample_input_json() -> str {
+    let map = blood_ui_game.InputMap.default_open_world()
+    blood_ui_game.encode_input_map_json(map.to_doc())
+}
+
+test "ExportTarget metadata and ABI tag round-trip" {
+    for i in 0u8..4u8 {
+        let t = match ExportTarget.from_u8(i) {
+            .Some(v) => v
+            .None => { assert false; return }
+        }
+        assert t.to_u8() == i
+        assert target_triple(t).len() > 0u64
+        assert target_display_name(t).len() > 0u64
+        assert target_gfx_backend(t).len() > 0u64
+        assert target_binary_name(t).len() > 0u64
+        assert target_slug(t).len() > 0u64
+    }
+    assert ExportTarget.from_u8(4u8) is .None
+    assert target_triple(.WindowsX64) == "x86_64-pc-windows-msvc"
+    assert target_triple(.LinuxX64) == "x86_64-unknown-linux-gnu"
+    assert target_triple(.MacosArm64) == "aarch64-apple-darwin"
+    assert target_triple(.Wasm32WebGpu) == "wasm32-unknown-unknown"
+    assert target_binary_name(.WindowsX64) == "blood-runtime.exe"
+    assert target_binary_name(.Wasm32WebGpu) == "game.wasm"
+}
+
+test "escape_html and shell generators sanitize special characters" {
+    let raw = "<script>&\"'test</script>"
+    let escaped = escape_html(raw)
+    assert escaped == "&lt;script&gt;&amp;&quot;&#39;test&lt;/script&gt;"
+    assert is_safe_html_escaped(escaped)
+
+    let nasty = "Game <Alpha> & \"Beta\" 'Gamma'\nrm -rf /"
+    let html = generate_webgpu_index_html(nasty, "game.bpak")
+    assert str_contains(html, "blood_webgpu.js")
+    assert str_contains(html, escape_html(nasty))
+    assert !str_contains(html, "<Alpha>")
+
+    let js = generate_webgpu_loader_js(nasty, "game.bpak")
+    assert str_contains(js, "navigator.gpu")
+    assert str_contains(js, "BPAK")
+    assert !str_contains(js, "<Alpha>")
+    assert !str_contains(js, "\nrm -rf")
+
+    let plist = generate_macos_info_plist(nasty, "1.2<3>&\"4\"")
+    assert str_contains(plist, "<plist version=\"1.0\">")
+    assert str_contains(plist, escape_html(nasty))
+    assert str_contains(plist, "1.2&lt;3&gt;&amp;&quot;4&quot;")
+    assert !str_contains(plist, "<Alpha>")
+
+    let bat = generate_windows_launcher_bat("Demo & Run <1> %PATH%")
+    assert str_contains(bat, "\r\n")
+    assert str_contains(bat, "blood-runtime.exe --pak game.bpak")
+    assert !str_contains(bat, "%PATH%")
+    assert !str_contains(bat, "<1>")
+
+    let sh = generate_linux_launcher_sh("O'Brien's Game")
+    assert str_contains(sh, "./blood-runtime --pak game.bpak")
+    assert str_contains(sh, "'\\''")
+}
+
+@tag("native")
+test "export_project_bundle exports and verifies all 4 targets under MemFs" {
+    let scene_json = sample_scene_json()
+    let hud_json = sample_hud_json()
+    let input_json = sample_input_json()
+    let shader_src = "float4 main() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }\n"
+    let tex_bytes: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        tex_bytes.push(((i * 17u64) & 255u64).to_u8())
+    }
+    let extras: Vec<ExportAsset> = Vec.with_capacity(2u64)
+    extras.push(ExportAsset { path: "shaders/pbr.hlsl", data: test_str_bytes(shader_src) })
+    extras.push(ExportAsset { path: "textures/albedo.bin", data: tex_bytes })
+
+    provide { std.sys.MemFs() } {
+        for idx in 0u64..4u64 {
+            let target = target_from_idx(idx)
+            let codec = codec_from_idx(idx)
+            let out_dir = out_dir_for_target(target)
+            let cfg = ExportConfig {
+                project_name: "Starlight",
+                version: "0.5.0",
+                out_dir: out_dir.clone(),
+                target: target,
+                codec: codec,
+            }
+            let report = export_project_bundle(cfg, scene_json, hud_json, input_json, extras.view_of())?
+            assert report.target == target
+            assert report.crc_ok
+            assert report.entry_count == 6u32
+            assert report.raw_bytes > 0u64
+            assert report.packed_bytes > 0u64
+            assert report.compression_ratio > 0.0 && report.compression_ratio <= 1.0
+
+            // Unpack and verify `.bpak` contents from MemFs.
+            let pak_disk = std.sys.Fs.read(report.pak_path)?
+            let pak = blood_pak.PakArchive.from_bytes(pak_disk)?
+            let verify_res = try pak.verify_all()
+            let scene_res = try pak.read_entry_bytes("scenes/main.bscene.json")
+            let hud_res = try pak.read_entry_bytes("ui/hud.bui.json")
+            let input_res = try pak.read_entry_bytes("config/input_map.json")
+            let shader_res = try pak.read_entry_bytes("shaders/pbr.hlsl")
+            let meta_res = try pak.read_entry_bytes("meta/export_manifest.json")
+            blood_pak.PakArchive.close(move pak)?
+
+            let vr = verify_res?
+            assert vr.all_ok
+            assert vr.toc_crc32 == report.toc_crc32
+            assert vr.entry_count == report.entry_count
+            assert bytes_eq(scene_res?.view_of(), test_str_bytes(scene_json).view_of())
+            assert bytes_eq(hud_res?.view_of(), test_str_bytes(hud_json).view_of())
+            assert bytes_eq(input_res?.view_of(), test_str_bytes(input_json).view_of())
+            assert bytes_eq(shader_res?.view_of(), test_str_bytes(shader_src).view_of())
+            assert meta_res?.len() > 0u64
+
+            // Parse `blood_export_manifest.json` via `std.json.Cursor`.
+            let manifest_text = std.sys.Fs.read_text(report.manifest_path)?
+            let manifest_bytes: [u8] = manifest_text
+            let cursor = std.json.Cursor.new(manifest_bytes)
+            assert cursor.field("schema_version")?.as_u64()? == EXPORT_SCHEMA_VERSION.to_u64()
+            assert cursor.field("project_name")?.as_str()? == "Starlight"
+            assert cursor.field("version")?.as_str()? == "0.5.0"
+            assert cursor.field("target")?.as_str()? == target_slug(target)
+            assert cursor.field("target_triple")?.as_str()? == target_triple(target)
+            assert cursor.field("gfx_backend")?.as_str()? == target_gfx_backend(target)
+            assert cursor.field("pak_file")?.as_str()? == PAK_FILE_NAME
+            assert cursor.field("entry_count")?.as_u64()? == report.entry_count.to_u64()
+            assert cursor.field("raw_bytes")?.as_u64()? == report.raw_bytes
+            assert cursor.field("packed_bytes")?.as_u64()? == report.packed_bytes
+            assert cursor.field("toc_crc32")?.as_u64()? == report.toc_crc32.to_u64()
+
+            // Verify target-specific launcher/shell files exist.
+            match target {
+                .WindowsX64 => {
+                    assert std.sys.Fs.exists("dist/win/launch_windows.bat")?
+                    let bat = std.sys.Fs.read_text("dist/win/launch_windows.bat")?
+                    assert str_contains(bat, "blood-runtime.exe --pak game.bpak")
+                    assert str_contains(bat, "\r\n")
+                }
+                .LinuxX64 => {
+                    assert std.sys.Fs.exists("dist/linux/run_linux.sh")?
+                    let sh = std.sys.Fs.read_text("dist/linux/run_linux.sh")?
+                    assert str_contains(sh, "./blood-runtime --pak game.bpak")
+                }
+                .MacosArm64 => {
+                    assert std.sys.Fs.exists("dist/macos/Contents/Info.plist")?
+                    assert std.sys.Fs.exists("dist/macos/run_macos.sh")?
+                    let plist = std.sys.Fs.read_text("dist/macos/Contents/Info.plist")?
+                    assert str_contains(plist, "<key>CFBundleName</key>")
+                }
+                .Wasm32WebGpu => {
+                    assert std.sys.Fs.exists("dist/webgpu/index.html")?
+                    assert std.sys.Fs.exists("dist/webgpu/blood_webgpu.js")?
+                    let html = std.sys.Fs.read_text("dist/webgpu/index.html")?
+                    let js = std.sys.Fs.read_text("dist/webgpu/blood_webgpu.js")?
+                    assert str_contains(html, "blood_webgpu.js")
+                    assert str_contains(js, "navigator.gpu")
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "export_project_bundle rejects invalid config and duplicate asset paths" {
+    let empty_extras: Vec<ExportAsset> = Vec.new()
+    provide { std.sys.MemFs() } {
+        let bad_name = ExportConfig {
+            project_name: "",
+            version: "1.0.0",
+            out_dir: "dist/bad",
+            target: .LinuxX64,
+            codec: .Store,
+        }
+        match try export_project_bundle(bad_name, "{}", "{}", "{}", empty_extras.view_of()) {
+            .Err(e) => assert e.kind == .InvalidConfig
+            .Ok(_) => assert false
+        }
+
+        let bad_dir = ExportConfig {
+            project_name: "Demo",
+            version: "1.0.0",
+            out_dir: "",
+            target: .LinuxX64,
+            codec: .Store,
+        }
+        match try export_project_bundle(bad_dir, "{}", "{}", "{}", empty_extras.view_of()) {
+            .Err(e) => assert e.kind == .InvalidConfig
+            .Ok(_) => assert false
+        }
+
+        let dup_extras: Vec<ExportAsset> = Vec.with_capacity(1u64)
+        dup_extras.push(ExportAsset { path: "scenes/main.bscene.json", data: test_str_bytes("{}") })
+        let dup_cfg = ExportConfig {
+            project_name: "Demo",
+            version: "1.0.0",
+            out_dir: "dist/dup",
+            target: .LinuxX64,
+            codec: .Store,
+        }
+        match try export_project_bundle(dup_cfg, "{}", "{}", "{}", dup_extras.view_of()) {
+            .Err(e) => assert e.kind == .PakFailed
+            .Ok(_) => assert false
+        }
+    }
+}
+
+@tag("native")
+test "property: deterministic bpak and manifest output across targets and codecs" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "export_deterministic_bpak_manifest") { mut t =>
+        let target = target_from_idx(t.uint_span(0u64, 3u64))
+        let codec = codec_from_idx(t.uint_span(0u64, 2u64))
+        let payload_len = t.uint_span(16u64, 160u64)
+        let extra_data: Vec<u8> = Vec.with_capacity(payload_len)
+        for _ in 0..payload_len {
+            extra_data.push(t.uint_span(0u64, 255u64).to_u8())
+        }
+        let extras: Vec<ExportAsset> = Vec.with_capacity(1u64)
+        extras.push(ExportAsset { path: "data/blob.bin", data: extra_data })
+
+        let scene = "{\"version\":1,\"seed\":42}"
+        let hud = "{\"version\":1,\"nodes\":[]}"
+        let input = "{\"version\":1,\"bindings\":[]}"
+
+        let ok = true
+        provide { std.sys.MemFs() } {
+            let cfg_a = ExportConfig {
+                project_name: "DetGame",
+                version: "1.0.0",
+                out_dir: "out_a",
+                target: target,
+                codec: codec,
+            }
+            let cfg_b = ExportConfig {
+                project_name: "DetGame",
+                version: "1.0.0",
+                out_dir: "out_b",
+                target: target,
+                codec: codec,
+            }
+            let res_a = try export_project_bundle(cfg_a, scene, hud, input, extras.view_of())
+            let res_b = try export_project_bundle(cfg_b, scene, hud, input, extras.view_of())
+            match (res_a, res_b) {
+                (.Ok(ra), .Ok(rb)) => {
+                    if !ra.crc_ok || !rb.crc_ok
+                        || ra.toc_crc32 != rb.toc_crc32
+                        || ra.raw_bytes != rb.raw_bytes
+                        || ra.packed_bytes != rb.packed_bytes
+                        || ra.entry_count != rb.entry_count
+                    {
+                        ok = false
+                    }
+                    let pak_a = try std.sys.Fs.read(ra.pak_path)
+                    let pak_b = try std.sys.Fs.read(rb.pak_path)
+                    match (pak_a, pak_b) {
+                        (.Ok(pa), .Ok(pb)) => {
+                            if !bytes_eq(pa.view_of(), pb.view_of()) {
+                                ok = false
+                            }
+                        }
+                        _ => ok = false
+                    }
+                    let man_a = try std.sys.Fs.read(ra.manifest_path)
+                    let man_b = try std.sys.Fs.read(rb.manifest_path)
+                    match (man_a, man_b) {
+                        (.Ok(ma), .Ok(mb)) => {
+                            if !bytes_eq(ma.view_of(), mb.view_of()) {
+                                ok = false
+                            }
+                        }
+                        _ => ok = false
+                    }
+                }
+                _ => ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: HTML and Info.plist escaping neutralizes special characters" (seed: u64) {
+    verify.property(seed: seed, trials: 4u64, name: "export_html_plist_escaping") { mut t =>
+        let len = t.uint_span(1u64, 48u64)
+        let raw_buf = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            let pick = t.uint_span(0u64, 9u64)
+            let ch: u8 = match pick {
+                0u64 => 0x3Cu8 // '<'
+                1u64 => 0x3Eu8 // '>'
+                2u64 => 0x26u8 // '&'
+                3u64 => 0x22u8 // '"'
+                4u64 => 0x27u8 // '\''
+                5u64 => 0x5Cu8 // '\\'
+                6u64 => 0x0Au8 // '\n'
+                7u64 => 0x2Fu8 // '/'
+                8u64 => t.uint_span(0x41u64, 0x5Au64).to_u8()
+                _ => t.uint_span(0x61u64, 0x7Au64).to_u8()
+            }
+            raw_buf.push_byte(ch)
+        }
+        let raw = raw_buf.into_str_lossy()
+        let escaped = escape_html(raw)
+        if !is_safe_html_escaped(escaped) {
+            return false
+        }
+        let html = generate_webgpu_index_html(raw, "game.bpak")
+        let plist = generate_macos_info_plist(raw, raw)
+        let js = generate_webgpu_loader_js(raw, "game.bpak")
+
+        if !str_contains(html, escaped) || !str_contains(plist, escaped) {
+            return false
+        }
+        if str_contains(html, "<script>alert") || str_contains(js, "</script") {
+            return false
+        }
+        // Check JS loader contains no raw unescaped newline inside PROJECT_NAME literal.
+        !str_contains(js, "const PROJECT_NAME = \"\"\"") && str_contains(js, "const PROJECT_NAME = \"")
+    }
+}

@@ -1,0 +1,433 @@
+/// Zero-allocation 120-frame CPU, GPU, and `std.perf` memory profiler.
+namespace blood_profiler
+
+priv const SPAN_COUNT_U32: u32 = 8u32
+priv const MAX_U32_U64: u64 = 4294967295u64
+priv const ABI_HISTORY_LEN: u64 = 8u64
+
+/// Sanitizes duration values to finite non-negative microseconds.
+priv fn sanitize_us(us: f32) -> f32 {
+    if std.f32.is_finite(us) && us >= 0.0f32 {
+        us
+    } else {
+        0.0f32
+    }
+}
+
+/// Saturating unsigned counter delta so clock/counter anomalies never wrap.
+priv fn sat_delta_u64(after: u64, before: u64) -> u64 {
+    if after >= before {
+        after - before
+    } else {
+        0u64
+    }
+}
+
+/// Saturating conversion from `u64` to `u32`.
+priv fn sat_u64_to_u32(v: u64) -> u32 {
+    if v > MAX_U32_U64 {
+        4294967295u32
+    } else {
+        v.to_u32()
+    }
+}
+
+/// Saturating `u32` addition for per-span allocation counts.
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let sum = a.to_u64() + b.to_u64()
+    sat_u64_to_u32(sum)
+}
+
+/// Nearest-rank percentile index for a sorted slice of length `n >= 1`.
+priv fn percentile_value(sorted: [f32], n: u64, pct: u64) -> f32 {
+    if n == 0u64 {
+        return 0.0f32
+    }
+    let rank = (pct * n + 99u64) / 100u64
+    let idx = if rank == 0u64 {
+        0u64
+    } else if rank > n {
+        n - 1u64
+    } else {
+        rank - 1u64
+    }
+    sorted[idx]
+}
+
+/// Zero-allocation in-place insertion sort on `buf[0..n]` in ascending order.
+priv fn insertion_sort_prefix(mut buf: Vec<f32>, n: u64) {
+    let i = 1u64
+    while i < n {
+        let key = buf[i]
+        let j = i
+        while j > 0u64 && buf[j - 1u64] > key {
+            buf[j] = buf[j - 1u64]
+            j = j - 1u64
+        }
+        buf[j] = key
+        i = i + 1u64
+    }
+}
+
+/// Pre-allocated 120-frame CPU/GPU/memory profiler with exact P50/P95/P99 latency tracking.
+///
+/// All ring buffers and scratch arrays are allocated once in `FrameProfiler.new()`;
+/// warm calls to `begin_frame`, `begin_span`, `end_span`, `record_gpu_pass_us`, `end_frame`,
+/// and `to_abi_state` perform zero heap allocations.
+pub struct FrameProfiler {
+    priv samples: Vec<FrameSample>,
+    priv head: u64,
+    priv count: u64,
+    priv next_frame_index: u64,
+    priv sort_scratch: Vec<f32>,
+    priv history_ms_out: Vec<f32>,
+    priv span_start_ns: [u64; 8],
+    priv span_start_allocs: [u64; 8],
+    priv cur_span_us: [f32; 8],
+    priv cur_span_allocs: [u32; 8],
+    priv cur_gpu_us: [f32; 8],
+    priv frame_start_ns: u64,
+    priv frame_start_allocs: u64,
+    priv frame_start_bytes: u64,
+    priv frame_start_copies: u64,
+    priv last_cpu_us: f32,
+    priv last_gpu_us: f32,
+    priv last_allocs: u64,
+    priv last_bytes: u64,
+    priv last_copies: u64,
+    priv p50_ms: f32,
+    priv p95_ms: f32,
+    priv p99_ms: f32,
+    priv zero_alloc_violations: u64,
+    priv recording: bool,
+}
+
+/// Allocates and initializes a `FrameProfiler` with pre-filled 120-frame buffers.
+pub fn FrameProfiler.new() -> FrameProfiler {
+    let samples: Vec<FrameSample> = Vec.with_capacity(HISTORY_FRAMES)
+    let sort_scratch: Vec<f32> = Vec.with_capacity(HISTORY_FRAMES)
+    let history_ms_out: Vec<f32> = Vec.with_capacity(HISTORY_FRAMES)
+    for _ in 0u64..HISTORY_FRAMES {
+        samples.push(FrameSample.zero())
+        sort_scratch.push(0.0f32)
+        history_ms_out.push(0.0f32)
+    }
+    FrameProfiler {
+        samples,
+        head: 0u64,
+        count: 0u64,
+        next_frame_index: 0u64,
+        sort_scratch,
+        history_ms_out,
+        span_start_ns: [0u64; 8],
+        span_start_allocs: [0u64; 8],
+        cur_span_us: [0.0f32; 8],
+        cur_span_allocs: [0u32; 8],
+        cur_gpu_us: [0.0f32; 8],
+        frame_start_ns: 0u64,
+        frame_start_allocs: 0u64,
+        frame_start_bytes: 0u64,
+        frame_start_copies: 0u64,
+        last_cpu_us: 0.0f32,
+        last_gpu_us: 0.0f32,
+        last_allocs: 0u64,
+        last_bytes: 0u64,
+        last_copies: 0u64,
+        p50_ms: 0.0f32,
+        p95_ms: 0.0f32,
+        p99_ms: 0.0f32,
+        zero_alloc_violations: 0u64,
+        recording: true,
+    }
+}
+
+priv fn clear_current_spans(mut p: FrameProfiler) {
+    for i in 0u64..SPAN_COUNT {
+        p.span_start_ns[i] = 0u64
+        p.span_start_allocs[i] = 0u64
+        p.cur_span_us[i] = 0.0f32
+        p.cur_span_allocs[i] = 0u32
+        p.cur_gpu_us[i] = 0.0f32
+    }
+}
+
+priv fn commit_sample(
+    mut p: FrameProfiler,
+    cpu_us: f32,
+    gpu_us: f32,
+    allocs: u64,
+    bytes: u64,
+    copies: u64,
+) {
+    let clean_cpu = sanitize_us(cpu_us)
+    let clean_gpu = sanitize_us(gpu_us)
+    let span_us_arr: [f32; 8] = [0.0f32; 8]
+    let span_allocs_arr: [u32; 8] = [0u32; 8]
+    for i in 0u64..SPAN_COUNT {
+        // Fall back to reported GPU pass timing when no CPU span duration was measured for a slot.
+        span_us_arr[i] = if p.cur_span_us[i] > 0.0f32 {
+            p.cur_span_us[i]
+        } else {
+            p.cur_gpu_us[i]
+        }
+        span_allocs_arr[i] = p.cur_span_allocs[i]
+    }
+    let frame_idx = p.next_frame_index
+    p.samples[p.head] = FrameSample {
+        frame_index: frame_idx,
+        total_cpu_us: clean_cpu,
+        total_gpu_us: clean_gpu,
+        heap_allocs: allocs,
+        heap_bytes: bytes,
+        buffer_copies: copies,
+        span_us: span_us_arr,
+        span_allocs: span_allocs_arr,
+    }
+    p.head = (p.head + 1u64) % HISTORY_FRAMES
+    if p.count < HISTORY_FRAMES {
+        p.count = p.count + 1u64
+    }
+    p.next_frame_index = frame_idx + 1u64
+    p.last_cpu_us = clean_cpu
+    p.last_gpu_us = clean_gpu
+    p.last_allocs = allocs
+    p.last_bytes = bytes
+    p.last_copies = copies
+    if allocs > 0u64 {
+        p.zero_alloc_violations = p.zero_alloc_violations + 1u64
+    }
+
+    let oldest = if p.count < HISTORY_FRAMES {
+        0u64
+    } else {
+        p.head
+    }
+    for i in 0u64..p.count {
+        let slot = (oldest + i) % HISTORY_FRAMES
+        let ms = p.samples[slot].total_cpu_us * 0.001f32
+        p.history_ms_out[i] = ms
+        p.sort_scratch[i] = ms
+    }
+    insertion_sort_prefix(mut p.sort_scratch, p.count)
+    let sorted_view = p.sort_scratch.view_of()
+    p.p50_ms = percentile_value(sorted_view, p.count, 50u64)
+    p.p95_ms = percentile_value(sorted_view, p.count, 95u64)
+    p.p99_ms = percentile_value(sorted_view, p.count, 99u64)
+    clear_current_spans(mut p)
+}
+
+/// Begins profiling a frame and snapshots `std.perf` clock, allocation, and buffer-copy baselines.
+pub fn FrameProfiler.begin_frame(mut p: FrameProfiler) {
+    clear_current_spans(mut p)
+    if !p.recording {
+        return
+    }
+    p.frame_start_ns = std.perf.now_ns()
+    p.frame_start_allocs = std.perf.heap_allocs()
+    p.frame_start_bytes = std.perf.heap_bytes()
+    p.frame_start_copies = std.perf.buffer_copies()
+}
+
+/// Starts timing and allocation tracking for `span_id` (`0..8`).
+pub fn FrameProfiler.begin_span(mut p: FrameProfiler, span_id: u32) {
+    if !p.recording || span_id >= SPAN_COUNT_U32 {
+        return
+    }
+    let idx = span_id.to_u64()
+    p.span_start_ns[idx] = std.perf.now_ns()
+    p.span_start_allocs[idx] = std.perf.heap_allocs()
+}
+
+/// Ends timing and allocation tracking for `span_id`, accumulating elapsed time and allocs.
+pub fn FrameProfiler.end_span(mut p: FrameProfiler, span_id: u32) {
+    if !p.recording || span_id >= SPAN_COUNT_U32 {
+        return
+    }
+    let now_ns = std.perf.now_ns()
+    let allocs_now = std.perf.heap_allocs()
+    let idx = span_id.to_u64()
+    let dt_ns = sat_delta_u64(now_ns, p.span_start_ns[idx])
+    let da = sat_delta_u64(allocs_now, p.span_start_allocs[idx])
+    p.cur_span_us[idx] = p.cur_span_us[idx] + dt_ns.to_f32() * 0.001f32
+    p.cur_span_allocs[idx] = sat_add_u32(p.cur_span_allocs[idx], sat_u64_to_u32(da))
+}
+
+/// Records an external GPU pass duration in microseconds for `span_id` (`0..8`).
+pub fn FrameProfiler.record_gpu_pass_us(mut p: FrameProfiler, span_id: u32, us: f32) {
+    if !p.recording || span_id >= SPAN_COUNT_U32 {
+        return
+    }
+    p.cur_gpu_us[span_id.to_u64()] = sanitize_us(us)
+}
+
+/// Records a deterministic synthetic frame for unit tests, percentiles, and replay tooling.
+pub fn FrameProfiler.record_synthetic_frame(
+    mut p: FrameProfiler,
+    cpu_us: f32,
+    gpu_us: f32,
+    allocs: u64,
+    bytes: u64,
+    copies: u64,
+) {
+    if !p.recording {
+        return
+    }
+    commit_sample(mut p, cpu_us, gpu_us, allocs, bytes, copies)
+}
+
+/// Finishes the active frame, updates percentiles and sparkline history, with zero heap allocations.
+pub fn FrameProfiler.end_frame(mut p: FrameProfiler) {
+    if !p.recording {
+        return
+    }
+    // Sample std.perf deltas first so readings strictly bracket begin_frame..end_frame.
+    let now_ns = std.perf.now_ns()
+    let allocs_now = std.perf.heap_allocs()
+    let bytes_now = std.perf.heap_bytes()
+    let copies_now = std.perf.buffer_copies()
+    let dt_ns = sat_delta_u64(now_ns, p.frame_start_ns)
+    let cpu_us = dt_ns.to_f32() * 0.001f32
+    let allocs = sat_delta_u64(allocs_now, p.frame_start_allocs)
+    let bytes = sat_delta_u64(bytes_now, p.frame_start_bytes)
+    let copies = sat_delta_u64(copies_now, p.frame_start_copies)
+    let gpu_us = 0.0f32
+    for i in 0u64..SPAN_COUNT {
+        gpu_us = gpu_us + p.cur_gpu_us[i]
+    }
+    commit_sample(mut p, cpu_us, gpu_us, allocs, bytes, copies)
+}
+
+/// Returns a zero-allocation chronological slice of recorded CPU frame durations in milliseconds.
+pub fn FrameProfiler.history_ms_view(p: FrameProfiler) -> [f32] {
+    p.history_ms_out.view_of()[0u64..p.count]
+}
+
+/// Returns the number of valid frames currently stored in the ring (`0..=HISTORY_FRAMES`).
+pub fn FrameProfiler.sample_count(p: FrameProfiler) -> u64 {
+    p.count
+}
+
+/// Returns the heap allocation count observed in the most recently committed frame.
+pub fn FrameProfiler.last_frame_allocs(p: FrameProfiler) -> u64 {
+    p.last_allocs
+}
+
+/// Returns the heap byte delta observed in the most recently committed frame.
+pub fn FrameProfiler.last_frame_bytes(p: FrameProfiler) -> u64 {
+    p.last_bytes
+}
+
+/// Returns the buffer-copy delta observed in the most recently committed frame.
+pub fn FrameProfiler.last_frame_copies(p: FrameProfiler) -> u64 {
+    p.last_copies
+}
+
+/// Returns the CPU duration in microseconds of the most recently committed frame.
+pub fn FrameProfiler.last_cpu_us(p: FrameProfiler) -> f32 {
+    p.last_cpu_us
+}
+
+/// Returns the GPU duration in microseconds of the most recently committed frame.
+pub fn FrameProfiler.last_gpu_us(p: FrameProfiler) -> f32 {
+    p.last_gpu_us
+}
+
+/// Returns the 50th-percentile CPU frame duration in milliseconds across the ring.
+pub fn FrameProfiler.p50_ms(p: FrameProfiler) -> f32 {
+    p.p50_ms
+}
+
+/// Returns the 95th-percentile CPU frame duration in milliseconds across the ring.
+pub fn FrameProfiler.p95_ms(p: FrameProfiler) -> f32 {
+    p.p95_ms
+}
+
+/// Returns the 99th-percentile CPU frame duration in milliseconds across the ring.
+pub fn FrameProfiler.p99_ms(p: FrameProfiler) -> f32 {
+    p.p99_ms
+}
+
+/// Returns the cumulative count of recorded frames whose `heap_allocs > 0`.
+pub fn FrameProfiler.zero_alloc_violations(p: FrameProfiler) -> u64 {
+    p.zero_alloc_violations
+}
+
+/// Returns whether the profiler is currently capturing frames and spans.
+pub fn FrameProfiler.is_recording(p: FrameProfiler) -> bool {
+    p.recording
+}
+
+/// Enables or pauses frame capture without discarding previously recorded samples.
+pub fn FrameProfiler.set_recording(mut p: FrameProfiler, enabled: bool) {
+    p.recording = enabled
+}
+
+/// Clears all recorded samples, statistics, counters, and sparkline history without reallocating.
+pub fn FrameProfiler.reset(mut p: FrameProfiler) {
+    for i in 0u64..HISTORY_FRAMES {
+        p.samples[i] = FrameSample.zero()
+        p.sort_scratch[i] = 0.0f32
+        p.history_ms_out[i] = 0.0f32
+    }
+    clear_current_spans(mut p)
+    p.head = 0u64
+    p.count = 0u64
+    p.next_frame_index = 0u64
+    p.frame_start_ns = 0u64
+    p.frame_start_allocs = 0u64
+    p.frame_start_bytes = 0u64
+    p.frame_start_copies = 0u64
+    p.last_cpu_us = 0.0f32
+    p.last_gpu_us = 0.0f32
+    p.last_allocs = 0u64
+    p.last_bytes = 0u64
+    p.last_copies = 0u64
+    p.p50_ms = 0.0f32
+    p.p95_ms = 0.0f32
+    p.p99_ms = 0.0f32
+    p.zero_alloc_violations = 0u64
+}
+
+/// Converts the latest profiler snapshot into the `@repr(C)` `blood_abi.ProfilerState` payload.
+pub fn FrameProfiler.to_abi_state(p: FrameProfiler) -> blood_abi.ProfilerState {
+    let span_us: [f32; 8] = [0.0f32; 8]
+    let span_allocs: [u32; 8] = [0u32; 8]
+    let history_ms: [f32; 8] = [0.0f32; 8]
+    let frame_index = 0u64
+    if p.count > 0u64 {
+        let last_slot = (p.head + HISTORY_FRAMES - 1u64) % HISTORY_FRAMES
+        frame_index = p.samples[last_slot].frame_index
+        for i in 0u64..SPAN_COUNT {
+            span_us[i] = p.samples[last_slot].span_us[i]
+            span_allocs[i] = p.samples[last_slot].span_allocs[i]
+        }
+        let start = if p.count > ABI_HISTORY_LEN {
+            p.count - ABI_HISTORY_LEN
+        } else {
+            0u64
+        }
+        let take = p.count - start
+        for i in 0u64..take {
+            history_ms[i] = p.history_ms_out[start + i]
+        }
+    }
+    blood_abi.ProfilerState {
+        frame_index,
+        frame_heap_allocs: p.last_allocs,
+        frame_heap_bytes: p.last_bytes,
+        frame_buffer_copies: p.last_copies,
+        zero_alloc_violations: p.zero_alloc_violations,
+        cpu_frame_us: p.last_cpu_us,
+        gpu_frame_us: p.last_gpu_us,
+        p50_frame_ms: p.p50_ms,
+        p95_frame_ms: p.p95_ms,
+        p99_frame_ms: p.p99_ms,
+        span_us,
+        span_allocs,
+        history_ms,
+        recording: if p.recording { 1u8 } else { 0u8 },
+        act_export_trace: 0u8,
+        act_reset_stats: 0u8,
+        pad0: 0u8,
+    }
+}

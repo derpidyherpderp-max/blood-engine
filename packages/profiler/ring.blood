@@ -1,0 +1,80 @@
+/// Fixed-capacity 120-frame ring constants, span IDs, and `FrameSample` for `blood_profiler`.
+namespace blood_profiler
+
+/// Number of frames retained in the pre-allocated profiler ring buffer.
+pub const HISTORY_FRAMES: u64 = 120u64
+
+/// Number of named CPU/GPU timing spans tracked per frame.
+pub const SPAN_COUNT: u64 = 8u64
+
+/// Physics step span index.
+pub const SPAN_PHYSICS: u32 = 0u32
+
+/// AI / navigation / behavior span index.
+pub const SPAN_AI: u32 = 1u32
+
+/// Particle simulation span index.
+pub const SPAN_PARTICLES: u32 = 2u32
+
+/// Audio mixer / DSP span index.
+pub const SPAN_AUDIO: u32 = 3u32
+
+/// Script / blueprint / plugin execution span index.
+pub const SPAN_SCRIPT: u32 = 4u32
+
+/// Render extraction / culling / ABI sync span index.
+pub const SPAN_EXTRACT: u32 = 5u32
+
+/// GPU PBR / forward+ / deferred main pass span index.
+pub const SPAN_GPU_PBR: u32 = 6u32
+
+/// GPU post-process / bloom / tonemap / UI pass span index.
+pub const SPAN_GPU_POST: u32 = 7u32
+
+/// Returns the human-readable Chrome Trace label for a profiler span index.
+pub fn span_name(id: u32) -> str {
+    match id {
+        0u32 => "physics",
+        1u32 => "ai",
+        2u32 => "particles",
+        3u32 => "audio",
+        4u32 => "script",
+        5u32 => "extract",
+        6u32 => "gpu_pbr",
+        7u32 => "gpu_post",
+        _ => "unknown",
+    }
+}
+
+/// Returns `true` when `id` refers to a GPU pass span (`SPAN_GPU_PBR` or `SPAN_GPU_POST`).
+pub fn is_gpu_span(id: u32) -> bool {
+    id == SPAN_GPU_PBR || id == SPAN_GPU_POST
+}
+
+/// Single frame timing, GPU pass, allocation, and per-span breakdown record.
+///
+/// Intentionally omits `Copy` so passing or indexing samples never triggers large-struct copy advice.
+pub struct FrameSample {
+    pub frame_index: u64,
+    pub total_cpu_us: f32,
+    pub total_gpu_us: f32,
+    pub heap_allocs: u64,
+    pub heap_bytes: u64,
+    pub buffer_copies: u64,
+    pub span_us: [f32; 8],
+    pub span_allocs: [u32; 8],
+}
+
+/// Returns a zero-initialized `FrameSample`.
+pub fn FrameSample.zero() -> FrameSample {
+    FrameSample {
+        frame_index: 0u64,
+        total_cpu_us: 0.0f32,
+        total_gpu_us: 0.0f32,
+        heap_allocs: 0u64,
+        heap_bytes: 0u64,
+        buffer_copies: 0u64,
+        span_us: [0.0f32; 8],
+        span_allocs: [0u32; 8],
+    }
+}

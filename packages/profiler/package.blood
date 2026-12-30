@@ -1,0 +1,13 @@
+/// Pure-Blood zero-allocation 120-frame CPU, GPU, and `std.perf` memory flamegraph profiler with Chrome Trace export (Milestone 5).
+Package {
+    name: "blood_profiler"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "blood_abi" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 18 M4 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 20 M5 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -31,6 +32,8 @@ static_assert(sizeof(AudioMixerState) == 96 && alignof(AudioMixerState) == 4, "A
 static_assert(sizeof(ScriptStudioState) == 64 && alignof(ScriptStudioState) == 4, "ScriptStudioState ABI mismatch");
 static_assert(sizeof(UiQuad2D) == 64 && alignof(UiQuad2D) == 4, "UiQuad2D ABI mismatch");
 static_assert(sizeof(WorldStudioState) == 80 && alignof(WorldStudioState) == 4, "WorldStudioState ABI mismatch");
+static_assert(sizeof(ProfilerState) == 160 && alignof(ProfilerState) == 8, "ProfilerState ABI mismatch");
+static_assert(sizeof(ExportPakState) == 96 && alignof(ExportPakState) == 8, "ExportPakState ABI mismatch");
 
 namespace {
 
@@ -205,6 +208,15 @@ std::vector<DebugLine3D> g_debug_lines;
 std::vector<UiQuad2D> g_ui_quads;
 WorldStudioState g_world_ui = {};
 bool g_has_world_ui = false;
+
+constexpr size_t kMaxFrameHistory = 120u;
+std::vector<float> g_frame_history_ms;
+ProfilerState g_prof_ui = {};
+ExportPakState g_export_ui = {};
+bool g_has_prof_ui = false;
+bool g_has_export_ui = false;
+float g_last_gpu_pbr_us = 0.0f;
+float g_last_gpu_post_us = 0.0f;
 
 float SrgbToLinear(float c) {
     const float x = Clamp01(c);
@@ -397,20 +409,38 @@ float EdgeFunction(float ax, float ay, float bx, float by, float px, float py) {
 }
 
 void ClearBuffers3D(uint32_t shading_mode) {
-    const Vec3 zenith{0.020f, 0.026f, 0.046f};
-    const Vec3 horizon{0.078f, 0.098f, 0.148f};
-    const Vec3 nadir{0.026f, 0.030f, 0.046f};
+    const bool world_sky = (g_has_world_ui && g_world_ui.world_mode != 0u);
+    const Vec3 studio_zenith{0.020f, 0.026f, 0.046f};
+    const Vec3 studio_horizon{0.078f, 0.098f, 0.148f};
+    const Vec3 studio_nadir{0.026f, 0.030f, 0.046f};
+    const Vec3 day_zenith{0.14f, 0.34f, 0.68f};
+    const Vec3 day_azure{0.36f, 0.62f, 0.88f};
+    const Vec3 day_horizon{0.76f, 0.85f, 0.94f};
+    const Vec3 day_nadir{0.18f, 0.24f, 0.28f};
 
     const float inv_h = (g_height > 1) ? (1.0f / static_cast<float>(g_height - 1)) : 1.0f;
     for (int32_t y = 0; y < g_height; ++y) {
         const float v = static_cast<float>(y) * inv_h;
         Vec3 sky{};
-        if (v < 0.62f) {
-            const float t = std::pow(Clamp01(v / 0.62f), 1.35f);
-            sky = Lerp(zenith, horizon, t);
+        if (world_sky) {
+            if (v < 0.32f) {
+                const float t = std::pow(Clamp01(v / 0.32f), 0.85f);
+                sky = Lerp(day_zenith, day_azure, t);
+            } else if (v < 0.58f) {
+                const float t = std::pow(Clamp01((v - 0.32f) / 0.26f), 1.15f);
+                sky = Lerp(day_azure, day_horizon, t);
+            } else {
+                const float t = std::pow(Clamp01((v - 0.58f) / 0.42f), 0.80f);
+                sky = Lerp(day_horizon, day_nadir, t);
+            }
         } else {
-            const float t = std::pow(Clamp01((v - 0.62f) / 0.38f), 0.90f);
-            sky = Lerp(horizon, nadir, t);
+            if (v < 0.62f) {
+                const float t = std::pow(Clamp01(v / 0.62f), 1.35f);
+                sky = Lerp(studio_zenith, studio_horizon, t);
+            } else {
+                const float t = std::pow(Clamp01((v - 0.62f) / 0.38f), 0.90f);
+                sky = Lerp(studio_horizon, studio_nadir, t);
+            }
         }
         const bool is_cluster_h = (shading_mode == 3u) &&
             (((y * static_cast<int32_t>(kClusterY)) % std::max(g_height, 1)) < static_cast<int32_t>(kClusterY));
@@ -1576,7 +1606,7 @@ struct Glyph5x7 {
     uint8_t rows[7];
 };
 
-const std::array<Glyph5x7, 55> kFont = {{
+const std::array<Glyph5x7, 56> kFont = {{
     {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
@@ -1632,6 +1662,7 @@ const std::array<Glyph5x7, 55> kFont = {{
     {']', {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}},
     {'*', {0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00}},
     {'&', {0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D}},
+    {'>', {0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10}},
 }};
 
 const uint8_t* LookupGlyph(char c) {
@@ -1737,7 +1768,7 @@ void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t dr
     else if (shading_mode == 3u) shade_label = "CLUST";
 
     char left_buf[96];
-    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.4 | M4 | %s | %s", path_label, shade_label);
+    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.5 | M5 | %s | %s", path_label, shade_label);
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               214u, 56u, 82u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y, left_buf, scale, 224u, 232u, 245u);
@@ -1803,7 +1834,7 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               56u, 189u, 248u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
-             "BLOOD STUDIO V0.4 | M4 | 2D MODE", scale, 224u, 232u, 245u);
+             "BLOOD STUDIO V0.5 | M5 | 2D MODE", scale, 224u, 232u, 245u);
 
     char right_buf[48];
     std::snprintf(right_buf, sizeof(right_buf), "%llu ALLOC/F",
@@ -2237,6 +2268,405 @@ void DrawM4WorldOverlay(const WorldStudioState& w) {
     }
 }
 
+void DrawM5ProfilerOverlay(const ProfilerState& p, const std::vector<float>& history) {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    const int32_t x1 = g_width - 12;
+    const int32_t x0 = std::max(12, g_width - 396);
+    const int32_t card_w = x1 - x0;
+    const int32_t y0 = top_h + 10;
+    const int32_t y1_limit = g_height - bot_h - 10;
+    const int32_t desired_h = 316;
+    const int32_t y1 = std::min(y0 + desired_h, y1_limit);
+    if (y1 - y0 < 140 || card_w < 240) return;
+
+    // Dark-slate translucent card background + crisp 1px border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.90f);
+    DrawRectBorder(x0, y0, x1, y1, 66u, 88u, 124u, 0.95f);
+
+    // Header band with ZERO-ALLOC / VIOL status badge.
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 25, 22u, 31u, 48u, 0.96f);
+    BlendRect(x0 + 1, y0 + 1, x0 + 5, y0 + 25, 56u, 189u, 248u, 1.0f);
+    DrawText(x0 + 12, y0 + 9, "M5 FLAMEGRAPH PROFILER", 1, 232u, 238u, 250u);
+
+    const bool zero_ok = (p.zero_alloc_violations == 0u);
+    char badge_buf[24];
+    if (zero_ok) {
+        std::snprintf(badge_buf, sizeof(badge_buf), "ZERO-ALLOC OK");
+    } else if (p.zero_alloc_violations <= 999999u) {
+        std::snprintf(badge_buf, sizeof(badge_buf), "VIOL:%llu",
+                      static_cast<unsigned long long>(p.zero_alloc_violations));
+    } else {
+        std::snprintf(badge_buf, sizeof(badge_buf), "VIOL:999K+");
+    }
+    const int32_t badge_w = static_cast<int32_t>(std::strlen(badge_buf)) * 6 + 12;
+    const int32_t badge_x1 = x1 - 8;
+    const int32_t badge_x0 = badge_x1 - badge_w;
+    if (badge_x0 > x0 + 150) {
+        BlendRect(badge_x0, y0 + 6, badge_x1, y0 + 19,
+                  zero_ok ? 18u : 68u, zero_ok ? 60u : 46u, zero_ok ? 44u : 16u, 0.95f);
+        DrawRectBorder(badge_x0, y0 + 6, badge_x1, y0 + 19,
+                       zero_ok ? 64u : 248u, zero_ok ? 214u : 186u, zero_ok ? 146u : 78u, 0.95f);
+        DrawText(badge_x0 + 6, y0 + 9, badge_buf, 1,
+                 zero_ok ? 116u : 255u, zero_ok ? 242u : 210u, zero_ok ? 184u : 112u);
+    }
+    BlendRect(x0 + 1, y0 + 25, x1 - 1, y0 + 26, 54u, 72u, 102u, 0.90f);
+
+    const int32_t lx = x0 + 12;
+    const int32_t rx = x1 - 12;
+    const int32_t inner_w = rx - lx;
+    int32_t cy = y0 + 34;
+    char buf[96];
+
+    auto draw_divider = [&]() {
+        if (cy + 4 < y1) {
+            BlendRect(lx, cy, rx, cy + 1, 46u, 60u, 84u, 0.85f);
+            cy += 8;
+        }
+    };
+
+    // 1. 120-frame vertical sparkline bar chart with cyan 16.67 MS 60 FPS target line.
+    const float cpu_ms = std::isfinite(p.cpu_frame_us) ? std::max(0.0f, p.cpu_frame_us * 0.001f) : 0.0f;
+    const float gpu_ms = std::isfinite(p.gpu_frame_us) ? std::max(0.0f, p.gpu_frame_us * 0.001f) : 0.0f;
+    DrawText(lx, cy, "FRAME HISTORY (120F)", 1, 96u, 214u, 248u);
+    std::snprintf(buf, sizeof(buf), "CPU:%5.2f  GPU:%5.2f MS",
+                  static_cast<double>(cpu_ms), static_cast<double>(gpu_ms));
+    const int32_t cg_w = static_cast<int32_t>(std::strlen(buf)) * 6;
+    if (rx - cg_w > lx + 126) {
+        DrawText(rx - cg_w, cy, buf, 1, 178u, 196u, 222u);
+    }
+    cy += 13;
+
+    const int32_t chart_h = 64;
+    if (cy + chart_h + 10 < y1) {
+        const int32_t chart_x = lx;
+        const int32_t chart_y = cy;
+        const int32_t chart_w = inner_w;
+        BlendRect(chart_x, chart_y, chart_x + chart_w, chart_y + chart_h, 8u, 12u, 20u, 0.92f);
+        DrawRectBorder(chart_x, chart_y, chart_x + chart_w, chart_y + chart_h, 48u, 64u, 90u, 0.92f);
+
+        float fallback_hist[8] = {};
+        const float* samples = nullptr;
+        size_t n_samples = 0u;
+        size_t slot_count = kMaxFrameHistory;
+        if (!history.empty()) {
+            samples = history.data();
+            n_samples = std::min<size_t>(history.size(), kMaxFrameHistory);
+            slot_count = kMaxFrameHistory;
+        } else {
+            for (size_t i = 0u; i < 8u; ++i) {
+                fallback_hist[i] = p.history_ms[i];
+            }
+            samples = fallback_hist;
+            n_samples = 8u;
+            slot_count = 8u;
+        }
+
+        float max_ms = 20.0f;
+        for (size_t i = 0u; i < n_samples; ++i) {
+            if (std::isfinite(samples[i]) && samples[i] > max_ms) {
+                max_ms = samples[i];
+            }
+        }
+
+        const int32_t plot_w = chart_w - 2;
+        const int32_t plot_h = chart_h - 4;
+        const int32_t plot_bot = chart_y + chart_h - 1;
+        const size_t offset = (slot_count > n_samples) ? (slot_count - n_samples) : 0u;
+        for (size_t i = 0u; i < n_samples; ++i) {
+            const float raw_ms = samples[i];
+            const float ms = (std::isfinite(raw_ms) && raw_ms > 0.0f) ? raw_ms : 0.0f;
+            if (ms <= 0.0f) continue;
+
+            const size_t slot = offset + i;
+            int32_t bx0 = chart_x + 1 + static_cast<int32_t>((slot * static_cast<size_t>(plot_w)) / slot_count);
+            int32_t bx1 = chart_x + 1 + static_cast<int32_t>(((slot + 1u) * static_cast<size_t>(plot_w)) / slot_count);
+            if (bx1 <= bx0) bx1 = bx0 + 1;
+            if (bx1 - bx0 >= 3) bx1 -= 1;
+
+            const float frac = std::clamp(ms / max_ms, 0.0f, 1.0f);
+            const int32_t bar_h = std::max(1, static_cast<int32_t>(frac * static_cast<float>(plot_h)));
+
+            uint8_t br = 52u, bg = 211u, bb = 153u;
+            if (ms > 25.0f) {
+                br = 240u; bg = 92u; bb = 98u;
+            } else if (ms > 16.67f) {
+                br = 248u; bg = 186u; bb = 78u;
+            }
+            BlendRect(bx0, plot_bot - bar_h, bx1, plot_bot, br, bg, bb, 0.90f);
+        }
+
+        // Horizontal cyan 16.67 MS 60 FPS target line.
+        const float target_frac = std::clamp(16.67f / max_ms, 0.0f, 1.0f);
+        const int32_t ty = chart_y + chart_h - 2 - static_cast<int32_t>(target_frac * static_cast<float>(plot_h));
+        for (int32_t dx = 1; dx < chart_w - 1; dx += 6) {
+            const int32_t seg_end = std::min(chart_x + chart_w - 1, chart_x + dx + 4);
+            BlendRect(chart_x + dx, ty, seg_end, ty + 1, 56u, 189u, 248u, 0.95f);
+        }
+        const int32_t lbl_y = (ty - 9 >= chart_y + 2) ? (ty - 9) : (ty + 2);
+        const int32_t lbl_x = chart_x + chart_w - 53;
+        BlendRect(lbl_x - 2, lbl_y - 1, chart_x + chart_w - 2, lbl_y + 8, 8u, 12u, 20u, 0.85f);
+        DrawText(lbl_x, lbl_y, "16.67 MS", 1, 96u, 214u, 248u);
+
+        cy += chart_h + 8;
+        draw_divider();
+    }
+
+    // 2. 8 color-coded horizontal Flamegraph span bars.
+    static const char* kSpanNames[8] = { "PHYS", "AI", "FX", "AUD", "SCR", "EXT", "PBR", "POST" };
+    static const uint8_t kSpanCol[8][3] = {
+        {  56u, 189u, 248u }, // PHYS (cyan)
+        {  86u, 224u, 196u }, // AI   (teal)
+        { 248u, 186u,  78u }, // FX   (amber)
+        { 148u, 212u, 134u }, // AUD  (lime)
+        { 196u, 152u, 248u }, // SCR  (violet)
+        { 248u, 146u, 178u }, // EXT  (rose)
+        {  96u, 165u, 250u }, // PBR  (blue)
+        { 251u, 146u,  60u }, // POST (orange)
+    };
+
+    float max_span_us = 1000.0f;
+    for (int i = 0; i < 8; ++i) {
+        if (std::isfinite(p.span_us[i]) && p.span_us[i] > max_span_us) {
+            max_span_us = p.span_us[i];
+        }
+    }
+
+    const int32_t bar_x = lx + 34;
+    const int32_t badge_col_w = 34;
+    const int32_t read_col_w = 56;
+    const int32_t bar_w = std::max(60, rx - bar_x - read_col_w - badge_col_w - 8);
+    const int32_t read_x = bar_x + bar_w + 6;
+    const int32_t ab_x0 = rx - badge_col_w;
+
+    for (int i = 0; i < 8 && cy + 16 < y1; ++i) {
+        const float us = (std::isfinite(p.span_us[i]) && p.span_us[i] >= 0.0f) ? p.span_us[i] : 0.0f;
+        const float frac = std::clamp(us / max_span_us, 0.0f, 1.0f);
+        const int32_t fill_w = (us > 0.0f) ? std::max(2, static_cast<int32_t>(frac * static_cast<float>(bar_w))) : 0;
+
+        DrawText(lx, cy + 3, kSpanNames[i], 1, kSpanCol[i][0], kSpanCol[i][1], kSpanCol[i][2]);
+        BlendRect(bar_x, cy + 1, bar_x + bar_w, cy + 12, 20u, 27u, 40u, 0.94f);
+        DrawRectBorder(bar_x, cy + 1, bar_x + bar_w, cy + 12, 46u, 58u, 80u, 0.85f);
+        if (fill_w > 0) {
+            BlendRect(bar_x + 1, cy + 2, std::min(bar_x + bar_w - 1, bar_x + 1 + fill_w), cy + 11,
+                      kSpanCol[i][0], kSpanCol[i][1], kSpanCol[i][2], 0.92f);
+        }
+
+        if (us >= 100000.0f) {
+            std::snprintf(buf, sizeof(buf), "%5.1fMS", static_cast<double>(us * 0.001f));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%5.0fUS", static_cast<double>(us));
+        }
+        DrawText(read_x, cy + 3, buf, 1, 196u, 208u, 228u);
+
+        const uint32_t allocs = p.span_allocs[i];
+        const bool span_ok = (allocs == 0u);
+        char abuf[16];
+        if (span_ok) {
+            std::snprintf(abuf, sizeof(abuf), "0A");
+        } else if (allocs <= 99u) {
+            std::snprintf(abuf, sizeof(abuf), "%uA", allocs);
+        } else {
+            std::snprintf(abuf, sizeof(abuf), "99+A");
+        }
+        BlendRect(ab_x0, cy + 1, rx, cy + 12,
+                  span_ok ? 18u : 68u, span_ok ? 54u : 46u, span_ok ? 40u : 16u, 0.95f);
+        DrawRectBorder(ab_x0, cy + 1, rx, cy + 12,
+                       span_ok ? 64u : 248u, span_ok ? 214u : 186u, span_ok ? 146u : 78u, 0.92f);
+        const int32_t ab_tw = static_cast<int32_t>(std::strlen(abuf)) * 6;
+        DrawText(ab_x0 + (badge_col_w - ab_tw) / 2, cy + 3, abuf, 1,
+                 span_ok ? 116u : 255u, span_ok ? 242u : 210u, span_ok ? 184u : 112u);
+
+        cy += 17;
+    }
+
+    cy += 3;
+    draw_divider();
+
+    // 3. Footer telemetry: P50 / P95 / P99 MS + ALLOC/F | BYTES/F | COPIES/F.
+    if (cy + 26 < y1) {
+        const float p50 = std::isfinite(p.p50_frame_ms) ? p.p50_frame_ms : 0.0f;
+        const float p95 = std::isfinite(p.p95_frame_ms) ? p.p95_frame_ms : 0.0f;
+        const float p99 = std::isfinite(p.p99_frame_ms) ? p.p99_frame_ms : 0.0f;
+        std::snprintf(buf, sizeof(buf), "P50:%5.2f  P95:%5.2f  P99:%5.2f MS",
+                      static_cast<double>(p50), static_cast<double>(p95), static_cast<double>(p99));
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 14;
+
+        const bool all_zero = (p.frame_heap_allocs == 0u) &&
+                              (p.frame_heap_bytes == 0u) &&
+                              (p.frame_buffer_copies == 0u);
+        std::snprintf(buf, sizeof(buf), "ALLOC/F:%llu | BYTES/F:%llu | COPIES/F:%llu",
+                      static_cast<unsigned long long>(p.frame_heap_allocs),
+                      static_cast<unsigned long long>(p.frame_heap_bytes),
+                      static_cast<unsigned long long>(p.frame_buffer_copies));
+        if (static_cast<int32_t>(std::strlen(buf)) * 6 > inner_w) {
+            std::snprintf(buf, sizeof(buf), "A:%llu | B:%llu | C:%llu",
+                          static_cast<unsigned long long>(p.frame_heap_allocs),
+                          static_cast<unsigned long long>(p.frame_heap_bytes),
+                          static_cast<unsigned long long>(p.frame_buffer_copies));
+        }
+        DrawText(lx, cy, buf, 1,
+                 all_zero ? 64u : 248u,
+                 all_zero ? 214u : 186u,
+                 all_zero ? 146u : 78u);
+    }
+}
+
+void DrawM5ExportPakOverlay(const ExportPakState& e) {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    const int32_t x1 = g_width - 12;
+    const int32_t x0 = std::max(12, g_width - 364);
+    const int32_t card_w = x1 - x0;
+    const int32_t y0 = top_h + 10;
+    const int32_t y1_limit = g_height - bot_h - 10;
+    const int32_t desired_h = 202;
+    const int32_t y1 = std::min(y0 + desired_h, y1_limit);
+    if (y1 - y0 < 120 || card_w < 220) return;
+
+    // Dark-slate translucent card background + crisp 1px border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.90f);
+    DrawRectBorder(x0, y0, x1, y1, 66u, 88u, 124u, 0.95f);
+
+    // Header band with CRC32 badge.
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 25, 22u, 31u, 48u, 0.96f);
+    BlendRect(x0 + 1, y0 + 1, x0 + 5, y0 + 25, 196u, 152u, 248u, 1.0f);
+    DrawText(x0 + 12, y0 + 9, "EXPORT & .BPAK", 1, 232u, 238u, 250u);
+
+    const bool crc_ok = (e.pak_crc_ok != 0u);
+    const char* crc_lbl = crc_ok ? "CRC32:OK" : "CRC32:ERR";
+    const int32_t badge_w = static_cast<int32_t>(std::strlen(crc_lbl)) * 6 + 12;
+    const int32_t badge_x1 = x1 - 8;
+    const int32_t badge_x0 = badge_x1 - badge_w;
+    if (badge_x0 > x0 + 104) {
+        BlendRect(badge_x0, y0 + 6, badge_x1, y0 + 19,
+                  crc_ok ? 18u : 68u, crc_ok ? 60u : 22u, crc_ok ? 44u : 26u, 0.95f);
+        DrawRectBorder(badge_x0, y0 + 6, badge_x1, y0 + 19,
+                       crc_ok ? 64u : 244u, crc_ok ? 214u : 92u, crc_ok ? 146u : 98u, 0.95f);
+        DrawText(badge_x0 + 6, y0 + 9, crc_lbl, 1,
+                 crc_ok ? 116u : 255u, crc_ok ? 242u : 156u, crc_ok ? 184u : 162u);
+    }
+    BlendRect(x0 + 1, y0 + 25, x1 - 1, y0 + 26, 54u, 72u, 102u, 0.90f);
+
+    const int32_t lx = x0 + 12;
+    const int32_t rx = x1 - 12;
+    const int32_t inner_w = rx - lx;
+    int32_t cy = y0 + 34;
+    char buf[128];
+
+    auto draw_divider = [&]() {
+        if (cy + 4 < y1) {
+            BlendRect(lx, cy, rx, cy + 1, 46u, 60u, 84u, 0.85f);
+            cy += 8;
+        }
+    };
+
+    auto codec_name = [](uint8_t mode) -> const char* {
+        switch (mode) {
+            case 0u: return "STORE";
+            case 1u: return "LZ4";
+            case 2u: return "ZSTD";
+            default: return "UNK";
+        }
+    };
+
+    char bundle_name[49];
+    CopyBoundedLabel(bundle_name, sizeof(bundle_name), e.last_bundle_name, sizeof(e.last_bundle_name));
+    if (bundle_name[0] == '\0') {
+        std::snprintf(bundle_name, sizeof(bundle_name), "NONE");
+    }
+    const int32_t max_name_chars = std::max(8, (inner_w / 6) - 7);
+    if (static_cast<int32_t>(std::strlen(bundle_name)) > max_name_chars) {
+        bundle_name[max_name_chars] = '\0';
+    }
+    std::snprintf(buf, sizeof(buf), "BUNDLE:%s", bundle_name);
+    DrawText(lx, cy, buf, 1, 224u, 232u, 245u);
+    cy += 15;
+
+    std::snprintf(buf, sizeof(buf), "CODEC:%-5s  ENTRIES:%-4u  EXP:%u",
+                  codec_name(e.codec_mode), e.pak_entry_count, e.export_count);
+    DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+    cy += 15;
+
+    const double raw_kb = static_cast<double>(e.pak_total_raw_bytes) / 1024.0;
+    const double packed_kb = static_cast<double>(e.pak_total_packed_bytes) / 1024.0;
+    const double ratio_pct = std::isfinite(e.compression_ratio)
+        ? (static_cast<double>(e.compression_ratio) * 100.0)
+        : 100.0;
+    std::snprintf(buf, sizeof(buf), "%.1fKB -> %.1fKB (%.1f%%)", raw_kb, packed_kb, ratio_pct);
+    DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+    cy += 15;
+
+    const float export_ms = std::isfinite(e.last_export_ms) ? e.last_export_ms : 0.0f;
+    std::snprintf(buf, sizeof(buf), "TIME:%.2f MS", static_cast<double>(export_ms));
+    DrawText(lx, cy, buf, 1, 168u, 182u, 206u);
+
+    const bool mmap_on = (e.pak_mmap_active != 0u);
+    const char* mm_lbl = mmap_on ? "MMAP_RO:ZERO-COPY" : "BUFFER:COPY";
+    const int32_t mm_w = static_cast<int32_t>(std::strlen(mm_lbl)) * 6 + 10;
+    const int32_t mm_x0 = rx - mm_w;
+    if (mm_x0 > lx + 86) {
+        BlendRect(mm_x0, cy - 2, rx, cy + 9,
+                  mmap_on ? 16u : 34u, mmap_on ? 54u : 40u, mmap_on ? 68u : 52u, 0.95f);
+        DrawRectBorder(mm_x0, cy - 2, rx, cy + 9,
+                       mmap_on ? 56u : 92u, mmap_on ? 189u : 104u, mmap_on ? 248u : 124u, 0.92f);
+        DrawText(mm_x0 + 5, cy, mm_lbl, 1,
+                 mmap_on ? 124u : 168u, mmap_on ? 228u : 178u, mmap_on ? 255u : 196u);
+    }
+    cy += 15;
+    draw_divider();
+
+    // 4 platform target rows.
+    if (cy + 14 < y1) {
+        DrawText(lx, cy, "EXPORT TARGETS", 1, 196u, 152u, 248u);
+        cy += 14;
+    }
+
+    static const char* kTargetLabels[4] = {
+        "WIN11 X64 DX12",
+        "LINUX X64",
+        "MACOS ARM64",
+        "WASM32 WEBGPU",
+    };
+    const uint8_t ready_flags[4] = {
+        e.win_ir_ready,
+        e.linux_ready,
+        e.mac_ir_ready,
+        e.wasm_ir_ready,
+    };
+
+    for (int i = 0; i < 4 && cy + 16 < y1; ++i) {
+        const bool is_sel = (static_cast<int>(e.target_platform) == i);
+        const bool ready = (ready_flags[i] != 0u);
+        if (is_sel) {
+            BlendRect(lx - 2, cy - 1, rx + 2, cy + 12, 24u, 44u, 66u, 0.85f);
+            DrawText(lx, cy + 2, ">", 1, 56u, 189u, 248u);
+        }
+        DrawText(lx + 10, cy + 2, kTargetLabels[i], 1,
+                 is_sel ? 236u : 192u, is_sel ? 244u : 204u, is_sel ? 255u : 224u);
+
+        const char* st_lbl = ready ? "READY" : "PENDING";
+        const int32_t st_w = static_cast<int32_t>(std::strlen(st_lbl)) * 6 + 10;
+        const int32_t st_x0 = rx - st_w;
+        BlendRect(st_x0, cy, rx, cy + 11,
+                  ready ? 18u : 38u, ready ? 58u : 42u, ready ? 42u : 54u, 0.95f);
+        DrawRectBorder(st_x0, cy, rx, cy + 11,
+                       ready ? 64u : 88u, ready ? 214u : 98u, ready ? 146u : 116u, 0.92f);
+        DrawText(st_x0 + 5, cy + 2, st_lbl, 1,
+                 ready ? 116u : 164u, ready ? 242u : 174u, ready ? 184u : 192u);
+        cy += 17;
+    }
+}
+
 // Deterministic 48 kHz stereo PCM capture ring buffer (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
 std::mutex g_audio_mutex;
@@ -2322,6 +2752,14 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_ui_quads.clear();
     g_world_ui = WorldStudioState{};
     g_has_world_ui = false;
+    g_frame_history_ms.reserve(kMaxFrameHistory);
+    g_frame_history_ms.clear();
+    g_prof_ui = ProfilerState{};
+    g_export_ui = ExportPakState{};
+    g_has_prof_ui = false;
+    g_has_export_ui = false;
+    g_last_gpu_pbr_us = 0.0f;
+    g_last_gpu_post_us = 0.0f;
 
     g_meshes.clear();
     g_textures.clear();
@@ -2475,8 +2913,13 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
 
     // 2D Mode.
     if ((cfg.flags & kPostFlagMode2D) != 0u) {
+        const auto t_pbr0 = std::chrono::steady_clock::now();
         Render2DScene(*cam, cfg, sprites, sprite_count, lights2d, light2d_count);
+        const auto t_pbr1 = std::chrono::steady_clock::now();
         DrawGameUiQuads();
+        const auto t_post1 = std::chrono::steady_clock::now();
+        g_last_gpu_pbr_us = std::chrono::duration<float, std::micro>(t_pbr1 - t_pbr0).count();
+        g_last_gpu_post_us = std::chrono::duration<float, std::micro>(t_post1 - t_pbr1).count();
         const uint32_t disp_sprites = static_cast<uint32_t>(std::min<size_t>(sprite_count, kMaxSprites));
         const uint32_t disp_l2d = static_cast<uint32_t>(std::min<size_t>(light2d_count, kMaxLights2D));
         DrawStudioChrome2D(disp_sprites, disp_l2d, frame_heap_allocs, fps, frame_ms);
@@ -2484,6 +2927,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             DrawM3TelemetryOverlay(audio_copy, script_copy);
         } else if (hud_overlay_mode == 2u && g_has_world_ui) {
             DrawM4WorldOverlay(g_world_ui);
+        } else if (hud_overlay_mode == 3u && g_has_prof_ui) {
+            DrawM5ProfilerOverlay(g_prof_ui, g_frame_history_ms);
+        } else if (hud_overlay_mode == 4u && g_has_export_ui) {
+            DrawM5ExportPakOverlay(g_export_ui);
         }
         return;
     }
@@ -2491,6 +2938,7 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     // 3D Mode (Forward+ or Deferred PBR).
     const bool deferred = (cfg.render_path == 1u);
     const uint32_t shading_mode = (cfg.shading_mode <= 3u) ? cfg.shading_mode : 0u;
+    const auto t_pbr0 = std::chrono::steady_clock::now();
     ClearBuffers3D(shading_mode);
 
     const float fw = static_cast<float>(g_width);
@@ -2605,6 +3053,7 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     if (deferred) {
         ResolveDeferredGBuffer(env, shading_mode);
     }
+    const auto t_pbr1 = std::chrono::steady_clock::now();
 
     if (shading_mode == 0u) {
         if ((cfg.flags & kPostFlagSsao) != 0u) {
@@ -2622,6 +3071,9 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     DrawDebugLines3D(*cam);
     DrawParticles3D(*cam);
     DrawGameUiQuads();
+    const auto t_post1 = std::chrono::steady_clock::now();
+    g_last_gpu_pbr_us = std::chrono::duration<float, std::micro>(t_pbr1 - t_pbr0).count();
+    g_last_gpu_post_us = std::chrono::duration<float, std::micro>(t_post1 - t_pbr1).count();
 
     const uint32_t display_entities = (ui_entity_count > 0u)
         ? ui_entity_count
@@ -2633,6 +3085,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         DrawM3TelemetryOverlay(audio_copy, script_copy);
     } else if (hud_overlay_mode == 2u && g_has_world_ui) {
         DrawM4WorldOverlay(g_world_ui);
+    } else if (hud_overlay_mode == 3u && g_has_prof_ui) {
+        DrawM5ProfilerOverlay(g_prof_ui, g_frame_history_ms);
+    } else if (hud_overlay_mode == 4u && g_has_export_ui) {
+        DrawM5ExportPakOverlay(g_export_ui);
     }
 }
 
@@ -2664,6 +3120,41 @@ void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particl
     } else {
         g_world_ui = WorldStudioState{};
         g_has_world_ui = false;
+    }
+}
+
+void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count,
+                         ProfilerState* prof_ui, ExportPakState* export_ui) {
+    g_frame_history_ms.clear();
+    if (frame_history_ms && history_count > 0u) {
+        const size_t n = std::min<size_t>(history_count, kMaxFrameHistory);
+        for (size_t i = 0u; i < n; ++i) {
+            const float v = frame_history_ms[i];
+            g_frame_history_ms.push_back((std::isfinite(v) && v >= 0.0f) ? v : 0.0f);
+        }
+    }
+
+    if (prof_ui) {
+        prof_ui->act_export_trace = 0u;
+        prof_ui->act_reset_stats = 0u;
+        prof_ui->span_us[6] = g_last_gpu_pbr_us;
+        prof_ui->span_us[7] = g_last_gpu_post_us;
+        prof_ui->gpu_frame_us = g_last_gpu_pbr_us + g_last_gpu_post_us;
+        g_prof_ui = *prof_ui;
+        g_has_prof_ui = true;
+    } else {
+        g_prof_ui = ProfilerState{};
+        g_has_prof_ui = false;
+    }
+
+    if (export_ui) {
+        export_ui->act_run_export = 0u;
+        export_ui->act_verify_pak = 0u;
+        g_export_ui = *export_ui;
+        g_has_export_ui = true;
+    } else {
+        g_export_ui = ExportPakState{};
+        g_has_export_ui = false;
     }
 }
 
@@ -2707,6 +3198,13 @@ void gfx_shutdown(void) {
     std::vector<UiQuad2D>().swap(g_ui_quads);
     g_world_ui = WorldStudioState{};
     g_has_world_ui = false;
+    std::vector<float>().swap(g_frame_history_ms);
+    g_prof_ui = ProfilerState{};
+    g_export_ui = ExportPakState{};
+    g_has_prof_ui = false;
+    g_has_export_ui = false;
+    g_last_gpu_pbr_us = 0.0f;
+    g_last_gpu_post_us = 0.0f;
     g_meshes.clear();
     g_textures.clear();
     g_width = 0;

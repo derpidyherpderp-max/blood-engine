@@ -1,0 +1,291 @@
+/// Escaped HTML5/WebGPU shell, JS loader, macOS Info.plist, and desktop launcher script generators.
+namespace blood_export
+
+/// Escapes `&`, `<`, `>`, `"`, and `'` for safe inclusion in HTML text/attributes and XML Info.plist values.
+pub fn escape_html(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        match b {
+            0x26u8 => out.push_str("&amp;")
+            0x3Cu8 => out.push_str("&lt;")
+            0x3Eu8 => out.push_str("&gt;")
+            0x22u8 => out.push_str("&quot;")
+            0x27u8 => out.push_str("&#39;")
+            _ => out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Escapes characters that could break out of a double-quoted JavaScript string literal or `</script>`.
+priv fn escape_js_string(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        match b {
+            0x5Cu8 => out.push_str("\\\\")
+            0x22u8 => out.push_str("\\\"")
+            0x27u8 => out.push_str("\\'")
+            0x0Au8 => out.push_str("\\n")
+            0x0Du8 => out.push_str("\\r")
+            0x00u8 => out.push_str("\\u0000")
+            0x3Cu8 => out.push_str("\\u003C")
+            0x3Eu8 => out.push_str("\\u003E")
+            0x26u8 => out.push_str("\\u0026")
+            _ => {
+                if b < 0x20u8 {
+                    out.push_str(" ")
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Sanitizes a project name into a conservative reverse-DNS bundle identifier suffix.
+priv fn sanitize_bundle_id(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_lower = b >= 0x61u8 && b <= 0x7Au8
+        let is_upper = b >= 0x41u8 && b <= 0x5Au8
+        let is_digit = b >= 0x30u8 && b <= 0x39u8
+        if is_lower || is_digit {
+            out.push_byte(b)
+        } else if is_upper {
+            out.push_byte(b + 32u8)
+        } else if b == 0x2Du8 || b == 0x2Eu8 {
+            out.push_byte(b)
+        } else if b == 0x20u8 || b == 0x5Fu8 {
+            out.push_byte(0x2Du8)
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.len() == 0u64 {
+        "game"
+    } else {
+        s
+    }
+}
+
+/// Strips batch metacharacters and control bytes so a project name cannot inject Windows `.bat` commands.
+priv fn sanitize_batch_text(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            // Skip control bytes including CR/LF/NUL.
+        } else if b == 0x25u8 || b == 0x26u8 || b == 0x7Cu8 || b == 0x3Cu8
+            || b == 0x3Eu8 || b == 0x5Eu8 || b == 0x22u8 || b == 0x21u8
+        {
+            // Skip cmd.exe metacharacters.
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Single-quotes a string safely for POSIX `/bin/sh` after stripping control bytes.
+priv fn quote_posix_sh(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    out.push_byte(0x27u8)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0x00u8 || b == 0x0Au8 || b == 0x0Du8 {
+            out.push_byte(0x20u8)
+        } else if b == 0x27u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x27u8)
+    out.into_str_lossy()
+}
+
+/// Generates a self-contained dark-canvas HTML5 + WebGPU shell referencing `blood_webgpu.js`.
+pub fn generate_webgpu_index_html(project_name: view str, bundle_name: view str) -> str {
+    let safe_name = escape_html(project_name)
+    let safe_bundle = escape_html(bundle_name)
+    let out = std.bytes.Bytes.with_capacity(1280u64 + safe_name.len() * 2u64 + safe_bundle.len())
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n")
+    out.push_str("  <meta charset=\"utf-8\">\n")
+    out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push_str("  <title>")
+    out.push_str(safe_name)
+    out.push_str(" - Blood Engine WebGPU</title>\n")
+    out.push_str("  <style>\n")
+    out.push_str("    :root { color-scheme: dark; }\n")
+    out.push_str("    html, body { margin: 0; height: 100%; background: #0d1016; color: #e6ebf5; font-family: system-ui, sans-serif; overflow: hidden; }\n")
+    out.push_str("    #shell { display: flex; flex-direction: column; width: 100%; height: 100%; }\n")
+    out.push_str("    header { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; background: #141923; border-bottom: 1px solid #263042; font-size: 13px; }\n")
+    out.push_str("    #blood-canvas { flex: 1; width: 100%; height: 100%; display: block; background: #090c12; }\n")
+    out.push_str("    #blood-status { color: #8ad8ff; font-family: ui-monospace, monospace; font-size: 12px; }\n")
+    out.push_str("  </style>\n</head>\n<body>\n")
+    out.push_str("  <div id=\"shell\">\n")
+    out.push_str("    <header>\n")
+    out.push_str("      <strong>")
+    out.push_str(safe_name)
+    out.push_str("</strong>\n")
+    out.push_str("      <span id=\"blood-status\">Initializing WebGPU...</span>\n")
+    out.push_str("    </header>\n")
+    out.push_str("    <canvas id=\"blood-canvas\" data-bundle=\"")
+    out.push_str(safe_bundle)
+    out.push_str("\" width=\"1280\" height=\"720\"></canvas>\n")
+    out.push_str("  </div>\n")
+    out.push_str("  <script type=\"module\" src=\"blood_webgpu.js\"></script>\n")
+    out.push_str("</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+/// Generates the `blood_webgpu.js` loader module that initializes WebGPU, fetches the `.bpak`,
+/// validates the `BPAK\0` magic and header bounds, and logs ready status.
+pub fn generate_webgpu_loader_js(project_name: view str, bundle_name: view str) -> str {
+    let js_name = escape_js_string(project_name)
+    let js_bundle = escape_js_string(bundle_name)
+    let out = std.bytes.Bytes.with_capacity(1792u64 + js_name.len() + js_bundle.len())
+    out.push_str("// Auto-generated Blood Engine WebGPU shell loader.\n")
+    out.push_str("const PROJECT_NAME = \"")
+    out.push_str(js_name)
+    out.push_str("\";\n")
+    out.push_str("const BUNDLE_NAME = \"")
+    out.push_str(js_bundle)
+    out.push_str("\";\n")
+    out.push_str("const BPAK_MAGIC = [0x42, 0x50, 0x41, 0x4b, 0x00];\n")
+    out.push_str("const BPAK_HEADER_BYTES = 32;\n\n")
+    out.push_str("function setStatus(text) {\n")
+    out.push_str("  const el = document.getElementById(\"blood-status\");\n")
+    out.push_str("  if (el) el.textContent = text;\n")
+    out.push_str("}\n\n")
+    out.push_str("function validateBpak(buffer) {\n")
+    out.push_str("  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < BPAK_HEADER_BYTES) {\n")
+    out.push_str("    throw new Error(\"Truncated .bpak header\");\n")
+    out.push_str("  }\n")
+    out.push_str("  const bytes = new Uint8Array(buffer);\n")
+    out.push_str("  for (let i = 0; i < BPAK_MAGIC.length; i++) {\n")
+    out.push_str("    if (bytes[i] !== BPAK_MAGIC[i]) {\n")
+    out.push_str("      throw new Error(\"Invalid BPAK\\0 magic\");\n")
+    out.push_str("    }\n")
+    out.push_str("  }\n")
+    out.push_str("  const view = new DataView(buffer);\n")
+    out.push_str("  const entryCount = view.getUint32(8, true);\n")
+    out.push_str("  const tocOffset = view.getBigUint64(12, true);\n")
+    out.push_str("  const tocSize = view.getBigUint64(20, true);\n")
+    out.push_str("  const total = BigInt(buffer.byteLength);\n")
+    out.push_str("  if (tocOffset > total || tocSize > total || tocOffset + tocSize > total) {\n")
+    out.push_str("    throw new Error(\"Corrupt .bpak TOC bounds\");\n")
+    out.push_str("  }\n")
+    out.push_str("  return { byteLength: buffer.byteLength, entryCount };\n")
+    out.push_str("}\n\n")
+    out.push_str("async function boot() {\n")
+    out.push_str("  if (!navigator.gpu) {\n")
+    out.push_str("    throw new Error(\"WebGPU is unavailable in this browser\");\n")
+    out.push_str("  }\n")
+    out.push_str("  const adapter = await navigator.gpu.requestAdapter();\n")
+    out.push_str("  if (!adapter) {\n")
+    out.push_str("    throw new Error(\"Failed to acquire WebGPU adapter\");\n")
+    out.push_str("  }\n")
+    out.push_str("  const device = await adapter.requestDevice();\n")
+    out.push_str("  const canvas = document.getElementById(\"blood-canvas\");\n")
+    out.push_str("  const context = canvas.getContext(\"webgpu\");\n")
+    out.push_str("  const format = navigator.gpu.getPreferredCanvasFormat();\n")
+    out.push_str("  context.configure({ device, format, alphaMode: \"opaque\" });\n")
+    out.push_str("  const response = await fetch(BUNDLE_NAME);\n")
+    out.push_str("  if (!response.ok) {\n")
+    out.push_str("    throw new Error(\"Failed to fetch \" + BUNDLE_NAME + \" (\" + response.status + \")\");\n")
+    out.push_str("  }\n")
+    out.push_str("  const meta = validateBpak(await response.arrayBuffer());\n")
+    out.push_str("  const msg = \"Ready: \" + PROJECT_NAME + \" (\" + BUNDLE_NAME + \", \" + meta.byteLength + \" B, \" + meta.entryCount + \" entries)\";\n")
+    out.push_str("  setStatus(msg);\n")
+    out.push_str("  console.info(msg);\n")
+    out.push_str("}\n\n")
+    out.push_str("boot().catch((err) => {\n")
+    out.push_str("  const msg = \"Blood WebGPU error: \" + (err && err.message ? err.message : String(err));\n")
+    out.push_str("  setStatus(msg);\n")
+    out.push_str("  console.error(msg);\n")
+    out.push_str("});\n")
+    out.into_str_lossy()
+}
+
+/// Generates an XML-escaped macOS `Contents/Info.plist` for the standalone bundle.
+pub fn generate_macos_info_plist(project_name: view str, version: view str) -> str {
+    let safe_name = escape_html(project_name)
+    let safe_version = escape_html(version)
+    let bundle_id = sanitize_bundle_id(project_name)
+    let out = std.bytes.Bytes.with_capacity(896u64 + safe_name.len() * 2u64 + safe_version.len() * 2u64 + bundle_id.len())
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+    out.push_str("  <key>CFBundleName</key>\n  <string>")
+    out.push_str(safe_name)
+    out.push_str("</string>\n")
+    out.push_str("  <key>CFBundleDisplayName</key>\n  <string>")
+    out.push_str(safe_name)
+    out.push_str("</string>\n")
+    out.push_str("  <key>CFBundleIdentifier</key>\n  <string>dev.bloodengine.")
+    out.push_str(bundle_id)
+    out.push_str("</string>\n")
+    out.push_str("  <key>CFBundleExecutable</key>\n  <string>blood-runtime</string>\n")
+    out.push_str("  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n")
+    out.push_str("  <key>CFBundleShortVersionString</key>\n  <string>")
+    out.push_str(safe_version)
+    out.push_str("</string>\n")
+    out.push_str("  <key>CFBundleVersion</key>\n  <string>")
+    out.push_str(safe_version)
+    out.push_str("</string>\n")
+    out.push_str("  <key>LSMinimumSystemVersion</key>\n  <string>12.0</string>\n")
+    out.push_str("  <key>NSHighResolutionCapable</key>\n  <true/>\n")
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+    out.into_str_lossy()
+}
+
+/// Generates a CRLF Windows batch launcher running `blood-runtime.exe --pak game.bpak`.
+pub fn generate_windows_launcher_bat(project_name: view str) -> str {
+    let safe_name = sanitize_batch_text(project_name)
+    let out = std.bytes.Bytes.with_capacity(192u64 + safe_name.len())
+    out.push_str("@echo off\r\n")
+    out.push_str("rem Blood Engine standalone launcher\r\n")
+    out.push_str("title ")
+    out.push_str(safe_name)
+    out.push_str("\r\n")
+    out.push_str("cd /d \"%~dp0\"\r\n")
+    out.push_str("blood-runtime.exe --pak game.bpak\r\n")
+    out.into_str_lossy()
+}
+
+/// Generates a POSIX launcher script running `./blood-runtime --pak game.bpak` for Linux x64.
+pub fn generate_linux_launcher_sh(project_name: view str) -> str {
+    let quoted_name = quote_posix_sh(project_name)
+    let out = std.bytes.Bytes.with_capacity(192u64 + quoted_name.len())
+    out.push_str("#!/bin/sh\n")
+    out.push_str("set -eu\n")
+    out.push_str("SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n")
+    out.push_str("cd \"$$SCRIPT_DIR\"\n")
+    out.push_str("echo ")
+    out.push_str(quoted_name)
+    out.push_str("\n")
+    out.push_str("exec ./blood-runtime --pak game.bpak\n")
+    out.into_str_lossy()
+}
+
+/// Generates a POSIX launcher script running `./blood-runtime --pak game.bpak` for macOS arm64.
+pub fn generate_macos_launcher_sh(project_name: view str) -> str {
+    let quoted_name = quote_posix_sh(project_name)
+    let out = std.bytes.Bytes.with_capacity(224u64 + quoted_name.len())
+    out.push_str("#!/bin/sh\n")
+    out.push_str("set -eu\n")
+    out.push_str("# macOS arm64 Metal standalone launcher\n")
+    out.push_str("SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n")
+    out.push_str("cd \"$$SCRIPT_DIR\"\n")
+    out.push_str("echo ")
+    out.push_str(quoted_name)
+    out.push_str("\n")
+    out.push_str("exec ./blood-runtime --pak game.bpak\n")
+    out.into_str_lossy()
+}

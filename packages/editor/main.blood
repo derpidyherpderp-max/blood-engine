@@ -1,4 +1,4 @@
-/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M3 CLI modes.
+/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M5 CLI modes.
 namespace blood_editor
 
 priv struct CliConfig {
@@ -9,9 +9,12 @@ priv struct CliConfig {
     priv render_path: u8,
     priv shading_mode: u8,
     priv hud_overlay: bool,
+    priv profiler_overlay: bool,
+    priv export_overlay: bool,
     priv show_navmesh: bool,
     priv show_game_ui: bool,
     priv world_qa: bool,
+    priv pak_export_qa_dir: Option<str>,
     priv physics_steps: i32,
     priv audio_qa: bool,
     priv plugin_so_path: Option<str>,
@@ -54,6 +57,11 @@ extern service Gfx {
         ui_quads: [blood_abi.UiQuad2D],
         mut world_ui: blood_abi.WorldStudioState,
     ) -> () = "gfx_submit_world_overlays"
+    fn submit_m5_state(
+        frame_history_ms: [f32],
+        mut prof_ui: blood_abi.ProfilerState,
+        mut export_ui: blood_abi.ExportPakState,
+    ) -> () = "gfx_submit_m5_state"
     fn submit_frame(
         cam: blood_abi.CameraFrame,
         post: blood_abi.PostProcessConfig,
@@ -199,8 +207,8 @@ priv fn upload_one_mesh_data(
     true
 }
 
-/// Uploads dynamic M4 world meshes (`MESH_TERRAIN=7`, `MESH_VOXEL_CAVE=8`) and the baked
-/// `256x256` terrain biome splat albedo texture (`TEX_TERRAIN_SPLAT=14`, `clamp_edge=1`).
+/// Uploads dynamic M4/M5 world meshes (`MESH_TERRAIN=7`, `MESH_VOXEL_CAVE=8`) and the baked
+/// terrain biome splat albedo texture (`TEX_TERRAIN_SPLAT=14`, `clamp_edge=1`, `bufs.splat_tex_size`).
 priv fn upload_world_assets(bufs: EditorBuffers, mut mesh_tris: [u32]) -> bool needs { Gfx, std.sys.Stdio } {
     if !upload_one_mesh_data(MESH_TERRAIN, bufs.terrain_mesh, mut mesh_tris) {
         return false
@@ -208,8 +216,8 @@ priv fn upload_world_assets(bufs: EditorBuffers, mut mesh_tris: [u32]) -> bool n
     if !upload_one_mesh_data(MESH_VOXEL_CAVE, bufs.cave_mesh, mut mesh_tris) {
         return false
     }
-    let splat_rgba = blood_world.bake_splat_albedo_rgba(bufs.terrain, WORLD_SPLAT_TEX_SIZE)
-    upload_one_texture(TEX_TERRAIN_SPLAT, WORLD_SPLAT_TEX_SIZE, WORLD_SPLAT_TEX_SIZE, 1u32, splat_rgba.view_of())
+    let splat_rgba = blood_world.bake_splat_albedo_rgba(bufs.terrain, bufs.splat_tex_size)
+    upload_one_texture(TEX_TERRAIN_SPLAT, bufs.splat_tex_size, bufs.splat_tex_size, 1u32, splat_rgba.view_of())
 }
 
 priv fn handle_hotkeys(
@@ -311,6 +319,7 @@ priv fn step_studio_frame(
     interactive: bool,
 ) needs { Gfx, std.sys.Fs } {
     let allocs_before = std.perf.heap_allocs()
+    bufs.profiler.begin_frame()
     let safe_dt = if std.f32.is_finite(raw_dt) && raw_dt > 0.0 && raw_dt <= 0.1 {
         raw_dt
     } else {
@@ -325,9 +334,12 @@ priv fn step_studio_frame(
             update_world_camera(mut bufs, input, safe_dt)
         }
         bufs.elapsed_s = bufs.elapsed_s + safe_dt
-        step_m4_hot_sim(mut bufs, safe_dt, input, vp_w, vp_h)
+        step_m4_hot_sim_profiled(mut bufs, safe_dt, input, vp_w, vp_h)
+        bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
         extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
-        build_open_world_frame(mut bufs, aspect, safe_dt)
+        let world_cam = build_open_world_frame(mut bufs, aspect, safe_dt)
+        bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+        world_cam
     } else {
         if interactive && bufs.mode_2d == 0u8 {
             update_camera(mut scene, input, raw_dt)
@@ -338,7 +350,7 @@ priv fn step_studio_frame(
             let steps = timestep.advance(raw_dt)
             for _ in 0..steps {
                 step_showcase_spin(mut scene, timestep.fixed_dt)
-                step_m3_hot_sim(mut scene, mut bufs, timestep.fixed_dt, true)
+                step_m3_hot_sim_profiled(mut scene, mut bufs, timestep.fixed_dt, true)
                 scene.step_play(timestep.fixed_dt)
             }
         } else {
@@ -346,9 +358,10 @@ priv fn step_studio_frame(
                 bufs.seq_player.step(raw_dt)
                 apply_sequence_to_scene(mut scene, mut bufs)
             }
-            step_m3_hot_sim(mut scene, mut bufs, raw_dt, false)
+            step_m3_hot_sim_profiled(mut scene, mut bufs, raw_dt, false)
         }
 
+        bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
         let orb_bob = if bufs.seq_values.len() > 1u64 { bufs.seq_values[1u64] } else { 0.0 }
         let torch_pulse = if bufs.seq_values.len() > 2u64 { bufs.seq_values[2u64] } else { 1.0 }
         populate_showcase_lights(orb_bob, torch_pulse, mut bufs.lights)
@@ -363,7 +376,7 @@ priv fn step_studio_frame(
         bufs.debug_lines.clear()
         bufs.ui_quads.clear()
 
-        if bufs.mode_2d != 0u8 {
+        let studio_cam = if bufs.mode_2d != 0u8 {
             build_platformer_2d_frame(mut bufs, aspect)
         } else {
             bufs.sprites.clear()
@@ -377,6 +390,8 @@ priv fn step_studio_frame(
                 default_sun_dir(),
             )
         }
+        bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+        studio_cam
     }
 
     let post_cfg = build_active_post_config(bufs)
@@ -394,18 +409,27 @@ priv fn step_studio_frame(
     } else {
         count_scene_triangles(bufs.instances.view_of(), mesh_tris)
     }
+    bufs.profiler.record_gpu_pass_us(blood_profiler.SPAN_GPU_PBR, bufs.last_gpu_pbr_us)
+    bufs.profiler.record_gpu_pass_us(blood_profiler.SPAN_GPU_POST, bufs.last_gpu_post_us)
+    bufs.profiler.end_frame()
     let frame_allocs = std.perf.heap_allocs() - allocs_before
     let ui = sync_scene_to_ui(scene, bufs, draw_calls, tri_count, frame_allocs, fps, frame_ms, gizmo_mode)
     let audio_ui = sync_audio_to_ui(bufs)
     let script_ui = sync_script_to_ui(bufs)
     let world_ui = sync_world_to_ui(bufs)
+    let (prof_ui, export_ui) = sync_m5_to_ui(bufs)
 
-    // Submit M4 world overlays immediately BEFORE submit_frame so they render inside the active frame.
+    // Submit M4 world overlays and M5 profiler/export state immediately BEFORE submit_frame.
     Gfx.submit_world_overlays(
         bufs.particle_instances.view_of(),
         bufs.debug_lines.view_of(),
         bufs.ui_quads.view_of(),
         mut world_ui,
+    )
+    Gfx.submit_m5_state(
+        bufs.profiler.history_ms_view(),
+        mut prof_ui,
+        mut export_ui,
     )
 
     Gfx.submit_frame(
@@ -426,6 +450,7 @@ priv fn step_studio_frame(
     let io_action = apply_ui_to_scene(mut scene, mut bufs, ui, mut gizmo_mode)
     apply_m3_ui(mut bufs, audio_ui, script_ui)
     apply_m4_ui(mut bufs, world_ui)
+    apply_m5_ui(mut bufs, prof_ui, export_ui)
     handle_io_action(io_action, mut scene, mut bufs.logs)
 }
 
@@ -472,10 +497,112 @@ priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
+priv fn close_pak_quiet(move pak: blood_pak.PakArchive) needs { std.sys.Stdio } {
+    try {
+        blood_pak.PakArchive.close(move pak)?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: failed to close .bpak handle: $msg")
+        },
+    }
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_eq_str(bytes: [u8], expected: str) -> bool {
+    if bytes.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn populate_export_preview(
+    mut bufs: EditorBuffers,
+    scene: blood_scene.SceneDoc,
+    out_dir: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let scene_json = blood_scene.encode_scene_json(scene)
+    let hud_bui_json = blood_ui_game.encode_bui_json(blood_ui_game.build_open_world_hud())
+    let input_map_json = blood_ui_game.encode_input_map_json(bufs.input_map.to_doc())
+    let cfg = blood_export.ExportConfig {
+        project_name: "Blood Studio Valley",
+        version: "0.5.0",
+        out_dir: out_dir.clone(),
+        target: .LinuxX64,
+        codec: .Lz4,
+    }
+    let timer = std.time.Timer.start()
+    let report = try {
+        blood_export.export_project_bundle(cfg, scene_json, hud_bui_json, input_map_json, [])?
+    } catch {
+        blood_export.ExportError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: export preview failed: $msg")
+            return false
+        },
+    }
+    let export_ms = timer.elapsed_ns().to_f32() / 1_000_000.0
+    let pak = try {
+        blood_pak.PakArchive.open_mmap(report.pak_path)?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: preview open_mmap failed: $msg")
+            return false
+        },
+    }
+    let was_mmap = pak.is_mmap()
+    let vr = try {
+        pak.verify_all()?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            close_pak_quiet(move pak)
+            std.sys.Stdio.eprintln("blood-editor: preview verify_all failed: $msg")
+            return false
+        },
+    }
+    close_pak_quiet(move pak)
+    if !vr.all_ok {
+        std.sys.Stdio.eprintln("blood-editor: preview .bpak CRC check failed")
+        return false
+    }
+    bufs.export_target_sel = blood_export.ExportTarget.to_u8(.LinuxX64)
+    bufs.export_codec_sel = blood_pak.PakCodec.to_u8(.Lz4)
+    bufs.export_state = blood_abi.ExportPakState {
+        pak_total_raw_bytes: vr.raw_bytes,
+        pak_total_packed_bytes: vr.packed_bytes,
+        pak_entry_count: vr.entry_count,
+        pak_crc_ok: 1u32,
+        pak_mmap_active: if was_mmap { 1u32 } else { 0u32 },
+        export_count: 1u32,
+        last_export_ms: export_ms,
+        compression_ratio: report.compression_ratio,
+        target_platform: bufs.export_target_sel,
+        codec_mode: bufs.export_codec_sel,
+        act_run_export: 0u8,
+        act_verify_pak: 0u8,
+        wasm_ir_ready: 1u8,
+        win_ir_ready: 1u8,
+        mac_ir_ready: 1u8,
+        linux_ready: 1u8,
+        last_bundle_name: pack_bundle_name_48("preview/game.bpak"),
+    }
+    true
+}
+
+priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let width: i32 = 1280i32
     let height: i32 = 720i32
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M4", width, height)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M5", width, height)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -501,13 +628,22 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.hud_overlay {
+    bufs.hud_overlay_mode = if cfg.export_overlay {
+        4u8
+    } else if cfg.profiler_overlay {
+        3u8
+    } else if cfg.hud_overlay {
         if cfg.world_mode != 0u8 { 2u8 } else { 1u8 }
     } else {
         0u8
     }
     apply_sequence_to_scene(mut scene, mut bufs)
     populate_physics_3d(scene, mut bufs)
+    if cfg.export_overlay {
+        if !populate_export_preview(mut bufs, scene, "/tmp/blood_m5_export/preview") {
+            return 1u8
+        }
+    }
 
     // Execute Lua 5.1 once at startup before the zero-alloc warm frame loop.
     let _lua_ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
@@ -634,7 +770,7 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M4", 1280i32, 720i32)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M5", 1280i32, 720i32)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -660,12 +796,19 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
     bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.hud_overlay {
+    bufs.hud_overlay_mode = if cfg.export_overlay {
+        4u8
+    } else if cfg.profiler_overlay {
+        3u8
+    } else if cfg.hud_overlay {
         if cfg.world_mode != 0u8 { 2u8 } else { 1u8 }
     } else {
         0u8
     }
     populate_physics_3d(scene, mut bufs)
+    if cfg.export_overlay {
+        let _ok = populate_export_preview(mut bufs, scene, "/tmp/blood_m5_export/preview")
+    }
     let _lua_ok = bufs.lua_mgr.load_or_reload(SHOWCASE_LUA_NAME, SHOWCASE_LUA_SOURCE)
     let _lua_ran = bufs.lua_mgr.run_tick(bufs.orb_entity_id, SHOWCASE_ORB_BASE_Y, 0.0, mut bufs.lua_cmds)
 
@@ -1090,6 +1233,248 @@ priv fn run_world_qa() -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
+priv fn close_pak_bool(move pak: blood_pak.PakArchive) -> bool {
+    try {
+        blood_pak.PakArchive.close(move pak)?
+        true
+    } catch {
+        blood_pak.PakError { kind: _, msg: _ } => false,
+    }
+}
+
+priv fn verify_m5_smoke(mut bufs: EditorBuffers) -> bool {
+    // 1. blood_pak Store / Lz4 / Zstd in-memory round-trip and CRC verification.
+    let builder = blood_pak.PakBuilder.new()
+    let store_data = str_to_bytes("store_payload_ok")
+    let comp_data = str_to_bytes("blood_engine_m5_compressible_payload_blood_engine_m5_compressible_payload_0123456789")
+    let build_ok = try {
+        builder.add_entry("a/store.txt", store_data.view_of(), .Store)?
+        builder.add_entry("b/lz4.txt", comp_data.view_of(), .Lz4)?
+        builder.add_entry("c/zstd.txt", comp_data.view_of(), .Zstd)?
+        true
+    } catch {
+        blood_pak.PakError { kind: _, msg: _ } => false,
+    }
+    if !build_ok {
+        return false
+    }
+    let pak_bytes = try {
+        builder.build_bytes()?
+    } catch {
+        blood_pak.PakError { kind: _, msg: _ } => return false,
+    }
+    let pak = try {
+        blood_pak.PakArchive.from_bytes(pak_bytes)?
+    } catch {
+        blood_pak.PakError { kind: _, msg: _ } => return false,
+    }
+    let vr_ok = try {
+        let vr = pak.verify_all()?
+        let s_rt = pak.read_entry_bytes("a/store.txt")?
+        let l_rt = pak.read_entry_bytes("b/lz4.txt")?
+        let z_rt = pak.read_entry_bytes("c/zstd.txt")?
+        vr.all_ok
+            && vr.entry_count == 3u32
+            && bytes_eq_str(s_rt.view_of(), "store_payload_ok")
+            && bytes_eq_str(l_rt.view_of(), "blood_engine_m5_compressible_payload_blood_engine_m5_compressible_payload_0123456789")
+            && bytes_eq_str(z_rt.view_of(), "blood_engine_m5_compressible_payload_blood_engine_m5_compressible_payload_0123456789")
+    } catch {
+        blood_pak.PakError { kind: _, msg: _ } => false,
+    }
+    if !close_pak_bool(move pak) || !vr_ok {
+        return false
+    }
+
+    // 2. blood_export target metadata & WebGPU HTML escaping.
+    let roundtrip_ok = match blood_export.ExportTarget.from_u8(blood_export.ExportTarget.to_u8(.Wasm32WebGpu)) {
+        .Some(t) => t == .Wasm32WebGpu,
+        .None => false,
+    }
+    let html = blood_export.generate_webgpu_index_html("A&B", "game.bpak")
+    if !roundtrip_ok || !html.contains("A&amp;B") {
+        return false
+    }
+
+    // 3. blood_profiler warm instrumented zero-allocation frame proof + Chrome Trace JSON export.
+    let prev_world = bufs.world_mode
+    let prev_nav = bufs.show_navmesh
+    let prev_ui = bufs.show_game_ui
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 1u8
+    bufs.show_game_ui = 1u8
+    let inp = default_input()
+
+    // Warm once before resetting profiler and checking a strictly zero-alloc instrumented frame.
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    let _warm_cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+    bufs.profiler.reset()
+    bufs.profiler.begin_frame()
+    step_m4_hot_sim_profiled(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+    let _cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+    bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+    bufs.profiler.end_frame()
+    let (_pui, _eui) = sync_m5_to_ui(bufs)
+
+    let zero_ok = bufs.profiler.last_frame_allocs() == 0u64 && bufs.profiler.zero_alloc_violations() == 0u64
+    let trace_json = blood_profiler.export_chrome_trace_json(bufs.profiler)
+    let ev_count = blood_profiler.count_trace_events(trace_json)
+
+    bufs.world_mode = prev_world
+    bufs.show_navmesh = prev_nav
+    bufs.show_game_ui = prev_ui
+    zero_ok && ev_count > 0u32
+}
+
+priv fn export_target_checked(
+    out_dir: str,
+    target: blood_export.ExportTarget,
+    codec: blood_pak.PakCodec,
+    scene_json: str,
+    hud_bui_json: str,
+    input_map_json: str,
+) -> Option<blood_export.ExportReport> needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = blood_export.ExportConfig {
+        project_name: "Blood Studio Valley",
+        version: "0.5.0",
+        out_dir: out_dir.clone(),
+        target,
+        codec,
+    }
+    try {
+        .Some(blood_export.export_project_bundle(cfg, scene_json, hud_bui_json, input_map_json, [])?)
+    } catch {
+        blood_export.ExportError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: pak-export-qa failed for '$out_dir': $msg")
+            .None
+        },
+    }
+}
+
+priv fn run_pak_export_qa(out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let scene = create_showcase_scene()
+    let bufs = EditorBuffers.new()
+    let scene_json = blood_scene.encode_scene_json(scene)
+    let hud_bui_json = blood_ui_game.encode_bui_json(blood_ui_game.build_open_world_hud())
+    let input_map_json = blood_ui_game.encode_input_map_json(bufs.input_map.to_doc())
+
+    let win_dir = "$out_dir/win11"
+    let linux_dir = "$out_dir/linux"
+    let mac_dir = "$out_dir/macos"
+    let wasm_dir = "$out_dir/wasm32"
+
+    if export_target_checked(win_dir, .WindowsX64, .Lz4, scene_json, hud_bui_json, input_map_json).is_none() {
+        return 1u8
+    }
+    let linux_report = match export_target_checked(linux_dir, .LinuxX64, .Zstd, scene_json, hud_bui_json, input_map_json) {
+        .Some(r) => r,
+        .None => return 1u8,
+    }
+    if export_target_checked(mac_dir, .MacosArm64, .Lz4, scene_json, hud_bui_json, input_map_json).is_none() {
+        return 1u8
+    }
+    if export_target_checked(wasm_dir, .Wasm32WebGpu, .Zstd, scene_json, hud_bui_json, input_map_json).is_none() {
+        return 1u8
+    }
+
+    let pak = try {
+        blood_pak.PakArchive.open_mmap(linux_report.pak_path)?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            std.sys.Stdio.eprintln("blood-editor: open_mmap failed for linux/game.bpak: $msg")
+            return 1u8
+        },
+    }
+    if !pak.is_mmap() {
+        close_pak_quiet(move pak)
+        std.sys.Stdio.eprintln("blood-editor: expected real OS mmap for linux/game.bpak")
+        return 1u8
+    }
+    let vr = try {
+        pak.verify_all()?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            close_pak_quiet(move pak)
+            std.sys.Stdio.eprintln("blood-editor: verify_all failed for linux/game.bpak: $msg")
+            return 1u8
+        },
+    }
+    if !vr.all_ok {
+        close_pak_quiet(move pak)
+        std.sys.Stdio.eprintln("blood-editor: linux/game.bpak CRC check failed")
+        return 1u8
+    }
+    let scene_bytes = try {
+        pak.read_entry_bytes("scenes/main.bscene.json")?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            close_pak_quiet(move pak)
+            std.sys.Stdio.eprintln("blood-editor: failed to read scenes/main.bscene.json: $msg")
+            return 1u8
+        },
+    }
+    let hud_bytes = try {
+        pak.read_entry_bytes("ui/hud.bui.json")?
+    } catch {
+        blood_pak.PakError { kind: _, msg } => {
+            close_pak_quiet(move pak)
+            std.sys.Stdio.eprintln("blood-editor: failed to read ui/hud.bui.json: $msg")
+            return 1u8
+        },
+    }
+    close_pak_quiet(move pak)
+
+    if !bytes_eq_str(scene_bytes.view_of(), scene_json) || !bytes_eq_str(hud_bytes.view_of(), hud_bui_json) {
+        std.sys.Stdio.eprintln("blood-editor: linux/game.bpak scene or HUD round-trip byte mismatch")
+        return 1u8
+    }
+
+    // Run 1 warm-up frame plus 30 profiled frames asserting strictly zero heap-allocation violations.
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 1u8
+    bufs.show_game_ui = 1u8
+    let inp = default_input()
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    let _warm_cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+    bufs.profiler.reset()
+    bufs.profiler.set_recording(true)
+    for _ in 0u64..30u64 {
+        bufs.profiler.begin_frame()
+        step_m4_hot_sim_profiled(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+        bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+        let _cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+        bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+        bufs.profiler.end_frame()
+    }
+    let violations = bufs.profiler.zero_alloc_violations()
+    if violations != 0u64 {
+        std.sys.Stdio.eprintln("blood-editor: pak-export-qa detected $violations zero-alloc violations")
+        return 1u8
+    }
+
+    let trace_json = blood_profiler.export_chrome_trace_json(bufs.profiler)
+    let trace_events = blood_profiler.count_trace_events(trace_json)
+    if trace_events == 0u32 {
+        std.sys.Stdio.eprintln("blood-editor: exported Chrome Trace JSON contains 0 events")
+        return 1u8
+    }
+    let trace_path = "$out_dir/trace.json"
+    let trace_bytes = str_to_bytes(trace_json)
+    try {
+        std.sys.Fs.write_atomic(trace_path, trace_bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("blood-editor: failed to write trace '$trace_path' ($kind on $path)")
+            return 1u8
+        },
+    }
+
+    let entries = vr.entry_count
+    let ratio = linux_report.compression_ratio
+    write_stdout_line("PAK_EXPORT_QA_OK entries=$entries ratio=$ratio crc_ok=1 mmap=1 trace_events=$trace_events zero_alloc_violations=0")
+    0u8
+}
+
 priv fn run_smoke_test() -> bool {
     let scene = create_showcase_scene()
     if scene.world.alive_count() != 7u64 {
@@ -1153,6 +1538,7 @@ priv fn run_smoke_test() -> bool {
         && verify_audio_smoke(mut bufs)
         && verify_script_smoke(mut bufs)
         && verify_m4_smoke(mut bufs)
+        && verify_m5_smoke(mut bufs)
 }
 
 priv fn run_audio_qa() -> u8 needs { Audio, std.sys.Stdio } {
@@ -1410,9 +1796,12 @@ priv fn cli_error(move msg: str) -> CliConfig {
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
         hud_overlay: false,
+        profiler_overlay: false,
+        export_overlay: false,
         show_navmesh: false,
         show_game_ui: false,
         world_qa: false,
+        pak_export_qa_dir: .None,
         physics_steps: 0i32,
         audio_qa: false,
         plugin_so_path: .None,
@@ -1433,9 +1822,12 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         render_path: RENDER_PATH_FORWARD_PLUS,
         shading_mode: SHADING_LIT,
         hud_overlay: false,
+        profiler_overlay: false,
+        export_overlay: false,
         show_navmesh: false,
         show_game_ui: false,
         world_qa: false,
+        pak_export_qa_dir: .None,
         physics_steps: 0i32,
         audio_qa: false,
         plugin_so_path: .None,
@@ -1496,12 +1888,22 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
             cfg.physics_steps = parsed.to_i32()
         } else if arg == "--hud-overlay" {
             cfg.hud_overlay = true
+        } else if arg == "--profiler-overlay" {
+            cfg.profiler_overlay = true
+        } else if arg == "--export-overlay" {
+            cfg.export_overlay = true
         } else if arg == "--navmesh" {
             cfg.show_navmesh = true
         } else if arg == "--game-ui" {
             cfg.show_game_ui = true
         } else if arg == "--world-qa" {
             cfg.world_qa = true
+        } else if arg == "--pak-export-qa" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_error("missing output directory after --pak-export-qa")
+            }
+            cfg.pak_export_qa_dir = .Some(args[i].clone())
         } else if arg == "--audio-qa" {
             cfg.audio_qa = true
         } else if arg == "--plugin-test" {
@@ -1582,7 +1984,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {
@@ -1595,6 +1997,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     }
     if cfg.world_qa {
         return run_world_qa()
+    }
+    if cfg.pak_export_qa_dir is .Some(out_dir) {
+        return run_pak_export_qa(out_dir)
     }
     if cfg.audio_qa {
         return provide { Audio } {

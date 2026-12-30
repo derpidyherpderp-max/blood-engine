@@ -1,0 +1,346 @@
+/// Memory-mapped and in-memory `.bpak` reader with CRC32-verified TOC/payload checks and zero-copy `Store` slicing.
+namespace blood_pak
+
+priv struct ParsedToc {
+    priv entries: Vec<PakTocEntry>,
+    priv toc_crc32: u32,
+}
+
+/// Linear handle to an open `.bpak` archive backed by a read-only `mmap` or owned byte buffer.
+pub linear struct PakArchive {
+    priv map: std.ReadMap,
+    priv entries: Vec<PakTocEntry>,
+    priv toc_crc32: u32,
+    priv is_mmap: bool,
+}
+
+priv fn parse_archive_toc(raw: [u8]) -> ParsedToc fails { PakError } {
+    let file_len = raw.len()
+    if file_len < BPAK_HEADER_BYTES {
+        fail PakError.new(.Truncated, ".bpak header truncated")
+    }
+    for i in 0..5u64 {
+        if raw[i] != BPAK_MAGIC[i] {
+            fail PakError.new(.BadMagic, "invalid .bpak magic bytes")
+        }
+    }
+    let version = raw[5u64]
+    if version != BPAK_VERSION {
+        fail PakError.new(.BadVersion, "unsupported .bpak version")
+    }
+    let flags = read_u16_le(raw, 6u64)
+    if flags != 0u16 {
+        fail PakError.new(.BadVersion, "unsupported .bpak header flags")
+    }
+
+    let entry_count = read_u32_le(raw, 8u64).to_u64()
+    let toc_offset = read_u64_le(raw, 12u64)
+    let toc_size = read_u64_le(raw, 20u64)
+    let expected_toc_crc = read_u32_le(raw, 28u64)
+
+    if toc_offset < BPAK_HEADER_BYTES || toc_offset > file_len || toc_size > file_len - toc_offset {
+        fail PakError.new(.Truncated, ".bpak TOC range out of bounds")
+    }
+    let toc_end = toc_offset + toc_size
+    let actual_toc_crc = crc32_ieee(raw[toc_offset..toc_end])
+    if actual_toc_crc != expected_toc_crc {
+        fail PakError.new(.CorruptToc, ".bpak TOC CRC32 mismatch")
+    }
+
+    // Each TOC entry requires at least 4 (path len) + 1 (path byte) + 32 (fixed tail) = 37 bytes.
+    if entry_count > toc_size / (BPAK_TOC_FIXED_BYTES + 5u64) {
+        fail PakError.new(.CorruptToc, ".bpak entry count exceeds TOC capacity")
+    }
+
+    let entries: Vec<PakTocEntry> = Vec.with_capacity(entry_count)
+    let pos = toc_offset
+    for _ in 0..entry_count {
+        if pos > toc_end || toc_end - pos < 4u64 {
+            fail PakError.new(.CorruptToc, ".bpak TOC entry length truncated")
+        }
+        let path_len = read_u32_le(raw, pos).to_u64()
+        pos += 4u64
+        if path_len == 0u64 || toc_end - pos < path_len {
+            fail PakError.new(.CorruptToc, ".bpak TOC path truncated or empty")
+        }
+        let path_bytes = raw[pos..(pos + path_len)]
+        pos += path_len
+        if toc_end - pos < BPAK_TOC_FIXED_BYTES {
+            fail PakError.new(.CorruptToc, ".bpak TOC metadata truncated")
+        }
+
+        let path_str = try {
+            std.text.from_utf8_slice(path_bytes)?
+        } catch {
+            std.Malformed => fail PakError.new(.CorruptToc, ".bpak TOC path is invalid UTF-8"),
+        }
+        let norm_path = normalize_virtual_path(path_str)?
+        if !eq_str_bytes(norm_path, path_bytes) {
+            fail PakError.new(.CorruptToc, ".bpak TOC path is not canonical")
+        }
+        if entries.len() > 0u64 {
+            let prev = entries[entries.len() - 1u64].path
+            if cmp_str_bytes(prev, norm_path) != .Less {
+                fail PakError.new(.CorruptToc, ".bpak TOC entries are not strictly sorted")
+            }
+        }
+
+        let offset = read_u64_le(raw, pos)
+        let packed_size = read_u64_le(raw, pos + 8u64)
+        let raw_size = read_u64_le(raw, pos + 16u64)
+        let raw_crc32 = read_u32_le(raw, pos + 24u64)
+        let codec_tag = raw[pos + 28u64]
+        let r0 = raw[pos + 29u64]
+        let r1 = raw[pos + 30u64]
+        let r2 = raw[pos + 31u64]
+        pos += BPAK_TOC_FIXED_BYTES
+
+        if r0 != 0u8 || r1 != 0u8 || r2 != 0u8 {
+            fail PakError.new(.CorruptToc, ".bpak TOC reserved bytes are non-zero")
+        }
+        let codec = match PakCodec.from_u8(codec_tag) {
+            .Some(c) => c,
+            .None => fail PakError.new(.CorruptToc, ".bpak TOC contains unknown codec tag"),
+        }
+        if raw_size > BPAK_MAX_ENTRY_RAW_BYTES {
+            fail PakError.new(.CorruptToc, ".bpak entry uncompressed size exceeds limit")
+        }
+        if offset < BPAK_HEADER_BYTES || offset > toc_offset || packed_size > toc_offset - offset {
+            fail PakError.new(.CorruptToc, ".bpak entry payload range out of bounds")
+        }
+        if codec == .Store && packed_size != raw_size {
+            fail PakError.new(.CorruptToc, ".bpak Store entry has mismatched packed/raw size")
+        }
+
+        entries.push(PakTocEntry {
+            path: move norm_path,
+            offset,
+            packed_size,
+            raw_size,
+            raw_crc32,
+            codec,
+        })
+    }
+
+    if pos != toc_end {
+        fail PakError.new(.CorruptToc, ".bpak TOC contains trailing garbage bytes")
+    }
+    ParsedToc { entries: move entries, toc_crc32: actual_toc_crc }
+}
+
+priv fn open_from_read_map(move map: std.ReadMap, is_mmap: bool) -> PakArchive fails { PakError } {
+    let parsed = try {
+        parse_archive_toc(map.view_of())?
+    } catch {
+        e => {
+            let close_err: Option<std.os.Errno> = try {
+                map.close()?
+                .None
+            } catch {
+                ce => .Some(ce),
+            }
+            match close_err {
+                .Some(ce) => {
+                    let msg = std.text.concat(e.msg, " (map close failed: ")
+                    let msg2 = std.text.concat(msg, ce.message())
+                    let msg3 = std.text.concat(msg2, ")")
+                    fail PakError.new(e.kind, msg3)
+                }
+                .None => fail e,
+            }
+        }
+    }
+    PakArchive {
+        map: move map,
+        entries: move parsed.entries,
+        toc_crc32: parsed.toc_crc32,
+        is_mmap,
+    }
+}
+
+/// Opens a `.bpak` archive via read-only `mmap`, validating header, TOC bounds, sort order, and TOC CRC32.
+pub fn PakArchive.open_mmap(path: str) -> PakArchive needs { std.sys.Fs } fails { PakError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let map = try {
+        std.sys.Fs.mmap_ro_os(os_path)?
+    } catch {
+        e => fail io_error_to_pak(e),
+    }
+    open_from_read_map(move map, true)?
+}
+
+/// Opens a `.bpak` archive from an owned byte vector, validating header, TOC bounds, sort order, and TOC CRC32.
+pub fn PakArchive.from_bytes(bytes: Vec<u8>) -> PakArchive fails { PakError } {
+    let map = std.ReadMap.from_vec(bytes)
+    open_from_read_map(move map, false)?
+}
+
+/// Closes and consumes the archive, releasing its underlying `ReadMap`.
+pub fn PakArchive.close(move pak: PakArchive) fails { PakError } {
+    let PakArchive { map, entries: _entries, toc_crc32: _toc_crc32, is_mmap: _is_mmap } = pak
+    try {
+        map.close()?
+    } catch {
+        e => fail errno_to_pak(e),
+    }
+}
+
+/// Returns `true` when the archive is backed by an OS read-only `mmap`.
+pub fn PakArchive.is_mmap(pak: PakArchive) -> bool {
+    pak.is_mmap
+}
+
+/// Returns the number of entries indexed in the archive TOC.
+pub fn PakArchive.entry_count(pak: PakArchive) -> u64 {
+    pak.entries.len()
+}
+
+/// Returns the verified IEEE 802.3 CRC32 of the archive TOC.
+pub fn PakArchive.toc_crc32(pak: PakArchive) -> u32 {
+    pak.toc_crc32
+}
+
+/// Borrows metadata for the TOC entry at `idx`, or returns `.None` if out of bounds.
+pub fn PakArchive.entry_view(pak: view PakArchive, idx: u64) -> Option<view PakTocEntry> from { pak } {
+    pak.entries.get_view(idx)
+}
+
+/// Performs a zero-allocation binary search for a canonical normalized virtual `path`.
+pub fn PakArchive.find_entry_index(pak: PakArchive, path: view str) -> Option<u64> {
+    let lo = 0u64
+    let hi = pak.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match cmp_str_bytes(pak.entries[mid].path, path) {
+            .Less => {
+                lo = mid + 1u64
+            }
+            .Greater => {
+                hi = mid
+            }
+            .Equal => {
+                return .Some(mid)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns a zero-copy byte slice directly into the archive mapping for a `Store` entry.
+pub fn PakArchive.read_stored_slice(
+    pak: view PakArchive,
+    path: view str,
+) -> [u8] from { pak } fails { PakError } {
+    let idx = match pak.find_entry_index(path) {
+        .Some(i) => i,
+        .None => fail PakError.new(.EntryNotFound, "entry not found in .bpak archive"),
+    }
+    let entry = pak.entries[idx]
+    if entry.codec != .Store {
+        fail PakError.new(.NotStored, "entry is compressed; use read_entry_into")
+    }
+    pak.map.view_of()[entry.offset..(entry.offset + entry.packed_size)]
+}
+
+priv fn decode_entry_index_into(
+    pak: PakArchive,
+    idx: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { PakError } {
+    let entry = pak.entries[idx]
+    let packed = pak.map.view_of()[entry.offset..(entry.offset + entry.packed_size)]
+    let start_len = out.len()
+    match entry.codec {
+        .Store => {
+            out.reserve_u8(packed.len())
+            out.push_bytes(packed)
+        }
+        .Lz4 => {
+            try {
+                let _written = lz4.decompress_frame_into(packed, entry.raw_size, mut out)?
+            } catch {
+                _e => {
+                    out.truncate(start_len)
+                    fail PakError.new(.CodecFailed, "LZ4 frame decompression failed")
+                }
+            }
+        }
+        .Zstd => {
+            try {
+                let _written = std.compress.zstd.decompress_into(packed, entry.raw_size, mut out)?
+            } catch {
+                _e => {
+                    out.truncate(start_len)
+                    fail PakError.new(.CodecFailed, "Zstd frame decompression failed")
+                }
+            }
+        }
+    }
+    let written = out.len() - start_len
+    if written != entry.raw_size {
+        out.truncate(start_len)
+        fail PakError.new(.CorruptPayload, "entry decompressed length mismatch")
+    }
+    let actual_crc = crc32_ieee(out.view_of()[start_len..out.len()])
+    if actual_crc != entry.raw_crc32 {
+        out.truncate(start_len)
+        fail PakError.new(.CorruptPayload, "entry payload CRC32 mismatch")
+    }
+    written
+}
+
+/// Decompresses `path` into `out` (appending), verifying exact `raw_size` and `raw_crc32`.
+pub fn PakArchive.read_entry_into(
+    pak: PakArchive,
+    path: view str,
+    mut out: Vec<u8>,
+) -> u64 fails { PakError } {
+    let idx = match pak.find_entry_index(path) {
+        .Some(i) => i,
+        .None => fail PakError.new(.EntryNotFound, "entry not found in .bpak archive"),
+    }
+    decode_entry_index_into(pak, idx, mut out)?
+}
+
+/// Decompresses and CRC32-verifies `path`, returning an owned `Vec<u8>`.
+pub fn PakArchive.read_entry_bytes(pak: PakArchive, path: view str) -> Vec<u8> fails { PakError } {
+    let idx = match pak.find_entry_index(path) {
+        .Some(i) => i,
+        .None => fail PakError.new(.EntryNotFound, "entry not found in .bpak archive"),
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(pak.entries[idx].raw_size)
+    let _n = decode_entry_index_into(pak, idx, mut out)?
+    out
+}
+
+/// Decompresses and CRC32-verifies every entry in the archive, returning aggregate report metrics.
+pub fn PakArchive.verify_all(pak: PakArchive) -> PakVerifyReport fails { PakError } {
+    let scratch: Vec<u8> = Vec.new()
+    let raw_total = 0u64
+    let packed_total = 0u64
+    let count = pak.entries.len()
+    for i in 0..count {
+        let entry = pak.entries[i]
+        if entry.codec == .Store {
+            let slice = pak.map.view_of()[entry.offset..(entry.offset + entry.packed_size)]
+            if slice.len() != entry.raw_size {
+                fail PakError.new(.CorruptPayload, "stored entry length mismatch")
+            }
+            if crc32_ieee(slice) != entry.raw_crc32 {
+                fail PakError.new(.CorruptPayload, "stored entry CRC32 mismatch")
+            }
+        } else {
+            scratch.clear()
+            let _n = decode_entry_index_into(pak, i, mut scratch)?
+        }
+        raw_total += entry.raw_size
+        packed_total += entry.packed_size
+    }
+    PakVerifyReport {
+        entry_count: count.to_u32(),
+        raw_bytes: raw_total,
+        packed_bytes: packed_total,
+        toc_crc32: pak.toc_crc32,
+        all_ok: true,
+    }
+}

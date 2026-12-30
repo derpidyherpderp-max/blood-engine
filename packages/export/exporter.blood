@@ -1,0 +1,239 @@
+/// Multi-platform `.bpak` bundle exporter with CRC32 verification and launcher generation.
+namespace blood_export
+
+priv fn str_to_bytes(s: view str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    buf.push_str(s)
+    buf.into_vec()
+}
+
+priv fn clone_byte_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn has_nul_byte(s: view str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_path(dir: view str, name: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != 0x2Fu8 {
+        out.push_byte(0x2Fu8)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { ExportError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ExportError.new(.IoFailed, "failed to create output directory")
+    }
+}
+
+priv fn write_file_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ExportError } {
+    let owned = clone_byte_slice(bytes)
+    try {
+        std.sys.Fs.write(path, owned)?
+    } catch {
+        std.sys.IoError { .. } => fail ExportError.new(.IoFailed, "failed to write bundle file")
+    }
+}
+
+priv fn write_file_text(path: str, text: view str) needs { std.sys.Fs } fails { ExportError } {
+    let owned = str_to_bytes(text)
+    try {
+        std.sys.Fs.write(path, owned)?
+    } catch {
+        std.sys.IoError { .. } => fail ExportError.new(.IoFailed, "failed to write launcher or manifest file")
+    }
+}
+
+priv fn add_pak_entry(
+    mut builder: blood_pak.PakBuilder,
+    path: str,
+    data: [u8],
+    codec: blood_pak.PakCodec,
+) fails { ExportError } {
+    try {
+        builder.add_entry(path, data, codec)?
+    } catch {
+        e => fail ExportError.new(.PakFailed, e.msg)
+    }
+}
+
+priv fn verify_pak_bytes(bytes: [u8]) -> blood_pak.PakVerifyReport fails { ExportError } {
+    let pak = match try blood_pak.PakArchive.from_bytes(clone_byte_slice(bytes)) {
+        .Ok(p) => p
+        .Err(e) => fail ExportError.new(.PakFailed, e.msg)
+    }
+    let verify_res = try pak.verify_all()
+    let close_res = try blood_pak.PakArchive.close(move pak)
+    match close_res {
+        .Ok(()) => ()
+        .Err(e) => fail ExportError.new(.PakFailed, e.msg)
+    }
+    let report = match verify_res {
+        .Ok(r) => r
+        .Err(e) => fail ExportError.new(.VerifyFailed, e.msg)
+    }
+    if !report.all_ok {
+        fail ExportError.new(.VerifyFailed, "bpak payload or TOC CRC32 verification failed")
+    }
+    report
+}
+
+/// Packages scene, HUD, input map, manifest stub, and `extra_assets` into `game.bpak`,
+/// verifies every entry CRC32 via `blood_pak.PakArchive`, and writes the target bundle to `cfg.out_dir`.
+pub fn export_project_bundle(
+    cfg: ExportConfig,
+    scene_json: str,
+    hud_bui_json: str,
+    input_map_json: str,
+    extra_assets: [ExportAsset],
+) -> ExportReport needs { std.sys.Fs } fails { ExportError } {
+    if cfg.project_name.len() == 0u64 || has_nul_byte(cfg.project_name) {
+        fail ExportError.new(.InvalidConfig, "project_name must be non-empty and free of NUL bytes")
+    }
+    if cfg.out_dir.len() == 0u64 || has_nul_byte(cfg.out_dir) {
+        fail ExportError.new(.InvalidConfig, "out_dir must be non-empty and free of NUL bytes")
+    }
+    if has_nul_byte(cfg.version) {
+        fail ExportError.new(.InvalidConfig, "version must not contain NUL bytes")
+    }
+
+    let scene_bytes = str_to_bytes(scene_json)
+    let hud_bytes = str_to_bytes(hud_bui_json)
+    let input_bytes = str_to_bytes(input_map_json)
+
+    let content_raw = scene_bytes.len() + hud_bytes.len() + input_bytes.len()
+    for i in 0..extra_assets.len() {
+        content_raw = content_raw + extra_assets[i].data.len()
+    }
+    let expected_entries = (4u64 + extra_assets.len()).to_u32()
+
+    let slug = target_slug(cfg.target)
+    let triple = target_triple(cfg.target)
+    let backend = target_gfx_backend(cfg.target)
+
+    let inner_manifest = ExportManifest {
+        schema_version: EXPORT_SCHEMA_VERSION,
+        project_name: cfg.project_name.clone(),
+        version: cfg.version.clone(),
+        target: slug.clone(),
+        target_triple: triple.clone(),
+        gfx_backend: backend.clone(),
+        pak_file: PAK_FILE_NAME.clone(),
+        entry_count: expected_entries,
+        raw_bytes: content_raw,
+        packed_bytes: 0u64,
+        toc_crc32: 0u32,
+    }
+    let inner_manifest_bytes = str_to_bytes(std.json.encode(inner_manifest))
+
+    let builder = blood_pak.PakBuilder.new()
+    add_pak_entry(mut builder, "scenes/main.bscene.json", scene_bytes.view_of(), cfg.codec)?
+    add_pak_entry(mut builder, "ui/hud.bui.json", hud_bytes.view_of(), cfg.codec)?
+    add_pak_entry(mut builder, "config/input_map.json", input_bytes.view_of(), cfg.codec)?
+    add_pak_entry(mut builder, "meta/export_manifest.json", inner_manifest_bytes.view_of(), cfg.codec)?
+    for i in 0..extra_assets.len() {
+        add_pak_entry(mut builder, extra_assets[i].path.clone(), extra_assets[i].data.view_of(), cfg.codec)?
+    }
+
+    let pak_bytes = match try builder.build_bytes() {
+        .Ok(b) => b
+        .Err(e) => fail ExportError.new(.PakFailed, e.msg)
+    }
+
+    let verify = verify_pak_bytes(pak_bytes.view_of())?
+    if verify.entry_count != expected_entries {
+        fail ExportError.new(.VerifyFailed, "verified bpak entry count mismatch")
+    }
+
+    let manifest = ExportManifest {
+        schema_version: EXPORT_SCHEMA_VERSION,
+        project_name: cfg.project_name.clone(),
+        version: cfg.version.clone(),
+        target: slug,
+        target_triple: triple,
+        gfx_backend: backend,
+        pak_file: PAK_FILE_NAME.clone(),
+        entry_count: verify.entry_count,
+        raw_bytes: verify.raw_bytes,
+        packed_bytes: verify.packed_bytes,
+        toc_crc32: verify.toc_crc32,
+    }
+    let manifest_json = std.json.encode(manifest)
+
+    ensure_dir(cfg.out_dir)?
+
+    let pak_path = join_path(cfg.out_dir, PAK_FILE_NAME)
+    let manifest_path = join_path(cfg.out_dir, MANIFEST_FILE_NAME)
+    write_file_bytes(pak_path, pak_bytes.view_of())?
+    write_file_text(manifest_path, manifest_json)?
+
+    let bundle_files: Vec<str> = Vec.with_capacity(4u64)
+    bundle_files.push(pak_path.clone())
+    bundle_files.push(manifest_path.clone())
+
+    match cfg.target {
+        .WindowsX64 => {
+            let bat_path = join_path(cfg.out_dir, "launch_windows.bat")
+            write_file_text(bat_path, generate_windows_launcher_bat(cfg.project_name))?
+            bundle_files.push(bat_path)
+        }
+        .LinuxX64 => {
+            let sh_path = join_path(cfg.out_dir, "run_linux.sh")
+            write_file_text(sh_path, generate_linux_launcher_sh(cfg.project_name))?
+            bundle_files.push(sh_path)
+        }
+        .MacosArm64 => {
+            let contents_dir = join_path(cfg.out_dir, "Contents")
+            ensure_dir(contents_dir)?
+            let plist_path = join_path(contents_dir, "Info.plist")
+            write_file_text(plist_path, generate_macos_info_plist(cfg.project_name, cfg.version))?
+            let sh_path = join_path(cfg.out_dir, "run_macos.sh")
+            write_file_text(sh_path, generate_macos_launcher_sh(cfg.project_name))?
+            bundle_files.push(plist_path)
+            bundle_files.push(sh_path)
+        }
+        .Wasm32WebGpu => {
+            let html_path = join_path(cfg.out_dir, "index.html")
+            write_file_text(html_path, generate_webgpu_index_html(cfg.project_name, PAK_FILE_NAME))?
+            let js_path = join_path(cfg.out_dir, "blood_webgpu.js")
+            write_file_text(js_path, generate_webgpu_loader_js(cfg.project_name, PAK_FILE_NAME))?
+            bundle_files.push(html_path)
+            bundle_files.push(js_path)
+        }
+    }
+
+    let compression_ratio = if verify.raw_bytes == 0u64 {
+        0.0
+    } else {
+        verify.packed_bytes.to_f32() / verify.raw_bytes.to_f32()
+    }
+
+    ExportReport {
+        target: cfg.target,
+        pak_path: pak_path,
+        manifest_path: manifest_path,
+        entry_count: verify.entry_count,
+        raw_bytes: verify.raw_bytes,
+        packed_bytes: verify.packed_bytes,
+        compression_ratio: compression_ratio,
+        toc_crc32: verify.toc_crc32,
+        crc_ok: verify.all_ok,
+        bundle_files: bundle_files,
+    }
+}

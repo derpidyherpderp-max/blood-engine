@@ -1,0 +1,434 @@
+/// Standalone `.bpak` runtime CLI (`mmap_ro` VFS, asset decode, and zero-alloc profiled simulation).
+namespace blood_runtime
+
+/// Default profiled frame count when `--frames` is omitted.
+pub const DEFAULT_RUN_FRAMES: u32 = 10u32
+
+/// Maximum accepted value for `--frames`.
+pub const MAX_RUN_FRAMES: i64 = 10000i64
+
+/// Parsed CLI configuration for `blood-runtime`.
+priv struct RuntimeCli {
+    priv pak_path: Option<str>
+    priv frames: u32
+    priv verify_only: bool
+    priv wasm_self_test: bool
+    priv show_help: bool
+    priv error_msg: Option<str>
+}
+
+/// Summary metrics produced by booting and stepping a `.bpak` bundle.
+@derive(Copy)
+priv struct RuntimeRunSummary {
+    priv entries: u32
+    priv mmap_flag: u32
+    priv frames: u32
+    priv warm_allocs: u64
+    priv p50_ms: f32
+    priv final_y: f32
+}
+
+/// Raw UTF-8 JSON payloads extracted from a verified `.bpak` archive.
+priv struct BootPayloads {
+    priv scene_json: str
+    priv hud_json: str
+    priv input_map_json: str
+}
+
+/// Builds a CLI parse error configuration carrying `msg`.
+priv fn cli_err(msg: str) -> RuntimeCli {
+    RuntimeCli {
+        pak_path: .None,
+        frames: DEFAULT_RUN_FRAMES,
+        verify_only: false,
+        wasm_self_test: false,
+        show_help: false,
+        error_msg: .Some(msg.clone()),
+    }
+}
+
+/// Parses `blood-runtime` command-line arguments.
+priv fn parse_runtime_args(args: Vec<str>) -> RuntimeCli {
+    let cfg = RuntimeCli {
+        pak_path: .None,
+        frames: DEFAULT_RUN_FRAMES,
+        verify_only: false,
+        wasm_self_test: false,
+        show_help: false,
+        error_msg: .None,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--pak" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_err("missing path after --pak")
+            }
+            cfg.pak_path = .Some(args[i].clone())
+        } else if arg == "--frames" {
+            i = i + 1u64
+            if i >= args.len() {
+                return cli_err("missing count after --frames")
+            }
+            let raw = args[i]
+            let parsed = try {
+                std.num.parse_i64(raw)?
+            } catch {
+                std.Malformed { .. } => {
+                    return cli_err("invalid integer for --frames: $raw")
+                }
+                std.Overflow { .. } => {
+                    return cli_err("integer overflow for --frames: $raw")
+                }
+            }
+            if parsed < 1i64 || parsed > MAX_RUN_FRAMES {
+                return cli_err("--frames must be between 1 and 10000")
+            }
+            cfg.frames = parsed.to_u32()
+        } else if arg == "--verify-only" {
+            cfg.verify_only = true
+        } else if arg == "--wasm-self-test" {
+            cfg.wasm_self_test = true
+        } else if arg == "--help" || arg == "-h" {
+            cfg.show_help = true
+        } else {
+            return cli_err("unknown flag: $arg")
+        }
+        i = i + 1u64
+    }
+    if !cfg.show_help && !cfg.wasm_self_test && cfg.pak_path is .None {
+        return cli_err("--pak <path> is required")
+    }
+    cfg
+}
+
+/// Writes one UTF-8 line to stdout via `std.sys.Stdio`.
+priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 1u64)
+    b.push_str(msg)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("blood-runtime: stdout write failed ($kind on $path)")
+        }
+    }
+}
+
+/// Reads a named `.bpak` entry and validates UTF-8 encoding.
+priv fn read_pak_utf8(pak: blood_pak.PakArchive, path: view str) -> Result<str, str> {
+    let raw = match try pak.read_entry_bytes(path) {
+        .Ok(v) => v
+        .Err(blood_pak.PakError { msg, .. }) => {
+            return .Err("failed to read '$path': $msg")
+        }
+    }
+    match try Vec.into_str(raw) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err("entry '$path' is not valid UTF-8")
+    }
+}
+
+/// Extracts the three required runtime JSON entries from an open `.bpak`.
+priv fn read_boot_payloads(pak: blood_pak.PakArchive) -> Result<BootPayloads, str> {
+    let scene_json = match read_pak_utf8(pak, "scenes/main.bscene.json") {
+        .Ok(s) => s
+        .Err(msg) => {
+            return .Err(msg)
+        }
+    }
+    let hud_json = match read_pak_utf8(pak, "ui/hud.bui.json") {
+        .Ok(s) => s
+        .Err(msg) => {
+            return .Err(msg)
+        }
+    }
+    let input_map_json = match read_pak_utf8(pak, "config/input_map.json") {
+        .Ok(s) => s
+        .Err(msg) => {
+            return .Err(msg)
+        }
+    }
+    .Ok(BootPayloads {
+        scene_json,
+        hud_json,
+        input_map_json,
+    })
+}
+
+/// Decodes scene, HUD, and InputMap JSON payloads, runs 1 warmup + `frames` profiled
+/// frames, and validates zero heap allocations on all warm frames.
+priv fn boot_and_run_from_json(
+    entries: u32,
+    mmap_flag: u32,
+    frames: u32,
+    scene_json: str,
+    hud_json: str,
+    input_map_json: str,
+) -> Result<RuntimeRunSummary, str> {
+    let scene = match try blood_scene.decode_scene_json(scene_json) {
+        .Ok(s) => s
+        .Err(blood_scene.SceneError { msg, .. }) => {
+            return .Err("scene decode failed: $msg")
+        }
+    }
+    let hud_doc = match try blood_ui_game.decode_bui_json(hud_json) {
+        .Ok(d) => d
+        .Err(blood_ui_game.UiError { msg, .. }) => {
+            return .Err("HUD decode failed: $msg")
+        }
+    }
+    let imap_doc = match try blood_ui_game.decode_input_map_json(input_map_json) {
+        .Ok(d) => d
+        .Err(blood_ui_game.UiError { msg, .. }) => {
+            return .Err("InputMap decode failed: $msg")
+        }
+    }
+
+    let ui_tree = blood_ui_game.UiTree.from_doc(hud_doc)
+    let imap = blood_ui_game.InputMap.from_doc(imap_doc)
+    let _imap_actions = imap.action_count()
+    let _imap_conflicts = imap.conflict_count()
+
+    let body_cap = scene.world.alive_count() + 4u64
+    let phys = blood_physics.PhysicsWorld3D.with_capacity(body_cap)
+    let _ground = phys.add_body(
+        .Static,
+        blood_physics.ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 },
+        math.Vec3.ZERO,
+        math.Quat.IDENTITY,
+        0.0,
+        0.2,
+        0.6,
+        0u32,
+    )
+
+    let tracked_entities: Vec<blood_ecs.EntityId> = Vec.with_capacity(MAX_DYNAMIC_SCENE_BODIES)
+    let tracked_bodies: Vec<u32> = Vec.with_capacity(MAX_DYNAMIC_SCENE_BODIES)
+
+    let hlen = scene.world.hierarchy.len()
+    for i in 0u64..hlen {
+        if tracked_bodies.len() >= MAX_DYNAMIC_SCENE_BODIES {
+            break
+        }
+        let ent = scene.world.hierarchy.entity_at(i)
+        if !scene.world.is_alive(ent) {
+            continue
+        }
+        let loc = match scene.world.locals.get(ent) {
+            .Some(l) => l
+            .None => blood_ecs.TransformLocal.identity()
+        }
+        if loc.py > 0.2 {
+            let body_idx = phys.add_body(
+                .Dynamic,
+                blood_physics.ColliderShape3D.Sphere { radius: 0.5 },
+                math.Vec3.new(loc.px, loc.py, loc.pz),
+                math.Quat.from_xyzw(loc.rx, loc.ry, loc.rz, loc.rw).normalize_or_identity(),
+                1.0,
+                0.3,
+                0.5,
+                ent.index,
+            )
+            tracked_entities.push(ent)
+            tracked_bodies.push(body_idx)
+        }
+    }
+
+    if tracked_bodies.len() == 0u64 {
+        let fallback_ent = scene.world.spawn("RuntimeSimSphere")
+        let _sl = scene.world.set_local(fallback_ent, blood_ecs.TransformLocal.from_position(0.0, 2.0, 0.0))
+        let fallback_body = phys.add_body(
+            .Dynamic,
+            blood_physics.ColliderShape3D.Sphere { radius: 0.5 },
+            math.Vec3.new(0.0, 2.0, 0.0),
+            math.Quat.IDENTITY,
+            1.0,
+            0.3,
+            0.5,
+            fallback_ent.index,
+        )
+        tracked_entities.push(fallback_ent)
+        tracked_bodies.push(fallback_body)
+    }
+
+    blood_ecs.propagate_transforms(mut scene.world)
+    let profiler = blood_profiler.FrameProfiler.new()
+
+    // Execute 1 warm-up frame to populate BVH/ECS/profiler scratch storage.
+    step_runtime_frame(
+        mut scene.world,
+        mut phys,
+        mut ui_tree,
+        mut profiler,
+        tracked_entities.view_of(),
+        tracked_bodies.view_of(),
+        DEFAULT_SIM_DT,
+    )
+    profiler.reset()
+
+    let max_warm_allocs: u64 = 0u64
+    for _ in 0u32..frames {
+        step_runtime_frame(
+            mut scene.world,
+            mut phys,
+            mut ui_tree,
+            mut profiler,
+            tracked_entities.view_of(),
+            tracked_bodies.view_of(),
+            DEFAULT_SIM_DT,
+        )
+        let frame_allocs = profiler.last_frame_allocs()
+        if frame_allocs > max_warm_allocs {
+            max_warm_allocs = frame_allocs
+        }
+    }
+
+    let violations = profiler.zero_alloc_violations()
+    if max_warm_allocs != 0u64 || violations != 0u64 {
+        return .Err("warm frame allocation check failed (max_allocs=$max_warm_allocs violations=$violations)")
+    }
+
+    let p50_ms = profiler.p50_ms()
+    let final_y = phys.get_body_pos(tracked_bodies[0u64]).y
+    if !std.f32.is_finite(final_y) {
+        return .Err("simulation produced non-finite body position")
+    }
+
+    .Ok(RuntimeRunSummary {
+        entries,
+        mmap_flag,
+        frames,
+        warm_allocs: max_warm_allocs,
+        p50_ms,
+        final_y,
+    })
+}
+
+/// Verifies an open `.bpak`, optionally reads its JSON assets, and always closes it.
+priv fn run_with_open_pak(
+    move pak: blood_pak.PakArchive,
+    frames: u32,
+    verify_only: bool,
+) -> Result<RuntimeRunSummary, str> {
+    let mmap_flag = if pak.is_mmap() { 1u32 } else { 0u32 }
+    let verify_res = try blood_pak.PakArchive.verify_all(pak)
+    let payloads_res: Option<Result<BootPayloads, str>> = match verify_res {
+        .Ok(report) => {
+            if !report.all_ok {
+                .None
+            } else if verify_only {
+                .None
+            } else {
+                .Some(read_boot_payloads(pak))
+            }
+        }
+        .Err(_) => .None,
+    }
+    let closed_ok = close_pak_quiet(move pak)
+
+    let report = match verify_res {
+        .Ok(r) => r
+        .Err(blood_pak.PakError { msg, .. }) => {
+            return .Err("pak verification failed: $msg")
+        }
+    }
+    if !report.all_ok {
+        return .Err("pak CRC verification reported failure")
+    }
+    if !closed_ok {
+        return .Err("failed to close pak archive")
+    }
+
+    if verify_only {
+        return .Ok(RuntimeRunSummary {
+            entries: report.entry_count,
+            mmap_flag,
+            frames: 0u32,
+            warm_allocs: 0u64,
+            p50_ms: 0.0,
+            final_y: 0.0,
+        })
+    }
+
+    let payloads = match payloads_res {
+        .Some(.Ok(p)) => p
+        .Some(.Err(msg)) => {
+            return .Err(msg)
+        }
+        .None => {
+            return .Err("internal error: missing runtime payloads")
+        }
+    }
+    boot_and_run_from_json(
+        report.entry_count,
+        mmap_flag,
+        frames,
+        payloads.scene_json,
+        payloads.hud_json,
+        payloads.input_map_json,
+    )
+}
+
+/// Standalone CLI entrypoint for running a packaged `.bpak` game bundle.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let args = std.os.args()
+    let cfg = parse_runtime_args(args)
+    if cfg.error_msg is .Some(msg) {
+        std.sys.Stdio.eprintln("blood-runtime: $msg")
+        return 2u8
+    }
+    if cfg.show_help {
+        std.sys.Stdio.eprintln("usage: blood-runtime --pak <path> [--frames <N>] [--verify-only] [--wasm-self-test] [--help]")
+        return 0u8
+    }
+    if cfg.wasm_self_test {
+        let rc = wasm_main()
+        if rc != 0u8 {
+            std.sys.Stdio.eprintln("blood-runtime: wasm self-test failed (code=$rc)")
+            return 1u8
+        }
+        let elapsed_ms = timer.elapsed_ns().to_f32() / 1_000_000.0
+        write_stdout_line("RUNTIME_WASM_OK rc=0 elapsed_ms=$elapsed_ms")
+        return 0u8
+    }
+    let pak_path = match cfg.pak_path {
+        .Some(p) => p
+        .None => {
+            std.sys.Stdio.eprintln("blood-runtime: --pak <path> is required")
+            return 2u8
+        }
+    }
+
+    let pak = match try blood_pak.PakArchive.open_mmap(pak_path) {
+        .Ok(p) => p
+        .Err(blood_pak.PakError { msg, .. }) => {
+            std.sys.Stdio.eprintln("blood-runtime: failed to open pak '$pak_path': $msg")
+            return 1u8
+        }
+    }
+
+    let summary = match run_with_open_pak(move pak, cfg.frames, cfg.verify_only) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("blood-runtime: $msg")
+            return 1u8
+        }
+    }
+
+    let entries = summary.entries
+    let mmap_flag = summary.mmap_flag
+    let frames = summary.frames
+    let warm_allocs = summary.warm_allocs
+    let wall_ms = timer.elapsed_ns().to_f32() / 1_000_000.0
+    let p50_ms = if summary.p50_ms > 0.0 || frames == 0u32 {
+        summary.p50_ms
+    } else {
+        wall_ms / frames.to_f32()
+    }
+    write_stdout_line("RUNTIME_PAK_OK entries=$entries mmap=$mmap_flag crc_ok=1 frames=$frames warm_allocs=$warm_allocs p50_ms=$p50_ms")
+    0u8
+}

@@ -1,0 +1,159 @@
+/// Chrome Trace / Perfetto JSON exporter and validator for `blood_profiler`.
+namespace blood_profiler
+
+priv const TRACE_PID: u64 = 1u64
+priv const TRACE_TID_CPU: u64 = 1u64
+priv const TRACE_TID_GPU: u64 = 2u64
+priv const MAX_U32_TRACE: u64 = 4294967295u64
+
+priv fn write_counter_event(
+    mut w: std.json.Writer,
+    name: str,
+    ts_us: f32,
+    value: u64,
+    frame_index: u64,
+) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("cat", "memory")
+    w.field_str("ph", "C")
+    w.field_u64("pid", TRACE_PID)
+    w.field_u64("tid", TRACE_TID_CPU)
+    w.field_f32("ts", ts_us)
+    w.key("args")
+    w.begin_object()
+    w.field_u64("value", value)
+    w.field_u64("frame_index", frame_index)
+    w.end_object()
+    w.end_object()
+}
+
+/// Exports all valid frames in the profiler ring as Chrome Trace / Perfetto JSON.
+///
+/// Emits `"ph":"X"` complete duration events for each frame and its active CPU/GPU spans,
+/// plus `"ph":"C"` counter events for `heap_allocs`, `heap_bytes`, and `buffer_copies`.
+pub fn export_chrome_trace_json(p: FrameProfiler) -> str {
+    let cap = 64u64 + p.count * 512u64
+    let w = std.json.Writer.with_capacity(cap)
+    w.begin_object()
+    w.key("traceEvents")
+    w.begin_array()
+
+    let oldest = if p.count < HISTORY_FRAMES {
+        0u64
+    } else {
+        p.head
+    }
+    let frame_ts_us = 0.0f32
+    for i in 0u64..p.count {
+        let slot = (oldest + i) % HISTORY_FRAMES
+        let frame_index = p.samples[slot].frame_index
+        let cpu_us = p.samples[slot].total_cpu_us
+        let gpu_us = p.samples[slot].total_gpu_us
+        let frame_allocs = p.samples[slot].heap_allocs
+        let frame_bytes = p.samples[slot].heap_bytes
+        let frame_copies = p.samples[slot].buffer_copies
+
+        w.begin_object()
+        w.field_str("name", "frame")
+        w.field_str("cat", "frame")
+        w.field_str("ph", "X")
+        w.field_u64("pid", TRACE_PID)
+        w.field_u64("tid", TRACE_TID_CPU)
+        w.field_f32("ts", frame_ts_us)
+        w.field_f32("dur", cpu_us)
+        w.key("args")
+        w.begin_object()
+        w.field_u64("frame_index", frame_index)
+        w.field_f32("gpu_us", gpu_us)
+        w.end_object()
+        w.end_object()
+
+        let cpu_cursor = frame_ts_us
+        let gpu_cursor = frame_ts_us
+        for s in 0u64..SPAN_COUNT {
+            let sid = s.to_u32()
+            let sdur = p.samples[slot].span_us[s]
+            let sallocs = p.samples[slot].span_allocs[s]
+            if sdur > 0.0f32 || sallocs > 0u32 {
+                let gpu = is_gpu_span(sid)
+                let tid = if gpu { TRACE_TID_GPU } else { TRACE_TID_CPU }
+                let cat = if gpu { "gpu" } else { "cpu" }
+                let ts = if gpu { gpu_cursor } else { cpu_cursor }
+                w.begin_object()
+                w.field_str("name", span_name(sid))
+                w.field_str("cat", cat)
+                w.field_str("ph", "X")
+                w.field_u64("pid", TRACE_PID)
+                w.field_u64("tid", tid)
+                w.field_f32("ts", ts)
+                w.field_f32("dur", sdur)
+                w.key("args")
+                w.begin_object()
+                w.field_u64("allocs", sallocs.to_u64())
+                w.field_u64("frame_index", frame_index)
+                w.end_object()
+                w.end_object()
+                if gpu {
+                    gpu_cursor = gpu_cursor + sdur
+                } else {
+                    cpu_cursor = cpu_cursor + sdur
+                }
+            }
+        }
+
+        write_counter_event(mut w, "heap_allocs", frame_ts_us, frame_allocs, frame_index)
+        write_counter_event(mut w, "heap_bytes", frame_ts_us, frame_bytes, frame_index)
+        write_counter_event(mut w, "buffer_copies", frame_ts_us, frame_copies, frame_index)
+
+        let span_max = if cpu_us >= gpu_us { cpu_us } else { gpu_us }
+        let span_end = if cpu_cursor >= gpu_cursor {
+            cpu_cursor - frame_ts_us
+        } else {
+            gpu_cursor - frame_ts_us
+        }
+        let step = if span_max >= span_end { span_max } else { span_end }
+        frame_ts_us = frame_ts_us + if step > 1.0f32 { step } else { 1.0f32 }
+    }
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Counts valid event objects inside a Chrome Trace JSON document's `"traceEvents"` array.
+///
+/// Returns `0u32` if `json` is malformed or missing a `"traceEvents"` array.
+pub fn count_trace_events(json: str) -> u32 {
+    let bytes: [u8] = json
+    let root = std.json.Cursor.new(bytes)
+    let count = try {
+        let events = root.field("traceEvents")?
+        let n = 0u64
+        let done = false
+        while !done {
+            match events.next_elem()? {
+                Option.Some(elem) => {
+                    match elem.kind()? {
+                        .Object => {
+                            let _ph = elem.field("ph")?.as_str()?
+                            n = n + 1u64
+                        }
+                        _ => return 0u32,
+                    }
+                }
+                Option.None => {
+                    done = true
+                }
+            }
+        }
+        n
+    } catch {
+        std.json.Bad { .. } => 0u64,
+    }
+    if count > MAX_U32_TRACE {
+        4294967295u32
+    } else {
+        count.to_u32()
+    }
+}

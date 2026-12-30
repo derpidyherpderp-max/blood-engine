@@ -694,6 +694,84 @@ _Static_assert(offsetof(WorldStudioState, act_rebind_demo) == 71, "WorldStudioSt
 _Static_assert(offsetof(WorldStudioState, brush_radius) == 72, "WorldStudioState.brush_radius: offset");
 _Static_assert(offsetof(WorldStudioState, wind_strength) == 76, "WorldStudioState.wind_strength: offset");
 
+typedef struct ProfilerState {
+    uint64_t frame_index;
+    uint64_t frame_heap_allocs;
+    uint64_t frame_heap_bytes;
+    uint64_t frame_buffer_copies;
+    uint64_t zero_alloc_violations;
+    float cpu_frame_us;
+    float gpu_frame_us;
+    float p50_frame_ms;
+    float p95_frame_ms;
+    float p99_frame_ms;
+    float span_us[8];
+    uint32_t span_allocs[8];
+    float history_ms[8];
+    uint8_t recording;
+    uint8_t act_export_trace;
+    uint8_t act_reset_stats;
+    uint8_t pad0;
+} ProfilerState;
+_Static_assert(sizeof(ProfilerState) == 160, "ProfilerState: size");
+_Static_assert(_Alignof(ProfilerState) == 8, "ProfilerState: align");
+_Static_assert(offsetof(ProfilerState, frame_index) == 0, "ProfilerState.frame_index: offset");
+_Static_assert(offsetof(ProfilerState, frame_heap_allocs) == 8, "ProfilerState.frame_heap_allocs: offset");
+_Static_assert(offsetof(ProfilerState, frame_heap_bytes) == 16, "ProfilerState.frame_heap_bytes: offset");
+_Static_assert(offsetof(ProfilerState, frame_buffer_copies) == 24, "ProfilerState.frame_buffer_copies: offset");
+_Static_assert(offsetof(ProfilerState, zero_alloc_violations) == 32, "ProfilerState.zero_alloc_violations: offset");
+_Static_assert(offsetof(ProfilerState, cpu_frame_us) == 40, "ProfilerState.cpu_frame_us: offset");
+_Static_assert(offsetof(ProfilerState, gpu_frame_us) == 44, "ProfilerState.gpu_frame_us: offset");
+_Static_assert(offsetof(ProfilerState, p50_frame_ms) == 48, "ProfilerState.p50_frame_ms: offset");
+_Static_assert(offsetof(ProfilerState, p95_frame_ms) == 52, "ProfilerState.p95_frame_ms: offset");
+_Static_assert(offsetof(ProfilerState, p99_frame_ms) == 56, "ProfilerState.p99_frame_ms: offset");
+_Static_assert(offsetof(ProfilerState, span_us) == 60, "ProfilerState.span_us: offset");
+_Static_assert(offsetof(ProfilerState, span_allocs) == 92, "ProfilerState.span_allocs: offset");
+_Static_assert(offsetof(ProfilerState, history_ms) == 124, "ProfilerState.history_ms: offset");
+_Static_assert(offsetof(ProfilerState, recording) == 156, "ProfilerState.recording: offset");
+_Static_assert(offsetof(ProfilerState, act_export_trace) == 157, "ProfilerState.act_export_trace: offset");
+_Static_assert(offsetof(ProfilerState, act_reset_stats) == 158, "ProfilerState.act_reset_stats: offset");
+_Static_assert(offsetof(ProfilerState, pad0) == 159, "ProfilerState.pad0: offset");
+
+typedef struct ExportPakState {
+    uint64_t pak_total_raw_bytes;
+    uint64_t pak_total_packed_bytes;
+    uint32_t pak_entry_count;
+    uint32_t pak_crc_ok;
+    uint32_t pak_mmap_active;
+    uint32_t export_count;
+    float last_export_ms;
+    float compression_ratio;
+    uint8_t target_platform;
+    uint8_t codec_mode;
+    uint8_t act_run_export;
+    uint8_t act_verify_pak;
+    uint8_t wasm_ir_ready;
+    uint8_t win_ir_ready;
+    uint8_t mac_ir_ready;
+    uint8_t linux_ready;
+    uint8_t last_bundle_name[48];
+} ExportPakState;
+_Static_assert(sizeof(ExportPakState) == 96, "ExportPakState: size");
+_Static_assert(_Alignof(ExportPakState) == 8, "ExportPakState: align");
+_Static_assert(offsetof(ExportPakState, pak_total_raw_bytes) == 0, "ExportPakState.pak_total_raw_bytes: offset");
+_Static_assert(offsetof(ExportPakState, pak_total_packed_bytes) == 8, "ExportPakState.pak_total_packed_bytes: offset");
+_Static_assert(offsetof(ExportPakState, pak_entry_count) == 16, "ExportPakState.pak_entry_count: offset");
+_Static_assert(offsetof(ExportPakState, pak_crc_ok) == 20, "ExportPakState.pak_crc_ok: offset");
+_Static_assert(offsetof(ExportPakState, pak_mmap_active) == 24, "ExportPakState.pak_mmap_active: offset");
+_Static_assert(offsetof(ExportPakState, export_count) == 28, "ExportPakState.export_count: offset");
+_Static_assert(offsetof(ExportPakState, last_export_ms) == 32, "ExportPakState.last_export_ms: offset");
+_Static_assert(offsetof(ExportPakState, compression_ratio) == 36, "ExportPakState.compression_ratio: offset");
+_Static_assert(offsetof(ExportPakState, target_platform) == 40, "ExportPakState.target_platform: offset");
+_Static_assert(offsetof(ExportPakState, codec_mode) == 41, "ExportPakState.codec_mode: offset");
+_Static_assert(offsetof(ExportPakState, act_run_export) == 42, "ExportPakState.act_run_export: offset");
+_Static_assert(offsetof(ExportPakState, act_verify_pak) == 43, "ExportPakState.act_verify_pak: offset");
+_Static_assert(offsetof(ExportPakState, wasm_ir_ready) == 44, "ExportPakState.wasm_ir_ready: offset");
+_Static_assert(offsetof(ExportPakState, win_ir_ready) == 45, "ExportPakState.win_ir_ready: offset");
+_Static_assert(offsetof(ExportPakState, mac_ir_ready) == 46, "ExportPakState.mac_ir_ready: offset");
+_Static_assert(offsetof(ExportPakState, linux_ready) == 47, "ExportPakState.linux_ready: offset");
+_Static_assert(offsetof(ExportPakState, last_bundle_name) == 48, "ExportPakState.last_bundle_name: offset");
+
 // Native backend entry points implemented by d3d12_backend.cpp and linux_backend.cpp.
 #ifdef __cplusplus
 extern "C" {
@@ -717,6 +795,7 @@ int32_t plugin_snapshot_save(int32_t handle, uint8_t* out_buf, size_t out_len, u
 int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len);
 void plugin_unload(int32_t handle);
 void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);
+void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count, ProfilerState* prof_ui, ExportPakState* export_ui);
 
 #ifdef __cplusplus
 }

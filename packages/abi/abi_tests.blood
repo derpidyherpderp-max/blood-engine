@@ -1,7 +1,7 @@
-/// Layout and header-generation tests for `blood_abi` (M4).
+/// Layout and header-generation tests for `blood_abi` (M5).
 namespace blood_abi
 
-test "M4 FFI struct sizes and alignments match the native contract" {
+test "M5 FFI struct sizes and alignments match the native contract" {
     assert std.mem.size_of<MeshVertex>() == 32
     assert std.mem.align_of<MeshVertex>() == 4
 
@@ -55,9 +55,15 @@ test "M4 FFI struct sizes and alignments match the native contract" {
 
     assert std.mem.size_of<WorldStudioState>() == 80
     assert std.mem.align_of<WorldStudioState>() == 4
+
+    assert std.mem.size_of<ProfilerState>() == 160
+    assert std.mem.align_of<ProfilerState>() == 8
+
+    assert std.mem.size_of<ExportPakState>() == 96
+    assert std.mem.align_of<ExportPakState>() == 8
 }
 
-test "gen_c_header emits include guard, all 18 structs, layout asserts, and all 18 extern C prototypes" {
+test "gen_c_header emits include guard, all 20 structs, layout asserts, and all 19 extern C prototypes" {
     let h = gen_c_header()
     assert h.contains("#ifndef BLOOD_ENGINE_ABI_H")
     assert h.contains("#define BLOOD_ENGINE_ABI_H")
@@ -242,6 +248,48 @@ test "gen_c_header emits include guard, all 18 structs, layout asserts, and all 
     assert h.contains("_Static_assert(offsetof(WorldStudioState, brush_radius) == 72, \"WorldStudioState.brush_radius: offset\");")
     assert h.contains("_Static_assert(offsetof(WorldStudioState, wind_strength) == 76, \"WorldStudioState.wind_strength: offset\");")
 
+    assert h.contains("typedef struct ProfilerState {")
+    assert h.contains("_Static_assert(sizeof(ProfilerState) == 160, \"ProfilerState: size\");")
+    assert h.contains("_Static_assert(_Alignof(ProfilerState) == 8, \"ProfilerState: align\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, frame_index) == 0, \"ProfilerState.frame_index: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, frame_heap_allocs) == 8, \"ProfilerState.frame_heap_allocs: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, frame_heap_bytes) == 16, \"ProfilerState.frame_heap_bytes: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, frame_buffer_copies) == 24, \"ProfilerState.frame_buffer_copies: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, zero_alloc_violations) == 32, \"ProfilerState.zero_alloc_violations: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, cpu_frame_us) == 40, \"ProfilerState.cpu_frame_us: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, gpu_frame_us) == 44, \"ProfilerState.gpu_frame_us: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, p50_frame_ms) == 48, \"ProfilerState.p50_frame_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, p95_frame_ms) == 52, \"ProfilerState.p95_frame_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, p99_frame_ms) == 56, \"ProfilerState.p99_frame_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, span_us) == 60, \"ProfilerState.span_us: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, span_allocs) == 92, \"ProfilerState.span_allocs: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, history_ms) == 124, \"ProfilerState.history_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, recording) == 156, \"ProfilerState.recording: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, act_export_trace) == 157, \"ProfilerState.act_export_trace: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, act_reset_stats) == 158, \"ProfilerState.act_reset_stats: offset\");")
+    assert h.contains("_Static_assert(offsetof(ProfilerState, pad0) == 159, \"ProfilerState.pad0: offset\");")
+
+    assert h.contains("typedef struct ExportPakState {")
+    assert h.contains("_Static_assert(sizeof(ExportPakState) == 96, \"ExportPakState: size\");")
+    assert h.contains("_Static_assert(_Alignof(ExportPakState) == 8, \"ExportPakState: align\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, pak_total_raw_bytes) == 0, \"ExportPakState.pak_total_raw_bytes: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, pak_total_packed_bytes) == 8, \"ExportPakState.pak_total_packed_bytes: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, pak_entry_count) == 16, \"ExportPakState.pak_entry_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, pak_crc_ok) == 20, \"ExportPakState.pak_crc_ok: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, pak_mmap_active) == 24, \"ExportPakState.pak_mmap_active: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, export_count) == 28, \"ExportPakState.export_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, last_export_ms) == 32, \"ExportPakState.last_export_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, compression_ratio) == 36, \"ExportPakState.compression_ratio: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, target_platform) == 40, \"ExportPakState.target_platform: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, codec_mode) == 41, \"ExportPakState.codec_mode: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, act_run_export) == 42, \"ExportPakState.act_run_export: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, act_verify_pak) == 43, \"ExportPakState.act_verify_pak: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, wasm_ir_ready) == 44, \"ExportPakState.wasm_ir_ready: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, win_ir_ready) == 45, \"ExportPakState.win_ir_ready: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, mac_ir_ready) == 46, \"ExportPakState.mac_ir_ready: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, linux_ready) == 47, \"ExportPakState.linux_ready: offset\");")
+    assert h.contains("_Static_assert(offsetof(ExportPakState, last_bundle_name) == 48, \"ExportPakState.last_bundle_name: offset\");")
+
     assert h.contains("int32_t gfx_init(const char* title, int32_t width, int32_t height);")
     assert h.contains("int32_t gfx_upload_mesh(uint32_t mesh_id, const MeshVertex* verts, size_t vcount, const uint32_t* indices, size_t icount);")
     assert h.contains("int32_t gfx_upload_texture(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t clamp_edge, const uint8_t* rgba, size_t byte_len);")
@@ -260,6 +308,7 @@ test "gen_c_header emits include guard, all 18 structs, layout asserts, and all 
     assert h.contains("int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_len);")
     assert h.contains("void plugin_unload(int32_t handle);")
     assert h.contains("void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);")
+    assert h.contains("void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count, ProfilerState* prof_ui, ExportPakState* export_ui);")
 }
 
 test "gen_hlsl_header emits all 9 GPU struct declarations and omits u8 CPU structs" {
@@ -326,4 +375,6 @@ test "gen_hlsl_header emits all 9 GPU struct declarations and omits u8 CPU struc
     assert !h.contains("struct ScriptStudioState {")
     assert !h.contains("struct UiQuad2D {")
     assert !h.contains("struct WorldStudioState {")
+    assert !h.contains("struct ProfilerState {")
+    assert !h.contains("struct ExportPakState {")
 }

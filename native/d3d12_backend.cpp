@@ -32,7 +32,7 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "ole32.lib")
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 18 M4 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 20 M5 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -51,6 +51,8 @@ static_assert(sizeof(AudioMixerState) == 96 && alignof(AudioMixerState) == 4, "A
 static_assert(sizeof(ScriptStudioState) == 64 && alignof(ScriptStudioState) == 4, "ScriptStudioState ABI mismatch");
 static_assert(sizeof(UiQuad2D) == 64 && alignof(UiQuad2D) == 4, "UiQuad2D ABI mismatch");
 static_assert(sizeof(WorldStudioState) == 80 && alignof(WorldStudioState) == 4, "WorldStudioState ABI mismatch");
+static_assert(sizeof(ProfilerState) == 160 && alignof(ProfilerState) == 8, "ProfilerState ABI mismatch");
+static_assert(sizeof(ExportPakState) == 96 && alignof(ExportPakState) == 8, "ExportPakState ABI mismatch");
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -893,12 +895,27 @@ float4 PSDeferredLight(VSFsOut p) : SV_TARGET0 {
 
     if (depth <= 0.0) {
         float v_sky = saturate(p.uv.y);
-        float3 zenith = float3(0.020, 0.026, 0.046);
-        float3 horizon = float3(0.078, 0.098, 0.148);
-        float3 nadir = float3(0.026, 0.030, 0.046);
-        float3 sky = (v_sky < 0.62)
-            ? lerp(zenith, horizon, pow(max(saturate(v_sky / 0.62), 1e-6), 1.35))
-            : lerp(horizon, nadir, pow(max(saturate((v_sky - 0.62) / 0.38), 1e-6), 0.90));
+        float3 sky;
+        if (cb_pad0 > 0.5) {
+            float3 day_zenith = float3(0.14, 0.34, 0.68);
+            float3 day_azure = float3(0.36, 0.62, 0.88);
+            float3 day_horizon = float3(0.76, 0.85, 0.94);
+            float3 day_nadir = float3(0.18, 0.24, 0.28);
+            if (v_sky < 0.32) {
+                sky = lerp(day_zenith, day_azure, pow(max(saturate(v_sky / 0.32), 1e-6), 0.85));
+            } else if (v_sky < 0.58) {
+                sky = lerp(day_azure, day_horizon, pow(max(saturate((v_sky - 0.32) / 0.26), 1e-6), 1.15));
+            } else {
+                sky = lerp(day_horizon, day_nadir, pow(max(saturate((v_sky - 0.58) / 0.42), 1e-6), 0.80));
+            }
+        } else {
+            float3 zenith = float3(0.020, 0.026, 0.046);
+            float3 horizon = float3(0.078, 0.098, 0.148);
+            float3 nadir = float3(0.026, 0.030, 0.046);
+            sky = (v_sky < 0.62)
+                ? lerp(zenith, horizon, pow(max(saturate(v_sky / 0.62), 1e-6), 1.35))
+                : lerp(horizon, nadir, pow(max(saturate((v_sky - 0.62) / 0.38), 1e-6), 0.90));
+        }
         if (shading_mode == 3u) {
             uint vw = max((uint)viewport_w, 1u);
             uint vh = max((uint)viewport_h, 1u);
@@ -1470,6 +1487,37 @@ struct PendingWorldUiEdits {
     float wind_strength = 0.0f;
 };
 PendingWorldUiEdits g_world_ui_pending = {};
+
+constexpr UINT kQueriesPerFrame = 6u;
+constexpr UINT kTotalTimestampQueries = kQueriesPerFrame * kFramesInFlight;
+constexpr size_t kMaxFrameHistory = 120u;
+
+ID3D12QueryHeap* g_timestamp_heap = nullptr;
+ID3D12Resource* g_timestamp_readback = nullptr;
+uint64_t g_timestamp_freq = 0u;
+bool g_frame_has_timestamps[kFramesInFlight] = {};
+float g_last_gpu_pbr_us = 0.0f;
+float g_last_gpu_post_us = 0.0f;
+
+std::vector<float> g_frame_history_ms;
+ProfilerState g_prof_ui = {};
+ExportPakState g_export_ui = {};
+bool g_has_prof_ui = false;
+bool g_has_export_ui = false;
+
+struct PendingM5UiEdits {
+    bool dirty_recording = false;
+    bool dirty_target_platform = false;
+    bool dirty_codec_mode = false;
+    uint8_t recording = 1u;
+    uint8_t target_platform = 0u;
+    uint8_t codec_mode = 0u;
+    uint8_t act_export_trace = 0u;
+    uint8_t act_reset_stats = 0u;
+    uint8_t act_run_export = 0u;
+    uint8_t act_verify_pak = 0u;
+};
+PendingM5UiEdits g_m5_ui_pending = {};
 
 // WASAPI 48 kHz stereo render thread + capture ring buffer fallback (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
@@ -3375,6 +3423,186 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
     }
     ImGui::End();
 
+    // 18. Profiler & Flamegraph Panel (M5)
+    if (ImGui::Begin("Profiler & Flamegraph")) {
+        if (g_has_prof_ui) {
+            bool rec = (g_prof_ui.recording != 0u);
+            if (ImGui::Checkbox("Recording", &rec)) {
+                g_prof_ui.recording = rec ? 1u : 0u;
+                g_m5_ui_pending.dirty_recording = true;
+                g_m5_ui_pending.recording = g_prof_ui.recording;
+            }
+            ImGui::SameLine();
+            const bool zero_ok = (g_prof_ui.zero_alloc_violations == 0u);
+            if (zero_ok) {
+                ImGui::TextColored(ImVec4(0.24f, 0.84f, 0.52f, 1.0f), "ZERO-ALLOC OK");
+            } else {
+                ImGui::TextColored(ImVec4(0.96f, 0.73f, 0.19f, 1.0f), "VIOL: %llu",
+                                   static_cast<unsigned long long>(g_prof_ui.zero_alloc_violations));
+            }
+
+            float fallback_hist[8] = {};
+            const float* hist_ptr = nullptr;
+            int hist_count = 0;
+            if (!g_frame_history_ms.empty()) {
+                hist_ptr = g_frame_history_ms.data();
+                hist_count = static_cast<int>(std::min<size_t>(g_frame_history_ms.size(), kMaxFrameHistory));
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    fallback_hist[i] = std::isfinite(g_prof_ui.history_ms[i]) ? std::max(0.0f, g_prof_ui.history_ms[i]) : 0.0f;
+                }
+                hist_ptr = fallback_hist;
+                hist_count = 8;
+            }
+            float hist_max = 20.0f;
+            for (int i = 0; i < hist_count; ++i) {
+                if (std::isfinite(hist_ptr[i]) && hist_ptr[i] > hist_max) {
+                    hist_max = hist_ptr[i];
+                }
+            }
+            ImGui::PlotHistogram("##frame_history", hist_ptr, hist_count, 0,
+                                 "Frame ms (16.67 ms = 60 FPS)", 0.0f, hist_max, ImVec2(-1.0f, 68.0f));
+
+            const float cpu_ms = std::isfinite(g_prof_ui.cpu_frame_us) ? (g_prof_ui.cpu_frame_us * 0.001f) : 0.0f;
+            const float gpu_ms = std::isfinite(g_prof_ui.gpu_frame_us) ? (g_prof_ui.gpu_frame_us * 0.001f) : 0.0f;
+            const float p50 = std::isfinite(g_prof_ui.p50_frame_ms) ? g_prof_ui.p50_frame_ms : 0.0f;
+            const float p95 = std::isfinite(g_prof_ui.p95_frame_ms) ? g_prof_ui.p95_frame_ms : 0.0f;
+            const float p99 = std::isfinite(g_prof_ui.p99_frame_ms) ? g_prof_ui.p99_frame_ms : 0.0f;
+            ImGui::Text("CPU: %.2f ms  |  GPU: %.2f ms", static_cast<double>(cpu_ms), static_cast<double>(gpu_ms));
+            ImGui::Text("P50: %.2f  |  P95: %.2f  |  P99: %.2f ms",
+                        static_cast<double>(p50), static_cast<double>(p95), static_cast<double>(p99));
+
+            const bool all_zero = (g_prof_ui.frame_heap_allocs == 0u) &&
+                                  (g_prof_ui.frame_heap_bytes == 0u) &&
+                                  (g_prof_ui.frame_buffer_copies == 0u);
+            ImGui::TextColored(
+                all_zero ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
+                "Alloc/f: %llu  |  Bytes/f: %llu  |  Copies/f: %llu",
+                static_cast<unsigned long long>(g_prof_ui.frame_heap_allocs),
+                static_cast<unsigned long long>(g_prof_ui.frame_heap_bytes),
+                static_cast<unsigned long long>(g_prof_ui.frame_buffer_copies));
+
+            ImGui::Separator();
+            static const char* kSpanLabels[8] = { "PHYS", "AI", "FX", "AUD", "SCR", "EXT", "PBR", "POST" };
+            static const ImVec4 kSpanColors[8] = {
+                ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
+                ImVec4(0.34f, 0.88f, 0.77f, 1.0f),
+                ImVec4(0.97f, 0.73f, 0.31f, 1.0f),
+                ImVec4(0.58f, 0.83f, 0.53f, 1.0f),
+                ImVec4(0.77f, 0.60f, 0.97f, 1.0f),
+                ImVec4(0.97f, 0.57f, 0.70f, 1.0f),
+                ImVec4(0.38f, 0.65f, 0.98f, 1.0f),
+                ImVec4(0.98f, 0.57f, 0.24f, 1.0f),
+            };
+            float max_span_us = 1000.0f;
+            for (int i = 0; i < 8; ++i) {
+                if (std::isfinite(g_prof_ui.span_us[i]) && g_prof_ui.span_us[i] > max_span_us) {
+                    max_span_us = g_prof_ui.span_us[i];
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                const float us = (std::isfinite(g_prof_ui.span_us[i]) && g_prof_ui.span_us[i] >= 0.0f)
+                    ? g_prof_ui.span_us[i] : 0.0f;
+                const float frac = std::clamp(us / max_span_us, 0.0f, 1.0f);
+                char overlay[48];
+                std::snprintf(overlay, sizeof(overlay), "%s  %.0f us  [%uA]",
+                              kSpanLabels[i], static_cast<double>(us), g_prof_ui.span_allocs[i]);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kSpanColors[i]);
+                ImGui::ProgressBar(frac, ImVec2(-1.0f, 13.0f), overlay);
+                ImGui::PopStyleColor();
+            }
+
+            if (ImGui::Button("Export Trace")) {
+                g_prof_ui.act_export_trace = 1u;
+                g_m5_ui_pending.act_export_trace = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Stats")) {
+                g_prof_ui.act_reset_stats = 1u;
+                g_m5_ui_pending.act_reset_stats = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("Profiler telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    // 19. Export & .bpak Inspector Panel (M5)
+    if (ImGui::Begin("Export & .bpak Inspector")) {
+        if (g_has_export_ui) {
+            char bundle_buf[49];
+            CopyBoundedString(bundle_buf, sizeof(bundle_buf),
+                              g_export_ui.last_bundle_name, sizeof(g_export_ui.last_bundle_name));
+            ImGui::Text("Bundle: %s", (bundle_buf[0] != '\0') ? bundle_buf : "(none)");
+
+            static const char* kTargetItems[] = {
+                "Windows x64 (DX12)",
+                "Linux x64",
+                "macOS arm64",
+                "Wasm32 WebGPU",
+            };
+            int tgt_idx = std::clamp(static_cast<int>(g_export_ui.target_platform), 0, 3);
+            if (ImGui::Combo("Target Platform", &tgt_idx, kTargetItems, 4)) {
+                g_export_ui.target_platform = static_cast<uint8_t>(tgt_idx);
+                g_m5_ui_pending.dirty_target_platform = true;
+                g_m5_ui_pending.target_platform = g_export_ui.target_platform;
+            }
+
+            static const char* kCodecItems[] = { "Store", "LZ4", "Zstd" };
+            int codec_idx = std::clamp(static_cast<int>(g_export_ui.codec_mode), 0, 2);
+            if (ImGui::Combo("Compression Codec", &codec_idx, kCodecItems, 3)) {
+                g_export_ui.codec_mode = static_cast<uint8_t>(codec_idx);
+                g_m5_ui_pending.dirty_codec_mode = true;
+                g_m5_ui_pending.codec_mode = g_export_ui.codec_mode;
+            }
+
+            const double raw_kb = static_cast<double>(g_export_ui.pak_total_raw_bytes) / 1024.0;
+            const double packed_kb = static_cast<double>(g_export_ui.pak_total_packed_bytes) / 1024.0;
+            const double ratio_pct = std::isfinite(g_export_ui.compression_ratio)
+                ? (static_cast<double>(g_export_ui.compression_ratio) * 100.0) : 100.0;
+            const float export_ms = std::isfinite(g_export_ui.last_export_ms) ? g_export_ui.last_export_ms : 0.0f;
+
+            ImGui::Text("Entries: %u  |  Exports: %u  |  Time: %.2f ms",
+                        g_export_ui.pak_entry_count, g_export_ui.export_count, static_cast<double>(export_ms));
+            ImGui::Text("Size: %.1f KB -> %.1f KB (%.1f%%)", raw_kb, packed_kb, ratio_pct);
+
+            const bool crc_ok = (g_export_ui.pak_crc_ok != 0u);
+            ImGui::TextColored(
+                crc_ok ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.95f, 0.34f, 0.38f, 1.0f),
+                crc_ok ? "CRC32: OK" : "CRC32: ERR");
+            ImGui::SameLine();
+            const bool mmap_on = (g_export_ui.pak_mmap_active != 0u);
+            ImGui::TextColored(
+                mmap_on ? ImVec4(0.22f, 0.74f, 0.97f, 1.0f) : ImVec4(0.68f, 0.72f, 0.80f, 1.0f),
+                mmap_on ? "  |  mmap_ro: ZERO-COPY" : "  |  buffer: COPY");
+
+            ImGui::Separator();
+            auto draw_ready_badge = [](const char* label, uint8_t ready_flag) {
+                const bool ready = (ready_flag != 0u);
+                ImGui::TextColored(
+                    ready ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.62f, 0.66f, 0.74f, 1.0f),
+                    "[%s] %s", ready ? "READY" : "PEND ", label);
+            };
+            draw_ready_badge("WIN11 X64 DX12", g_export_ui.win_ir_ready);
+            draw_ready_badge("LINUX X64", g_export_ui.linux_ready);
+            draw_ready_badge("MACOS ARM64", g_export_ui.mac_ir_ready);
+            draw_ready_badge("WASM32 WEBGPU", g_export_ui.wasm_ir_ready);
+
+            if (ImGui::Button("Export Bundle")) {
+                g_export_ui.act_run_export = 1u;
+                g_m5_ui_pending.act_run_export = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Verify .bpak")) {
+                g_export_ui.act_verify_pak = 1u;
+                g_m5_ui_pending.act_verify_pak = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("Export & .bpak telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
     ImGui::Render();
 }
 
@@ -3528,6 +3756,49 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_world_ui = WorldStudioState{};
     g_has_world_ui = false;
     g_world_ui_pending = PendingWorldUiEdits{};
+    g_frame_history_ms.reserve(kMaxFrameHistory);
+    g_frame_history_ms.clear();
+    g_prof_ui = ProfilerState{};
+    g_export_ui = ExportPakState{};
+    g_has_prof_ui = false;
+    g_has_export_ui = false;
+    g_m5_ui_pending = PendingM5UiEdits{};
+    g_last_gpu_pbr_us = 0.0f;
+    g_last_gpu_post_us = 0.0f;
+    for (UINT i = 0u; i < kFramesInFlight; ++i) {
+        g_frame_has_timestamps[i] = false;
+    }
+
+    g_timestamp_freq = 0u;
+    if (g_queue) {
+        uint64_t freq = 0u;
+        if (SUCCEEDED(g_queue->GetTimestampFrequency(&freq)) && freq > 0u) {
+            g_timestamp_freq = freq;
+        }
+    }
+    D3D12_QUERY_HEAP_DESC qh_desc = {};
+    qh_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qh_desc.Count = kTotalTimestampQueries;
+    qh_desc.NodeMask = 0u;
+    if (SUCCEEDED(g_device->CreateQueryHeap(&qh_desc, IID_PPV_ARGS(&g_timestamp_heap)))) {
+        D3D12_HEAP_PROPERTIES rb_heap = {};
+        rb_heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rb_desc = {};
+        rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rb_desc.Width = static_cast<UINT64>(kTotalTimestampQueries) * sizeof(uint64_t);
+        rb_desc.Height = 1u;
+        rb_desc.DepthOrArraySize = 1u;
+        rb_desc.MipLevels = 1u;
+        rb_desc.SampleDesc.Count = 1u;
+        rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_device->CreateCommittedResource(
+                &rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                IID_PPV_ARGS(&g_timestamp_readback)))) {
+            g_timestamp_heap->Release();
+            g_timestamp_heap = nullptr;
+        }
+    }
 
     g_device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g_frames[0].cmd_alloc, nullptr, IID_PPV_ARGS(&g_cmd));
     g_cmd->Close();
@@ -3747,6 +4018,26 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     FrameContext& fc = g_frames[frame_idx];
     // Wait only on this frame slot's fence (3-frame-in-flight ring, zero per-frame WaitForGpuIdle stall).
     WaitForFenceValue(fc.fence_value);
+    if (g_frame_has_timestamps[frame_idx] && g_timestamp_readback && g_timestamp_freq > 0u) {
+        const UINT q_base = frame_idx * kQueriesPerFrame;
+        const SIZE_T byte_off = static_cast<SIZE_T>(q_base) * sizeof(uint64_t);
+        const D3D12_RANGE read_range = { byte_off, byte_off + 4u * sizeof(uint64_t) };
+        uint8_t* mapped = nullptr;
+        if (SUCCEEDED(g_timestamp_readback->Map(0u, &read_range, reinterpret_cast<void**>(&mapped))) && mapped) {
+            uint64_t ts[4] = {};
+            std::memcpy(ts, mapped + byte_off, sizeof(ts));
+            const D3D12_RANGE empty_write = { 0u, 0u };
+            g_timestamp_readback->Unmap(0u, &empty_write);
+            const double inv_freq_us = 1000000.0 / static_cast<double>(g_timestamp_freq);
+            if (ts[1] >= ts[0]) {
+                g_last_gpu_pbr_us = static_cast<float>(static_cast<double>(ts[1] - ts[0]) * inv_freq_us);
+            }
+            if (ts[3] >= ts[2]) {
+                g_last_gpu_post_us = static_cast<float>(static_cast<double>(ts[3] - ts[2]) * inv_freq_us);
+            }
+        }
+        g_frame_has_timestamps[frame_idx] = false;
+    }
     DrainRetiredResources(false);
 
     PostProcessConfig cfg = {};
@@ -3796,6 +4087,8 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     cb.light2d_count = static_cast<uint32_t>(clamped_lights2d);
     cb.viewport_w = static_cast<float>(g_width);
     cb.viewport_h = static_cast<float>(g_height);
+    // cb_pad0 carries world_mode flag (1.0 = open-world daytime sky gradient, 0.0 = studio sky).
+    cb.cb_pad0 = (g_has_world_ui && g_world_ui.world_mode != 0u) ? 1.0f : 0.0f;
     std::memcpy(fc.cb_mapped, &cb, sizeof(FrameCbData));
 
     if (clamped_inst > 0u) {
@@ -3866,6 +4159,11 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
 
     const float clear_pick[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     g_cmd->ClearRenderTargetView(pick_rtv, clear_pick, 0u, nullptr);
+
+    const UINT q_base = frame_idx * kQueriesPerFrame;
+    if (g_timestamp_heap && g_timestamp_readback) {
+        g_cmd->EndQuery(g_timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, q_base + 0u);
+    }
 
     if (is_2d) {
         const float fog_sum = cfg.fog_r + cfg.fog_g + cfg.fog_b;
@@ -4007,7 +4305,13 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         g_cmd->ResourceBarrier(5u, to_rt);
     } else {
         // Single-pass Forward+ PBR path.
-        const float clear_color[4] = { 0.05f, 0.06f, 0.09f, 1.0f };
+        const bool world_sky = (g_has_world_ui && g_world_ui.world_mode != 0u);
+        const float clear_color[4] = {
+            world_sky ? 0.36f : 0.05f,
+            world_sky ? 0.62f : 0.06f,
+            world_sky ? 0.88f : 0.09f,
+            1.0f,
+        };
         g_cmd->ClearRenderTargetView(color_rtv, clear_color, 0u, nullptr);
         g_cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
 
@@ -4044,6 +4348,11 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             g_cmd->IASetIndexBuffer(&mesh.ib_view);
             g_cmd->DrawIndexedInstanced(mesh.index_count, 1u, 0u, 0, 0u);
         }
+    }
+
+    if (g_timestamp_heap && g_timestamp_readback) {
+        g_cmd->EndQuery(g_timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, q_base + 1u);
+        g_cmd->EndQuery(g_timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, q_base + 2u);
     }
 
     // M4 GPU Compute particle simulation + reverse-Z 3D debug lines + additive particle billboards.
@@ -4153,6 +4462,18 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
     g_cmd->OMSetRenderTargets(1u, &color_rtv, FALSE, nullptr);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_cmd);
 
+    if (g_timestamp_heap && g_timestamp_readback) {
+        g_cmd->EndQuery(g_timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, q_base + 3u);
+        g_cmd->ResolveQueryData(
+            g_timestamp_heap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            q_base,
+            4u,
+            g_timestamp_readback,
+            static_cast<UINT64>(q_base) * sizeof(uint64_t));
+        g_frame_has_timestamps[frame_idx] = true;
+    }
+
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     g_cmd->ResourceBarrier(1u, &barrier);
@@ -4209,6 +4530,79 @@ void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particl
         g_world_ui_pending = PendingWorldUiEdits{};
         g_world_ui = WorldStudioState{};
         g_has_world_ui = false;
+    }
+}
+
+void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count,
+                         ProfilerState* prof_ui, ExportPakState* export_ui) {
+    g_frame_history_ms.clear();
+    if (frame_history_ms && history_count > 0u) {
+        const size_t n = std::min<size_t>(history_count, kMaxFrameHistory);
+        for (size_t i = 0u; i < n; ++i) {
+            const float v = frame_history_ms[i];
+            g_frame_history_ms.push_back((std::isfinite(v) && v >= 0.0f) ? v : 0.0f);
+        }
+    }
+
+    if (prof_ui) {
+        // Clear incoming one-shot flags first, then apply pending ImGui edits/actions
+        // and write back real DX12 hardware GPU timestamp query pass timings.
+        prof_ui->act_export_trace = 0u;
+        prof_ui->act_reset_stats = 0u;
+        if (g_m5_ui_pending.dirty_recording) {
+            prof_ui->recording = g_m5_ui_pending.recording;
+        }
+        if (g_m5_ui_pending.act_export_trace != 0u) {
+            prof_ui->act_export_trace = 1u;
+        }
+        if (g_m5_ui_pending.act_reset_stats != 0u) {
+            prof_ui->act_reset_stats = 1u;
+        }
+        prof_ui->span_us[6] = g_last_gpu_pbr_us;
+        prof_ui->span_us[7] = g_last_gpu_post_us;
+        prof_ui->gpu_frame_us = g_last_gpu_pbr_us + g_last_gpu_post_us;
+        g_m5_ui_pending.dirty_recording = false;
+        g_m5_ui_pending.act_export_trace = 0u;
+        g_m5_ui_pending.act_reset_stats = 0u;
+        g_prof_ui = *prof_ui;
+        g_has_prof_ui = true;
+    } else {
+        g_m5_ui_pending.dirty_recording = false;
+        g_m5_ui_pending.act_export_trace = 0u;
+        g_m5_ui_pending.act_reset_stats = 0u;
+        g_prof_ui = ProfilerState{};
+        g_has_prof_ui = false;
+    }
+
+    if (export_ui) {
+        // Clear incoming one-shot flags first, then apply pending ImGui edits/actions.
+        export_ui->act_run_export = 0u;
+        export_ui->act_verify_pak = 0u;
+        if (g_m5_ui_pending.dirty_target_platform) {
+            export_ui->target_platform = g_m5_ui_pending.target_platform;
+        }
+        if (g_m5_ui_pending.dirty_codec_mode) {
+            export_ui->codec_mode = g_m5_ui_pending.codec_mode;
+        }
+        if (g_m5_ui_pending.act_run_export != 0u) {
+            export_ui->act_run_export = 1u;
+        }
+        if (g_m5_ui_pending.act_verify_pak != 0u) {
+            export_ui->act_verify_pak = 1u;
+        }
+        g_m5_ui_pending.dirty_target_platform = false;
+        g_m5_ui_pending.dirty_codec_mode = false;
+        g_m5_ui_pending.act_run_export = 0u;
+        g_m5_ui_pending.act_verify_pak = 0u;
+        g_export_ui = *export_ui;
+        g_has_export_ui = true;
+    } else {
+        g_m5_ui_pending.dirty_target_platform = false;
+        g_m5_ui_pending.dirty_codec_mode = false;
+        g_m5_ui_pending.act_run_export = 0u;
+        g_m5_ui_pending.act_verify_pak = 0u;
+        g_export_ui = ExportPakState{};
+        g_has_export_ui = false;
     }
 }
 
@@ -4314,6 +4708,14 @@ void gfx_shutdown(void) {
     if (g_pso_3d_wire) { g_pso_3d_wire->Release(); g_pso_3d_wire = nullptr; }
     if (g_pso_3d) { g_pso_3d->Release(); g_pso_3d = nullptr; }
     if (g_root_sig_3d) { g_root_sig_3d->Release(); g_root_sig_3d = nullptr; }
+    if (g_timestamp_readback) { g_timestamp_readback->Release(); g_timestamp_readback = nullptr; }
+    if (g_timestamp_heap) { g_timestamp_heap->Release(); g_timestamp_heap = nullptr; }
+    g_timestamp_freq = 0u;
+    for (UINT i = 0u; i < kFramesInFlight; ++i) {
+        g_frame_has_timestamps[i] = false;
+    }
+    g_last_gpu_pbr_us = 0.0f;
+    g_last_gpu_post_us = 0.0f;
     if (g_srv_heap) { g_srv_heap->Release(); g_srv_heap = nullptr; }
     if (g_dsv_heap) { g_dsv_heap->Release(); g_dsv_heap = nullptr; }
     if (g_fence) { g_fence->Release(); g_fence = nullptr; }
@@ -4330,6 +4732,12 @@ void gfx_shutdown(void) {
     g_world_ui = WorldStudioState{};
     g_has_world_ui = false;
     g_world_ui_pending = PendingWorldUiEdits{};
+    g_frame_history_ms.clear();
+    g_prof_ui = ProfilerState{};
+    g_export_ui = ExportPakState{};
+    g_has_prof_ui = false;
+    g_has_export_ui = false;
+    g_m5_ui_pending = PendingM5UiEdits{};
     g_srv_free_list.clear();
 }
 

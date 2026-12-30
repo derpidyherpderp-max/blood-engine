@@ -1,0 +1,13 @@
+/// Pure-Blood `.bpak` compressed virtual asset bundle VFS (`pkg/lz4`, `std.compress.zstd`, Store, IEEE CRC32, `std.ReadMap` `mmap_ro`) (Milestone 5).
+Package {
+    name: "blood_pak"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "lz4", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

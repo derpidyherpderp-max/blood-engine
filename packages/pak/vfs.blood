@@ -1,0 +1,78 @@
+/// Multi-archive `.bpak` virtual filesystem overlay with latest-mount priority.
+namespace blood_pak
+
+/// Linear overlay stack of mounted `.bpak` archives; later mounts shadow earlier ones.
+pub linear struct PakVfs {
+    priv archives: Vec<PakArchive>,
+}
+
+/// Creates an empty `PakVfs` with no mounted archives.
+pub fn PakVfs.new() -> PakVfs {
+    PakVfs { archives: Vec.new_linear() }
+}
+
+/// Mounts `pak` on top of the overlay stack so its entries override earlier mounts.
+pub fn PakVfs.mount(mut vfs: PakVfs, move pak: PakArchive) {
+    vfs.archives.push_linear(move pak)
+}
+
+/// Returns the sum of TOC entry counts across all mounted archives (including shadowed entries).
+pub fn PakVfs.total_entries(vfs: PakVfs) -> u64 {
+    let total = 0u64
+    let views = vfs.archives.view_linear()
+    for i in 0..views.len() {
+        total += views[i].entry_count()
+    }
+    total
+}
+
+/// Returns `true` if `path` exists in any mounted archive.
+pub fn PakVfs.exists(vfs: PakVfs, path: view str) -> bool {
+    let views = vfs.archives.view_linear()
+    let i = views.len()
+    while i > 0u64 {
+        i -= 1u64
+        if views[i].find_entry_index(path) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads and CRC32-verifies `path` from the most recently mounted archive containing it, appending into `out`.
+pub fn PakVfs.read_into(
+    vfs: PakVfs,
+    path: view str,
+    mut out: Vec<u8>,
+) -> u64 fails { PakError } {
+    let views = vfs.archives.view_linear()
+    let i = views.len()
+    while i > 0u64 {
+        i -= 1u64
+        if views[i].find_entry_index(path) is .Some(_) {
+            return views[i].read_entry_into(path, mut out)?
+        }
+    }
+    fail PakError.new(.EntryNotFound, "entry not found in any mounted .bpak archive")
+}
+
+/// Closes every mounted archive and consumes `vfs`, reporting the first close error if any occurred.
+pub fn PakVfs.close_all(move vfs: PakVfs) fails { PakError } {
+    let PakVfs { archives } = vfs
+    let first_err: Option<PakError> = .None
+    Vec.drain_with(move archives) { move pak =>
+        let _r = try {
+            pak.close()?
+        } catch {
+            e => {
+                if first_err is .None {
+                    first_err = .Some(e)
+                }
+            }
+        }
+    }
+    match first_err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}

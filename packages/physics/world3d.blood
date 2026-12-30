@@ -281,7 +281,7 @@ pub fn PhysicsWorld3D.set_heightfield(mut w: PhysicsWorld3D, move hf: Heightfiel
         w.heightfields.push(hf)
     } else {
         try {
-            let _old = std.Vec.replace(mut w.heightfields, 0u64, move hf)?
+            let _old = Vec.replace(mut w.heightfields, 0u64, move hf)?
         } catch {
             std.NotFound { .. } => assert false
         }

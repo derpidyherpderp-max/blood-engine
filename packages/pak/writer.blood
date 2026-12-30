@@ -1,0 +1,216 @@
+/// Deterministic `.bpak` archive builder supporting Store, LZ4, and Zstd codecs with automatic Store fallback.
+namespace blood_pak
+
+priv struct PakPendingEntry {
+    priv path: str,
+    priv raw: Vec<u8>,
+    priv codec: PakCodec,
+}
+
+/// Accumulates virtual asset entries and serializes them into a deterministic `.bpak` archive.
+pub struct PakBuilder {
+    priv entries: Vec<PakPendingEntry>,
+}
+
+/// Creates an empty `PakBuilder`.
+pub fn PakBuilder.new() -> PakBuilder {
+    PakBuilder { entries: Vec.new() }
+}
+
+/// Normalizes `path`, rejects duplicates, and queues `data` for packing with `codec`.
+pub fn PakBuilder.add_entry(
+    mut b: PakBuilder,
+    path: str,
+    data: [u8],
+    codec: PakCodec,
+) fails { PakError } {
+    let norm = normalize_virtual_path(path)?
+    if data.len() > BPAK_MAX_ENTRY_RAW_BYTES {
+        fail PakError.new(.InvalidPath, "entry payload exceeds maximum .bpak size")
+    }
+    for existing in b.entries {
+        if existing.path == norm {
+            let msg = std.text.concat("duplicate virtual path: ", norm)
+            fail PakError.new(.DuplicatePath, msg)
+        }
+    }
+    let raw: Vec<u8> = Vec.with_capacity_u8(data.len())
+    raw.push_bytes(data)
+    b.entries.push(PakPendingEntry { path: move norm, raw: move raw, codec })
+}
+
+priv fn sift_down(entries: [PakPendingEntry], mut order: [u64], start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_idx = root
+        if cmp_str_bytes(entries[order[swap_idx]].path, entries[order[left]].path) == .Less {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end
+            && cmp_str_bytes(entries[order[swap_idx]].path, entries[order[right]].path) == .Less
+        {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_entry_order(entries: [PakPendingEntry]) -> Vec<u64> {
+    let n = entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n < 2u64 {
+        return order
+    }
+    let slice = order.view_of_mut()
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down(entries, mut slice, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = slice[0u64]
+        slice[0u64] = slice[end]
+        slice[end] = tmp
+        sift_down(entries, mut slice, 0u64, end)
+    }
+    order
+}
+
+priv fn build_with_summary(b: PakBuilder) -> (Vec<u8>, PakBuildSummary) fails { PakError } {
+    let count = b.entries.len()
+    if count > 0xFFFF_FFFFu64 {
+        fail PakError.new(.InvalidPath, "archive entry count exceeds u32 maximum")
+    }
+    let order = sort_entry_order(b.entries.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(BPAK_HEADER_BYTES + count * 64u64)
+    // Reserve 32-byte header; patched once TOC offset, size, and CRC32 are known.
+    out.resize(BPAK_HEADER_BYTES, 0u8)
+
+    let toc: Vec<PakTocEntry> = Vec.with_capacity(count)
+    let raw_total = 0u64
+    let packed_total = 0u64
+
+    for idx in order {
+        let entry = b.entries[idx]
+        let raw_view = entry.raw.view_of()
+        let raw_len = raw_view.len()
+        let raw_crc = crc32_ieee(raw_view)
+        let offset = out.len()
+
+        let final_codec = PakCodec.Store
+        let packed_len = raw_len
+        match entry.codec {
+            .Store => {
+                out.push_bytes(raw_view)
+            }
+            .Lz4 => {
+                let comp = lz4.compress_frame(raw_view)
+                if comp.len() < raw_len {
+                    final_codec = .Lz4
+                    packed_len = comp.len()
+                    out.push_bytes(comp.view_of())
+                } else {
+                    out.push_bytes(raw_view)
+                }
+            }
+            .Zstd => {
+                let comp = std.compress.zstd.compress(raw_view)
+                if comp.len() < raw_len {
+                    final_codec = .Zstd
+                    packed_len = comp.len()
+                    out.push_bytes(comp.view_of())
+                } else {
+                    out.push_bytes(raw_view)
+                }
+            }
+        }
+
+        raw_total += raw_len
+        packed_total += packed_len
+        toc.push(PakTocEntry {
+            path: entry.path.clone(),
+            offset,
+            packed_size: packed_len,
+            raw_size: raw_len,
+            raw_crc32: raw_crc,
+            codec: final_codec,
+        })
+    }
+
+    let toc_offset = out.len()
+    for te in toc {
+        let plen = te.path.len()
+        if plen > 0xFFFF_FFFFu64 {
+            fail PakError.new(.InvalidPath, "virtual path length exceeds u32 maximum")
+        }
+        out.push_u32_le(plen.to_u32())
+        out.push_str(te.path)
+        out.push_u64_le(te.offset)
+        out.push_u64_le(te.packed_size)
+        out.push_u64_le(te.raw_size)
+        out.push_u32_le(te.raw_crc32)
+        out.push_byte(te.codec.to_u8())
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    }
+
+    let toc_size = out.len() - toc_offset
+    let toc_crc = crc32_ieee(out.view_range(toc_offset, out.len()))
+    let entry_count = count.to_u32()
+
+    out.copy_from_slice(0u64, BPAK_MAGIC, 0u64, 5u64)
+    out.set(5u64, BPAK_VERSION)
+    out.put_u16_le(6u64, 0u16)
+    out.put_u32_le(8u64, entry_count)
+    out.put_u64_le(12u64, toc_offset)
+    out.put_u64_le(20u64, toc_size)
+    out.put_u32_le(28u64, toc_crc)
+
+    let file_bytes = out.len()
+    let summary = PakBuildSummary {
+        entry_count,
+        raw_bytes: raw_total,
+        packed_bytes: packed_total,
+        file_bytes,
+        toc_crc32: toc_crc,
+    }
+    (out.into_vec(), summary)
+}
+
+/// Builds the complete deterministic `.bpak` archive into an owned byte buffer.
+pub fn PakBuilder.build_bytes(b: PakBuilder) -> Vec<u8> fails { PakError } {
+    let (bytes, _summary) = build_with_summary(b)?
+    bytes
+}
+
+/// Builds the `.bpak` archive and writes it atomically to `out_path`, returning size and CRC32 metrics.
+pub fn PakBuilder.write_file(
+    b: PakBuilder,
+    out_path: str,
+) -> PakBuildSummary needs { std.sys.Fs } fails { PakError } {
+    let (bytes, summary) = build_with_summary(b)?
+    try {
+        std.sys.Fs.write_atomic(out_path, bytes.view_of())?
+    } catch {
+        e => fail io_error_to_pak(e),
+    }
+    summary
+}

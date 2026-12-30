@@ -1,4 +1,4 @@
-/// Core Blood Engine Studio editor application (Milestone 3).
+/// Core Blood Engine Studio editor application (Milestone 5).
 Package {
     name: "blood_editor"
     version: "0.1.0"
@@ -17,6 +17,9 @@ Package {
         Dep { name: "blood_world", caps: [.Fs] }
         Dep { name: "blood_ai" }
         Dep { name: "blood_ui_game" }
+        Dep { name: "blood_pak", caps: [.Fs] }
+        Dep { name: "blood_profiler" }
+        Dep { name: "blood_export", caps: [.Fs] }
         Dep { name: "math", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]

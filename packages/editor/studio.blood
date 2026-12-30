@@ -69,7 +69,8 @@ pub const TEX_TERRAIN_SPLAT: u32 = 14u32
 pub const WORLD_TERRAIN_SIZE: f32 = 48.0
 pub const WORLD_TERRAIN_RES_FULL: u32 = 49u32
 pub const WORLD_TERRAIN_RES_LITE: u32 = 17u32
-pub const WORLD_SPLAT_TEX_SIZE: u32 = 256u32
+pub const WORLD_SPLAT_TEX_SIZE: u32 = 512u32
+pub const WORLD_SPLAT_TEX_SIZE_LITE: u32 = 128u32
 pub const WORLD_EROSION_FULL: u32 = 1800u32
 pub const WORLD_EROSION_LITE: u32 = 40u32
 pub const WORLD_SEED: u32 = 0xB100_D404u32
@@ -84,7 +85,7 @@ pub enum UiIoAction {
     Load,
 }
 
-/// Pre-allocated scratch buffers, M2/M3 subsystem state, and render toggles reused across frames
+/// Pre-allocated scratch buffers, M2/M3/M4/M5 subsystem state, and render toggles reused across frames
 /// for strictly zero-allocation warm extraction and simulation.
 pub struct EditorBuffers {
     pub instances: Vec<blood_abi.RenderInstance>,
@@ -169,6 +170,14 @@ pub struct EditorBuffers {
     pub brush_radius: f32,
     pub brush_mode: u8,
     pub erosion_iters: u32,
+    pub splat_tex_size: u32,
+    pub profiler: blood_profiler.FrameProfiler,
+    pub export_state: blood_abi.ExportPakState,
+    pub last_trace_events: u32,
+    pub export_target_sel: u8,
+    pub export_codec_sel: u8,
+    pub last_gpu_pbr_us: f32,
+    pub last_gpu_post_us: f32,
 }
 
 /// Builds the deterministic 4-second showcase sequence animating torus spin, orb bob, and torch pulse.
@@ -574,50 +583,45 @@ pub fn sync_physics_3d_to_scene(mut scene: blood_scene.SceneDoc, bufs: EditorBuf
     }
 }
 
-/// Steps Milestone 3 warm simulation paths (3D/2D physics, Blueprint VM, and audio mixer block) with zero heap allocations.
-pub fn step_m3_hot_sim(
-    mut scene: blood_scene.SceneDoc,
-    mut bufs: EditorBuffers,
-    dt: f32,
-    run_physics: bool,
-) {
-    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.1 { dt } else { blood_scene.DEFAULT_FIXED_DT }
-    bufs.elapsed_s = bufs.elapsed_s + safe_dt
+priv fn sanitize_sim_dt(dt: f32) -> f32 {
+    if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.1 { dt } else { blood_scene.DEFAULT_FIXED_DT }
+}
 
-    if run_physics {
-        bufs.physics_active = 1u8
-        bufs.physics_3d.step(safe_dt)
-        sync_physics_3d_to_scene(mut scene, bufs)
-        bufs.physics_3d.drain_events(mut bufs.phys_events)
+priv fn step_m3_physics(mut scene: blood_scene.SceneDoc, mut bufs: EditorBuffers, safe_dt: f32) {
+    bufs.physics_active = 1u8
+    bufs.physics_3d.step(safe_dt)
+    sync_physics_3d_to_scene(mut scene, bufs)
+    bufs.physics_3d.drain_events(mut bufs.phys_events)
 
-        let strong_impact = false
-        for ev in bufs.phys_events {
-            if ev.impulse > 0.4 {
-                strong_impact = true
-            }
+    let strong_impact = false
+    for ev in bufs.phys_events {
+        if ev.impulse > 0.4 {
+            strong_impact = true
         }
-        if bufs.sfx_cooldown_steps > 0u32 {
-            bufs.sfx_cooldown_steps = bufs.sfx_cooldown_steps - 1u32
-        } else if strong_impact {
-            let _v = bufs.audio.play_sfx_3d(
-                blood_audio.SFX_IMPACT,
-                blood_audio.BUS_SFX,
-                math.Vec3.new(0.0, 1.0, 0.0),
-                math.Vec3.ZERO,
-                0.55,
-                1.0,
-                24.0,
-                1.0,
-                0.35,
-                false,
-            )
-            bufs.sfx_cooldown_steps = 10u32
-        }
-
-        bufs.physics_2d.step(safe_dt)
-        bufs.physics_2d.drain_events(mut bufs.phys_events)
+    }
+    if bufs.sfx_cooldown_steps > 0u32 {
+        bufs.sfx_cooldown_steps = bufs.sfx_cooldown_steps - 1u32
+    } else if strong_impact {
+        let _v = bufs.audio.play_sfx_3d(
+            blood_audio.SFX_IMPACT,
+            blood_audio.BUS_SFX,
+            math.Vec3.new(0.0, 1.0, 0.0),
+            math.Vec3.ZERO,
+            0.55,
+            1.0,
+            24.0,
+            1.0,
+            0.35,
+            false,
+        )
+        bufs.sfx_cooldown_steps = 10u32
     }
 
+    bufs.physics_2d.step(safe_dt)
+    bufs.physics_2d.drain_events(mut bufs.phys_events)
+}
+
+priv fn step_m3_script(mut bufs: EditorBuffers, safe_dt: f32) {
     try {
         bufs.bp_vm.exec_tick(bufs.bp_program, safe_dt, bufs.elapsed_s, bufs.orb_entity_id)?
     } catch {
@@ -625,9 +629,49 @@ pub fn step_m3_hot_sim(
             push_log(mut bufs.logs, LOG_LEVEL_WARN, msg)
         },
     }
+}
 
+priv fn step_m3_audio(mut bufs: EditorBuffers) {
     let blk_view = bufs.audio_block.view_of_mut()
     bufs.audio.mix_block(mut blk_view)
+}
+
+/// Steps Milestone 3 warm simulation paths (3D/2D physics, Blueprint VM, and audio mixer block) with zero heap allocations.
+pub fn step_m3_hot_sim(
+    mut scene: blood_scene.SceneDoc,
+    mut bufs: EditorBuffers,
+    dt: f32,
+    run_physics: bool,
+) {
+    let safe_dt = sanitize_sim_dt(dt)
+    bufs.elapsed_s = bufs.elapsed_s + safe_dt
+    if run_physics {
+        step_m3_physics(mut scene, mut bufs, safe_dt)
+    }
+    step_m3_script(mut bufs, safe_dt)
+    step_m3_audio(mut bufs)
+}
+
+/// Instrumented Milestone 3 simulation step recording `SPAN_PHYSICS`, `SPAN_SCRIPT`, and `SPAN_AUDIO` in `bufs.profiler`.
+pub fn step_m3_hot_sim_profiled(
+    mut scene: blood_scene.SceneDoc,
+    mut bufs: EditorBuffers,
+    dt: f32,
+    run_physics: bool,
+) {
+    let safe_dt = sanitize_sim_dt(dt)
+    bufs.elapsed_s = bufs.elapsed_s + safe_dt
+    if run_physics {
+        bufs.profiler.begin_span(blood_profiler.SPAN_PHYSICS)
+        step_m3_physics(mut scene, mut bufs, safe_dt)
+        bufs.profiler.end_span(blood_profiler.SPAN_PHYSICS)
+    }
+    bufs.profiler.begin_span(blood_profiler.SPAN_SCRIPT)
+    step_m3_script(mut bufs, safe_dt)
+    bufs.profiler.end_span(blood_profiler.SPAN_SCRIPT)
+    bufs.profiler.begin_span(blood_profiler.SPAN_AUDIO)
+    step_m3_audio(mut bufs)
+    bufs.profiler.end_span(blood_profiler.SPAN_AUDIO)
 }
 
 /// Constructs a lightweight Surface Nets cave arch mesh for fast VM tests when `full_world` is false.
@@ -695,8 +739,8 @@ priv fn build_world_crowd(
     full_world: bool,
 ) -> blood_ai.CrowdSim {
     let sim = blood_ai.CrowdSim.new(16u64)
-    let ts: [f32; 6] = [0.16, 0.24, 0.34, 0.44, 0.56, 0.66]
-    let x_offs: [f32; 6] = [-0.65, 0.65, -0.55, 0.60, -0.45, 0.50]
+    let ts: [f32; 6] = [0.21, 0.24, 0.34, 0.44, 0.56, 0.66]
+    let x_offs: [f32; 6] = [-0.42, 0.65, -0.55, 0.60, -0.45, 0.50]
     let goal_ts: [f32; 6] = [0.82, 0.80, 0.78, 0.76, 0.84, 0.86]
     for i in 0..WORLD_CROWD_COUNT {
         let p = spline_road.eval_pos(ts[i])
@@ -909,10 +953,18 @@ priv fn build_editor_buffers(
         brush_radius: 4.0,
         brush_mode: 0u8,
         erosion_iters,
+        splat_tex_size: if full_world { WORLD_SPLAT_TEX_SIZE } else { WORLD_SPLAT_TEX_SIZE_LITE },
+        profiler: blood_profiler.FrameProfiler.new(),
+        export_state: default_export_pak_state(),
+        last_trace_events: 0u32,
+        export_target_sel: blood_export.ExportTarget.to_u8(.LinuxX64),
+        export_codec_sel: blood_pak.PakCodec.to_u8(.Lz4),
+        last_gpu_pbr_us: 0.0,
+        last_gpu_post_us: 0.0,
     }
     populate_physics_2d(mut buffers)
     populate_builtin_assets(mut buffers.assets)
-    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M4 initialized (Open-World + FX + AI/NavMesh + UI + Input)")
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M5 initialized (Open-World + Pak + Profiler + Export)")
     buffers
 }
 
@@ -994,6 +1046,13 @@ pub fn pack_label_72(s: view str) -> [u8; 72] {
 /// Packs a UTF-8 view into a NUL-terminated 128-byte ABI console message buffer.
 pub fn pack_text_128(s: view str) -> [u8; 128] {
     let out: [u8; 128] = [0u8; 128]
+    pack_utf8_into(s, mut out)
+    out
+}
+
+/// Packs a UTF-8 view into a NUL-terminated 48-byte ABI export bundle name buffer.
+pub fn pack_bundle_name_48(s: view str) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
     pack_utf8_into(s, mut out)
     out
 }
@@ -1128,6 +1187,22 @@ priv fn populate_builtin_assets(mut assets: Vec<blood_abi.AssetEntry>) {
             pad2: 0u8,
             id: m4_ids[i],
             label: pack_label_72(m4_labels[i]),
+        })
+    }
+    let m5_ids: [u32; 3] = [40u32, 41u32, 42u32]
+    let m5_labels: [str; 3] = [
+        "builtin://export/game.bpak",
+        "builtin://profiler/chrome_trace.json",
+        "builtin://export/index.html (WebGPU)",
+    ]
+    for i in 0..3u64 {
+        assets.push(blood_abi.AssetEntry {
+            kind: ASSET_KIND_OTHER,
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+            id: m5_ids[i],
+            label: pack_label_72(m5_labels[i]),
         })
     }
 }
@@ -2467,7 +2542,7 @@ pub fn apply_m3_ui(
         bufs.plugin_reload_count = bufs.plugin_reload_count + 1u32
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Plugin reload requested")
     }
-    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 2u8 {
+    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 4u8 {
         script_ui.hud_overlay_mode
     } else {
         0u8
@@ -2583,27 +2658,17 @@ pub fn populate_open_world_lights(bufs: EditorBuffers, mut out: Vec<blood_abi.Gp
     })
 }
 
-/// Steps Milestone 4 warm simulation paths (partition focus, foliage wind, SIMD particles,
-/// crowd RVO, behavior tree, input mapping, retained UI layout/extract, and NavMesh debug lines)
-/// with strictly zero heap allocations on pre-reserved `bufs`.
-pub fn step_m4_hot_sim(
-    mut bufs: EditorBuffers,
-    dt: f32,
-    input: blood_abi.InputSnapshot,
-    vp_w: f32,
-    vp_h: f32,
-) {
-    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.1 { dt } else { blood_scene.DEFAULT_FIXED_DT }
-    bufs.world_partition.update_focus(bufs.world_cam_pos.x, bufs.world_cam_pos.z, 26.0)
+priv fn step_m4_particles(mut bufs: EditorBuffers, safe_dt: f32) {
     blood_world.update_foliage_wind(bufs.foliage.view_of(), bufs.elapsed_s, bufs.wind_strength, mut bufs.foliage_sway)
-
     if bufs.show_particles != 0u8 {
         bufs.particles.step_simd(safe_dt)
         bufs.particles.extract_instances(mut bufs.particle_instances)
     } else {
         bufs.particle_instances.clear()
     }
+}
 
+priv fn step_m4_ai(mut bufs: EditorBuffers, safe_dt: f32, input: blood_abi.InputSnapshot) {
     let cell = bufs.terrain.cell_size()
     bufs.crowd.step(
         safe_dt,
@@ -2616,18 +2681,62 @@ pub fn step_m4_hot_sim(
     )
     let _bt_st = bufs.bt_runner.tick(bufs.bt, mut bufs.bt_bb, safe_dt)
     bufs.input_map.evaluate_from_snapshot(input)
+}
 
+priv fn step_m4_ui_nav(mut bufs: EditorBuffers, vp_w: f32, vp_h: f32) {
     if bufs.show_game_ui != 0u8 {
         bufs.game_ui.compute_layout(vp_w, vp_h)
         bufs.game_ui.extract_quads(mut bufs.ui_quads)
     } else {
         bufs.ui_quads.clear()
     }
-
     bufs.debug_lines.clear()
     if bufs.show_navmesh != 0u8 {
         blood_ai.extract_debug_lines(bufs.navmesh, bufs.nav_path.view_of(), mut bufs.debug_lines)
     }
+}
+
+/// Steps Milestone 4 warm simulation paths (partition focus, foliage wind, SIMD particles,
+/// crowd RVO, behavior tree, input mapping, retained UI layout/extract, and NavMesh debug lines)
+/// with strictly zero heap allocations on pre-reserved `bufs`.
+pub fn step_m4_hot_sim(
+    mut bufs: EditorBuffers,
+    dt: f32,
+    input: blood_abi.InputSnapshot,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let safe_dt = sanitize_sim_dt(dt)
+    bufs.world_partition.update_focus(bufs.world_cam_pos.x, bufs.world_cam_pos.z, 26.0)
+    step_m4_particles(mut bufs, safe_dt)
+    step_m4_ai(mut bufs, safe_dt, input)
+    step_m4_ui_nav(mut bufs, vp_w, vp_h)
+}
+
+/// Instrumented Milestone 4 simulation step recording `SPAN_EXTRACT`, `SPAN_PARTICLES`, and `SPAN_AI` in `bufs.profiler`.
+pub fn step_m4_hot_sim_profiled(
+    mut bufs: EditorBuffers,
+    dt: f32,
+    input: blood_abi.InputSnapshot,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let safe_dt = sanitize_sim_dt(dt)
+    bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+    bufs.world_partition.update_focus(bufs.world_cam_pos.x, bufs.world_cam_pos.z, 26.0)
+    bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+
+    bufs.profiler.begin_span(blood_profiler.SPAN_PARTICLES)
+    step_m4_particles(mut bufs, safe_dt)
+    bufs.profiler.end_span(blood_profiler.SPAN_PARTICLES)
+
+    bufs.profiler.begin_span(blood_profiler.SPAN_AI)
+    step_m4_ai(mut bufs, safe_dt, input)
+    bufs.profiler.end_span(blood_profiler.SPAN_AI)
+
+    bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+    step_m4_ui_nav(mut bufs, vp_w, vp_h)
+    bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
 }
 
 priv fn push_world_mesh_inst(
@@ -2971,6 +3080,81 @@ pub fn apply_m4_ui(mut bufs: EditorBuffers, world_ui: blood_abi.WorldStudioState
     if world_ui.act_rebind_demo != 0u8 {
         let _ok = bufs.input_map.rebind("jump", .Key { code: blood_ui_game.KEY_R })
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Rebound jump action to R via InputMap")
+    }
+}
+
+/// Builds a zeroed `ExportPakState` initialized with default Linux/LZ4 target selections.
+pub fn default_export_pak_state() -> blood_abi.ExportPakState {
+    blood_abi.ExportPakState {
+        pak_total_raw_bytes: 0u64,
+        pak_total_packed_bytes: 0u64,
+        pak_entry_count: 0u32,
+        pak_crc_ok: 0u32,
+        pak_mmap_active: 0u32,
+        export_count: 0u32,
+        last_export_ms: 0.0,
+        compression_ratio: 1.0,
+        target_platform: blood_export.ExportTarget.to_u8(.LinuxX64),
+        codec_mode: blood_pak.PakCodec.to_u8(.Lz4),
+        act_run_export: 0u8,
+        act_verify_pak: 0u8,
+        wasm_ir_ready: 0u8,
+        win_ir_ready: 0u8,
+        mac_ir_ready: 0u8,
+        linux_ready: 0u8,
+        last_bundle_name: pack_bundle_name_48("game.bpak"),
+    }
+}
+
+/// Builds outbound M5 `ProfilerState` and `ExportPakState` snapshots (zero heap allocation).
+pub fn sync_m5_to_ui(bufs: EditorBuffers) -> (blood_abi.ProfilerState, blood_abi.ExportPakState) {
+    let prof_ui = bufs.profiler.to_abi_state()
+    let exp_ui = bufs.export_state
+    exp_ui.target_platform = bufs.export_target_sel
+    exp_ui.codec_mode = bufs.export_codec_sel
+    exp_ui.act_run_export = 0u8
+    exp_ui.act_verify_pak = 0u8
+    (prof_ui, exp_ui)
+}
+
+/// Applies returned M5 GPU pass timings, reset/trace actions, and export selectors to `bufs`.
+pub fn apply_m5_ui(
+    mut bufs: EditorBuffers,
+    prof_ui: blood_abi.ProfilerState,
+    export_ui: blood_abi.ExportPakState,
+) {
+    let pbr_us = prof_ui.span_us[blood_profiler.SPAN_GPU_PBR.to_u64()]
+    let post_us = prof_ui.span_us[blood_profiler.SPAN_GPU_POST.to_u64()]
+    bufs.last_gpu_pbr_us = if std.f32.is_finite(pbr_us) && pbr_us >= 0.0 { pbr_us } else { 0.0 }
+    bufs.last_gpu_post_us = if std.f32.is_finite(post_us) && post_us >= 0.0 { post_us } else { 0.0 }
+    bufs.profiler.record_gpu_pass_us(blood_profiler.SPAN_GPU_PBR, bufs.last_gpu_pbr_us)
+    bufs.profiler.record_gpu_pass_us(blood_profiler.SPAN_GPU_POST, bufs.last_gpu_post_us)
+    bufs.profiler.set_recording(prof_ui.recording != 0u8)
+
+    if prof_ui.act_reset_stats != 0u8 {
+        bufs.profiler.reset()
+        bufs.last_gpu_pbr_us = 0.0
+        bufs.last_gpu_post_us = 0.0
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Reset M5 profiler ring buffer and allocation counters")
+    }
+    if prof_ui.act_export_trace != 0u8 {
+        let trace_json = blood_profiler.export_chrome_trace_json(bufs.profiler)
+        bufs.last_trace_events = blood_profiler.count_trace_events(trace_json)
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Exported Chrome Trace JSON snapshot")
+    }
+    if export_ui.target_platform <= 3u8 {
+        bufs.export_target_sel = export_ui.target_platform
+        bufs.export_state.target_platform = export_ui.target_platform
+    }
+    if export_ui.codec_mode <= 2u8 {
+        bufs.export_codec_sel = export_ui.codec_mode
+        bufs.export_state.codec_mode = export_ui.codec_mode
+    }
+    if export_ui.act_verify_pak != 0u8 {
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Requested .bpak integrity verification")
+    }
+    if export_ui.act_run_export != 0u8 {
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Requested project bundle export")
     }
 }
 

@@ -1,0 +1,312 @@
+/// Unit tests, `@budget(max_heap_allocs: 0)` warm-frame proof, and 256-seed
+/// `verify.property` invariants for `blood_profiler`.
+namespace blood_profiler
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { -d } else { d }
+    ad <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_warm_profile_frame_budget(mut p: FrameProfiler) -> blood_abi.ProfilerState {
+    p.begin_frame()
+    for s in 0u32..8u32 {
+        p.begin_span(s)
+        p.end_span(s)
+    }
+    p.record_gpu_pass_us(SPAN_GPU_PBR, 420.0f32)
+    p.record_gpu_pass_us(SPAN_GPU_POST, 180.0f32)
+    p.end_frame()
+    p.to_abi_state()
+}
+
+test "span names and zero FrameSample defaults" {
+    assert span_name(SPAN_PHYSICS) == "physics"
+    assert span_name(SPAN_AI) == "ai"
+    assert span_name(SPAN_PARTICLES) == "particles"
+    assert span_name(SPAN_AUDIO) == "audio"
+    assert span_name(SPAN_SCRIPT) == "script"
+    assert span_name(SPAN_EXTRACT) == "extract"
+    assert span_name(SPAN_GPU_PBR) == "gpu_pbr"
+    assert span_name(SPAN_GPU_POST) == "gpu_post"
+    assert span_name(99u32) == "unknown"
+
+    let z = FrameSample.zero()
+    assert z.frame_index == 0u64
+    assert z.total_cpu_us == 0.0f32
+    assert z.total_gpu_us == 0.0f32
+    assert z.heap_allocs == 0u64
+    assert z.heap_bytes == 0u64
+    assert z.buffer_copies == 0u64
+    for i in 0u64..SPAN_COUNT {
+        assert z.span_us[i] == 0.0f32
+        assert z.span_allocs[i] == 0u32
+    }
+}
+
+test "120-frame ring wrap-around preserves chronological order and drops oldest" {
+    let p = FrameProfiler.new()
+    for i in 0u64..150u64 {
+        let cpu_us = (i + 1u64).to_f32() * 1000.0f32
+        p.record_synthetic_frame(cpu_us, 500.0f32, 0u64, 0u64, 0u64)
+    }
+    assert p.sample_count() == HISTORY_FRAMES
+    let hist = p.history_ms_view()
+    assert hist.len == HISTORY_FRAMES
+    // Frames 0..29 were evicted; oldest retained frame is frame 30 (31.0 ms), newest is 149 (150.0 ms).
+    assert approx_eq(hist[0u64], 31.0f32, 0.001f32)
+    assert approx_eq(hist[HISTORY_FRAMES - 1u64], 150.0f32, 0.001f32)
+    for i in 1u64..HISTORY_FRAMES {
+        assert hist[i] >= hist[i - 1u64]
+    }
+}
+
+test "exact P50 P95 P99 percentiles on 100 synthetic frames" {
+    let p = FrameProfiler.new()
+    // Insert values in reverse order so insertion sort is genuinely exercised.
+    for i in 0u64..100u64 {
+        let ms = (100u64 - i).to_f32()
+        p.record_synthetic_frame(ms * 1000.0f32, 0.0f32, 0u64, 0u64, 0u64)
+    }
+    assert p.sample_count() == 100u64
+    assert approx_eq(p.p50_ms(), 50.0f32, 0.001f32)
+    assert approx_eq(p.p95_ms(), 95.0f32, 0.001f32)
+    assert approx_eq(p.p99_ms(), 99.0f32, 0.001f32)
+
+    let abi = p.to_abi_state()
+    assert approx_eq(abi.p50_frame_ms, 50.0f32, 0.001f32)
+    assert approx_eq(abi.p95_frame_ms, 95.0f32, 0.001f32)
+    assert approx_eq(abi.p99_frame_ms, 99.0f32, 0.001f32)
+}
+
+@tag("native")
+test "zero-alloc violation counter and GPU pass telemetry" {
+    let p = FrameProfiler.new()
+    p.record_synthetic_frame(4000.0f32, 1200.0f32, 0u64, 0u64, 0u64)
+    assert p.zero_alloc_violations() == 0u64
+    p.record_synthetic_frame(5000.0f32, 1300.0f32, 3u64, 256u64, 2u64)
+    assert p.zero_alloc_violations() == 1u64
+    p.record_synthetic_frame(6000.0f32, 1400.0f32, 0u64, 0u64, 1u64)
+    assert p.zero_alloc_violations() == 1u64
+    p.record_synthetic_frame(7000.0f32, 1500.0f32, 1u64, 64u64, 0u64)
+    assert p.zero_alloc_violations() == 2u64
+
+    p.begin_frame()
+    p.record_gpu_pass_us(SPAN_GPU_PBR, 812.5f32)
+    p.record_gpu_pass_us(SPAN_GPU_POST, 187.5f32)
+    p.record_gpu_pass_us(SPAN_AI, -5.0f32)
+    p.record_gpu_pass_us(SPAN_PHYSICS, std.f32.NAN)
+    p.end_frame()
+
+    let abi = p.to_abi_state()
+    assert approx_eq(abi.gpu_frame_us, 1000.0f32, 0.001f32)
+    assert approx_eq(abi.span_us[SPAN_GPU_PBR.to_u64()], 812.5f32, 0.001f32)
+    assert approx_eq(abi.span_us[SPAN_GPU_POST.to_u64()], 187.5f32, 0.001f32)
+    assert abi.span_us[SPAN_AI.to_u64()] == 0.0f32
+    assert abi.span_us[SPAN_PHYSICS.to_u64()] == 0.0f32
+}
+
+@tag("native")
+test "to_abi_state reflects latest frame, sparkline history, and recording flag" {
+    let p = FrameProfiler.new()
+    for i in 0u64..10u64 {
+        p.record_synthetic_frame((i + 1u64).to_f32() * 1000.0f32, 250.0f32, i % 2u64, i * 16u64, i)
+    }
+    let abi = p.to_abi_state()
+    assert abi.frame_index == 9u64
+    assert abi.frame_heap_allocs == 1u64
+    assert abi.frame_heap_bytes == 144u64
+    assert abi.frame_buffer_copies == 9u64
+    assert abi.zero_alloc_violations == 5u64
+    assert approx_eq(abi.cpu_frame_us, 10000.0f32, 0.001f32)
+    assert approx_eq(abi.gpu_frame_us, 250.0f32, 0.001f32)
+    assert abi.recording == 1u8
+    assert abi.act_export_trace == 0u8
+    assert abi.act_reset_stats == 0u8
+    assert abi.pad0 == 0u8
+    // Last 8 chronological frames: 3.0 ms .. 10.0 ms.
+    for i in 0u64..8u64 {
+        assert approx_eq(abi.history_ms[i], (i + 3u64).to_f32(), 0.001f32)
+    }
+
+    p.set_recording(false)
+    p.begin_frame()
+    p.begin_span(SPAN_PHYSICS)
+    p.end_span(SPAN_PHYSICS)
+    p.record_gpu_pass_us(SPAN_GPU_PBR, 999.0f32)
+    p.end_frame()
+    p.record_synthetic_frame(99999.0f32, 999.0f32, 42u64, 42u64, 42u64)
+    assert p.sample_count() == 10u64
+    assert p.zero_alloc_violations() == 5u64
+    assert p.to_abi_state().recording == 0u8
+}
+
+@tag("native")
+test "export_chrome_trace_json produces valid JSON with X and C events" {
+    let p = FrameProfiler.new()
+    p.begin_frame()
+    p.begin_span(SPAN_PHYSICS)
+    p.end_span(SPAN_PHYSICS)
+    p.record_gpu_pass_us(SPAN_GPU_PBR, 640.0f32)
+    p.record_gpu_pass_us(SPAN_GPU_POST, 160.0f32)
+    p.end_frame()
+    p.record_synthetic_frame(8000.0f32, 500.0f32, 2u64, 128u64, 3u64)
+
+    let json = export_chrome_trace_json(p)
+    let event_count = count_trace_events(json)
+    assert event_count >= 8u32
+
+    let bytes: [u8] = json
+    let root = std.json.Cursor.new(bytes)
+    let parsed_ok = try {
+        let events = root.field("traceEvents")?
+        let seen_x = 0u32
+        let seen_allocs = false
+        let seen_bytes = false
+        let seen_copies = false
+        let seen_gpu_pbr = false
+        let total = 0u32
+        let done = false
+        while !done {
+            match events.next_elem()? {
+                Option.Some(elem) => {
+                    total = total + 1u32
+                    let ph = elem.field("ph")?.as_str()?
+                    let name = elem.field("name")?.as_str()?
+                    if ph == "X" {
+                        seen_x = seen_x + 1u32
+                        if name == "gpu_pbr" {
+                            seen_gpu_pbr = true
+                        }
+                    } else if ph == "C" {
+                        if name == "heap_allocs" { seen_allocs = true }
+                        if name == "heap_bytes" { seen_bytes = true }
+                        if name == "buffer_copies" { seen_copies = true }
+                    }
+                }
+                Option.None => {
+                    done = true
+                }
+            }
+        }
+        total == event_count && seen_x >= 4u32 && seen_gpu_pbr && seen_allocs && seen_bytes && seen_copies
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert parsed_ok
+    assert count_trace_events("{not valid json") == 0u32
+}
+
+test "reset clears ring, percentiles, counters, and ABI state" {
+    let p = FrameProfiler.new()
+    for i in 0u64..20u64 {
+        p.record_synthetic_frame((i + 1u64).to_f32() * 1000.0f32, 300.0f32, 1u64, 64u64, 2u64)
+    }
+    assert p.sample_count() == 20u64
+    assert p.zero_alloc_violations() == 20u64
+
+    p.reset()
+    assert p.sample_count() == 0u64
+    assert p.history_ms_view().len == 0u64
+    assert p.last_frame_allocs() == 0u64
+    assert p.last_frame_bytes() == 0u64
+    assert p.last_frame_copies() == 0u64
+    assert p.zero_alloc_violations() == 0u64
+    assert p.p50_ms() == 0.0f32
+    assert p.p95_ms() == 0.0f32
+    assert p.p99_ms() == 0.0f32
+    let abi = p.to_abi_state()
+    assert abi.frame_index == 0u64
+    assert abi.zero_alloc_violations == 0u64
+    assert abi.cpu_frame_us == 0.0f32
+    assert abi.gpu_frame_us == 0.0f32
+    assert count_trace_events(export_chrome_trace_json(p)) == 0u32
+}
+
+@tag("native")
+test "budget: zero-alloc warm begin_frame + 8 spans + gpu + end_frame + to_abi_state" {
+    let p = FrameProfiler.new()
+    // Warm up counters and ring slot once before enforcing zero allocations.
+    let _warmup = run_warm_profile_frame_budget(mut p)
+    let state = run_warm_profile_frame_budget(mut p)
+    assert p.sample_count() == 2u64
+    assert state.frame_heap_allocs == 0u64
+    assert p.zero_alloc_violations() == 0u64
+    assert approx_eq(state.gpu_frame_us, 600.0f32, 0.001f32)
+}
+
+test "property: P50 <= P95 <= P99 monotonicity and 120-frame ring stability" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "profiler_percentiles_and_ring_stability") { mut t =>
+        let p = FrameProfiler.new()
+        let n_frames = t.uint_span(1u64, 240u64)
+        let ok = true
+        for _ in 0u64..n_frames {
+            let cpu_us = t.uint_span(0u64, 50000u64).to_f32()
+            let gpu_us = t.uint_span(0u64, 50000u64).to_f32()
+            p.record_synthetic_frame(cpu_us, gpu_us, 0u64, 0u64, 0u64)
+            let p50 = p.p50_ms()
+            let p95 = p.p95_ms()
+            let p99 = p.p99_ms()
+            if !std.f32.is_finite(p50) || !std.f32.is_finite(p95) || !std.f32.is_finite(p99) {
+                ok = false
+            }
+            if p50 < 0.0f32 || p50 > p95 || p95 > p99 {
+                ok = false
+            }
+            if p.sample_count() > HISTORY_FRAMES {
+                ok = false
+            }
+        }
+        let expected_count = if n_frames < HISTORY_FRAMES {
+            n_frames
+        } else {
+            HISTORY_FRAMES
+        }
+        let abi = p.to_abi_state()
+        ok && p.sample_count() == expected_count
+            && p.history_ms_view().len == expected_count
+            && abi.p50_frame_ms == p.p50_ms()
+            && abi.p95_frame_ms == p.p95_ms()
+            && abi.p99_frame_ms == p.p99_ms()
+            && abi.p50_frame_ms <= abi.p95_frame_ms
+            && abi.p95_frame_ms <= abi.p99_frame_ms
+    }
+}
+
+test "property: violation counter accuracy and valid Chrome Trace JSON output" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "profiler_violations_and_trace_json") { mut t =>
+        let p = FrameProfiler.new()
+        let n_frames = t.uint_span(0u64, 32u64)
+        let expected_violations = 0u64
+        for _ in 0u64..n_frames {
+            let cpu_us = t.uint_span(0u64, 25000u64).to_f32()
+            let gpu_us = t.uint_span(0u64, 25000u64).to_f32()
+            let allocs = if t.uint_span(0u64, 3u64) == 0u64 {
+                t.uint_span(1u64, 16u64)
+            } else {
+                0u64
+            }
+            if allocs > 0u64 {
+                expected_violations = expected_violations + 1u64
+            }
+            let bytes = allocs * 64u64
+            let copies = t.uint_span(0u64, 8u64)
+            if t.uint_span(0u64, 1u64) == 1u64 {
+                p.record_gpu_pass_us(SPAN_GPU_PBR, gpu_us)
+            }
+            p.record_synthetic_frame(cpu_us, gpu_us, allocs, bytes, copies)
+        }
+        let json = export_chrome_trace_json(p)
+        let events = count_trace_events(json)
+        let expected_min = (n_frames * 4u64).to_u32()
+        let count_ok = if n_frames == 0u64 {
+            events == 0u32
+        } else {
+            events >= expected_min
+        }
+        p.zero_alloc_violations() == expected_violations
+            && p.to_abi_state().zero_alloc_violations == expected_violations
+            && count_ok
+    }
+}

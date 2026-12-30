@@ -1,0 +1,228 @@
+/// Unit tests and zero-allocation `@budget` proof for `blood_runtime`.
+namespace blood_runtime
+
+/// Builds a minimal serialized `.bscene.json` containing a ground entity and dynamic sphere.
+priv fn make_test_scene_json() -> str {
+    let scene = blood_scene.SceneDoc.new("RuntimeTestScene")
+    let _ground = scene.spawn_entity("Ground", blood_ecs.EntityId.NULL)
+    let sphere = scene.spawn_entity("FallingSphere", blood_ecs.EntityId.NULL)
+    let _sl = scene.world.set_local(sphere, blood_ecs.TransformLocal.from_position(0.0, 2.0, 0.0))
+    blood_ecs.propagate_transforms(mut scene.world)
+    blood_scene.encode_scene_json(scene)
+}
+
+/// Packs scene, HUD, and InputMap JSON into an in-memory `.bpak` using mixed codecs.
+priv fn build_test_pak_bytes(
+    scene_json: str,
+    hud_json: str,
+    imap_json: str,
+) -> Vec<u8> fails { blood_pak.PakError } {
+    let builder = blood_pak.PakBuilder.new()
+    builder.add_entry("scenes/main.bscene.json", str_bytes(scene_json).view_of(), .Store)?
+    builder.add_entry("ui/hud.bui.json", str_bytes(hud_json).view_of(), .Lz4)?
+    builder.add_entry("config/input_map.json", str_bytes(imap_json).view_of(), .Zstd)?
+    builder.build_bytes()?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_warm_runtime_frame_budget(
+    mut world: blood_ecs.World,
+    mut phys: blood_physics.PhysicsWorld3D,
+    mut ui_tree: blood_ui_game.UiTree,
+    mut profiler: blood_profiler.FrameProfiler,
+    tracked_entities: [blood_ecs.EntityId],
+    tracked_bodies: [u32],
+) {
+    for _ in 0u32..8u32 {
+        step_runtime_frame(
+            mut world,
+            mut phys,
+            mut ui_tree,
+            mut profiler,
+            tracked_entities,
+            tracked_bodies,
+            DEFAULT_SIM_DT,
+        )
+    }
+}
+
+@tag("native")
+test "wasm_step_sim returns finite checksum and drops under gravity" {
+    let y0 = wasm_step_sim(0u32, DEFAULT_SIM_DT)
+    let y1 = wasm_step_sim(15u32, DEFAULT_SIM_DT)
+    assert std.f32.is_finite(y0)
+    assert std.f32.is_finite(y1)
+    assert y0 < 2.0
+    assert y1 < y0
+    assert y1 >= 0.45
+}
+
+@tag("native")
+test "wasm_main packs verifies simulates and returns zero" {
+    assert wasm_main() == 0u8
+}
+
+@tag("native")
+test "in-memory bpak boot decodes scene HUD and InputMap and simulates" {
+    let scene_json = make_test_scene_json()
+    let hud_json = blood_ui_game.encode_bui_json(blood_ui_game.build_open_world_hud())
+    let imap_json = blood_ui_game.encode_input_map_json(blood_ui_game.InputMap.default_open_world().to_doc())
+
+    let packed = build_test_pak_bytes(scene_json, hud_json, imap_json)?
+    let pak = blood_pak.PakArchive.from_bytes(packed)?
+    let summary = match run_with_open_pak(move pak, 10u32, false) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert summary.entries == 3u32
+    assert summary.mmap_flag == 0u32
+    assert summary.frames == 10u32
+    assert summary.warm_allocs == 0u64
+    assert std.f32.is_finite(summary.p50_ms)
+    assert summary.p50_ms >= 0.0
+    assert std.f32.is_finite(summary.final_y)
+    assert summary.final_y < 2.0
+    assert summary.final_y >= 0.45
+}
+
+@tag("native")
+test "in-memory bpak verify-only skips asset boot cleanly" {
+    let scene_json = make_test_scene_json()
+    let hud_json = blood_ui_game.encode_bui_json(blood_ui_game.build_open_world_hud())
+    let imap_json = blood_ui_game.encode_input_map_json(blood_ui_game.InputMap.default_open_world().to_doc())
+
+    let packed = build_test_pak_bytes(scene_json, hud_json, imap_json)?
+    let pak = blood_pak.PakArchive.from_bytes(packed)?
+    let summary = match run_with_open_pak(move pak, 10u32, true) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert summary.entries == 3u32
+    assert summary.frames == 0u32
+    assert summary.warm_allocs == 0u64
+}
+
+test "parse_runtime_args handles flags defaults and invalid inputs" {
+    let help_cfg = parse_runtime_args(["--help"])
+    assert help_cfg.show_help
+    assert help_cfg.error_msg is .None
+
+    let wasm_cfg = parse_runtime_args(["--wasm-self-test"])
+    assert wasm_cfg.wasm_self_test
+    assert wasm_cfg.error_msg is .None
+
+    let run_cfg = parse_runtime_args(["--pak", "game.bpak", "--frames", "24", "--verify-only"])
+    assert run_cfg.error_msg is .None
+    assert run_cfg.frames == 24u32
+    assert run_cfg.verify_only
+    assert run_cfg.pak_path is .Some(_)
+
+    let def_cfg = parse_runtime_args(["--pak", "game.bpak"])
+    assert def_cfg.error_msg is .None
+    assert def_cfg.frames == DEFAULT_RUN_FRAMES
+    assert !def_cfg.verify_only
+
+    assert parse_runtime_args([]).error_msg is .Some(_)
+    assert parse_runtime_args(["--pak"]).error_msg is .Some(_)
+    assert parse_runtime_args(["--pak", "a.bpak", "--frames", "0"]).error_msg is .Some(_)
+    assert parse_runtime_args(["--pak", "a.bpak", "--frames", "10001"]).error_msg is .Some(_)
+    assert parse_runtime_args(["--pak", "a.bpak", "--bogus"]).error_msg is .Some(_)
+}
+
+test "sanitize_dt and pure scene HUD InputMap decode helpers" {
+    assert sanitize_dt(0.0) == DEFAULT_SIM_DT
+    assert sanitize_dt(-1.0) == DEFAULT_SIM_DT
+    assert sanitize_dt(0.5) == DEFAULT_SIM_DT
+    assert sanitize_dt(std.f32.NAN) == DEFAULT_SIM_DT
+    assert sanitize_dt(0.016) == 0.016
+
+    let scene_json = make_test_scene_json()
+    let hud_json = blood_ui_game.encode_bui_json(blood_ui_game.build_open_world_hud())
+    let imap_json = blood_ui_game.encode_input_map_json(blood_ui_game.InputMap.default_open_world().to_doc())
+
+    let scene = blood_scene.decode_scene_json(scene_json)?
+    let hud_doc = blood_ui_game.decode_bui_json(hud_json)?
+    let imap_doc = blood_ui_game.decode_input_map_json(imap_json)?
+
+    assert scene.world.alive_count() == 2u64
+    let ui_tree = blood_ui_game.UiTree.from_doc(hud_doc)
+    ui_tree.compute_layout(DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H)
+    assert ui_tree.node_count() == 8u64
+    let imap = blood_ui_game.InputMap.from_doc(imap_doc)
+    assert imap.action_count() > 0u64
+    assert imap.conflict_count() == 0u32
+
+    let packed = build_test_pak_bytes(scene_json, hud_json, imap_json)?
+    assert packed.len() > blood_pak.BPAK_HEADER_BYTES
+}
+
+@tag("native")
+test "zero-alloc budget: warm runtime simulation frame" {
+    let world = blood_ecs.World.new()
+    world.reserve_entities(4u64)
+    let _ground_ent = world.spawn("BudgetGround")
+    let sphere_ent = world.spawn("BudgetSphere")
+    let _sl = world.set_local(sphere_ent, blood_ecs.TransformLocal.from_position(0.0, 2.0, 0.0))
+    blood_ecs.propagate_transforms(mut world)
+
+    let phys = blood_physics.PhysicsWorld3D.with_capacity(8u64)
+    let _plane = phys.add_body(
+        .Static,
+        blood_physics.ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 },
+        math.Vec3.ZERO,
+        math.Quat.IDENTITY,
+        0.0,
+        0.2,
+        0.6,
+        1u32,
+    )
+    let sphere_body = phys.add_body(
+        .Dynamic,
+        blood_physics.ColliderShape3D.Sphere { radius: 0.5 },
+        math.Vec3.new(0.0, 2.0, 0.0),
+        math.Quat.IDENTITY,
+        1.0,
+        0.3,
+        0.5,
+        sphere_ent.index,
+    )
+
+    let ui_tree = blood_ui_game.UiTree.from_doc(blood_ui_game.build_open_world_hud())
+    let profiler = blood_profiler.FrameProfiler.new()
+
+    let tracked_entities: Vec<blood_ecs.EntityId> = Vec.with_capacity(1u64)
+    tracked_entities.push(sphere_ent)
+    let tracked_bodies: Vec<u32> = Vec.with_capacity(1u64)
+    tracked_bodies.push(sphere_body)
+
+    // Warm once so ECS counting-sort, physics BVH/manifolds, and profiler buffers stabilize.
+    step_runtime_frame(
+        mut world,
+        mut phys,
+        mut ui_tree,
+        mut profiler,
+        tracked_entities.view_of(),
+        tracked_bodies.view_of(),
+        DEFAULT_SIM_DT,
+    )
+    profiler.reset()
+
+    run_warm_runtime_frame_budget(
+        mut world,
+        mut phys,
+        mut ui_tree,
+        mut profiler,
+        tracked_entities.view_of(),
+        tracked_bodies.view_of(),
+    )
+
+    assert profiler.sample_count() == 8u64
+    assert profiler.zero_alloc_violations() == 0u64
+    assert std.f32.is_finite(phys.get_body_pos(sphere_body).y)
+}

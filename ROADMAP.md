@@ -9,7 +9,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 | **M2** | **Complete** | Forward+ & Deferred PBR Render Graph, OpenPBR Material Graph, 2D Engine, Skeletal Animation + IK & Sequencer |
 | **M3** | **Complete** | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
 | **M4** | **Complete** | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
-| **M5** | Planned | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
+| **M5** | **Complete** | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
 | **M6** | Planned | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited WAN security, STUN/Relay) & model-checked Live Co-Dev |
 | **M7** | Planned | Blood Hub launcher, 4 Genre Starter Kits, Extension SDK, Automated Visual Regression CI, Offline Docs Portal |
 
@@ -48,10 +48,10 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] `packages/ui_game/`: anchor/flex Retained Game UI (`.bui.json`), pure-Blood 95-glyph 128×64 ASCII bitmap font atlas, rebindable `InputMap` with conflict detection (`2` `@budget(max_heap_allocs: 0)` proofs + 2× 256-seed properties)
 - [x] Studio & DX12/Linux M4 upgrades: 18 C / 9 HLSL structs, 18 `extern "C"` entry points (`gfx_submit_world_overlays`), HLSL `cs_5_0` compute particle shader, reverse-Z line & additive billboard PSOs, DX12 `PendingWorldUiEdits` write-back + 5-brush `Splat (4)`, 17 balanced ImGui dock panels (incl. Terrain & World, Blood FX, AI & NavMesh, UI Designer, Input Map), Linux M4 overlays & HUD, 7/7 `scripts/audit.sh` green (`100` Windows IR shards)
 
-### M5 — `.bpak` VFS, Live Flamegraph Profiler & Multi-Platform Exporter *(Planned)*
-- [ ] `packages/pak/`: `.bpak` compressed VFS (`pkg/lz4`, `std.compress.zstd`, Store, CRC32, `mmap_ro`)
-- [ ] `packages/export/`: Windows 11 x64 DX12, Linux x64, macOS arm64, WebAssembly/WebGPU (`wasm32-unknown-unknown`)
-- [ ] Live 120-frame CPU + GPU + `std.perf` zero-alloc flamegraph profiler & Export/Inspector dock tab
+### M5 — `.bpak` VFS, Live Flamegraph Profiler & Multi-Platform Exporter *(Complete)*
+- [x] `packages/pak/`: `.bpak` compressed VFS (`BPAK\0`, `pkg/lz4`, `std.compress.zstd`, Store fallback, IEEE CRC32 TOC & payloads, deterministic sorting, linear `std.ReadMap` zero-copy `mmap_ro`, `PakVfs` overlay, `@budget(max_heap_allocs: 0)` + 3× 256-seed properties)
+- [x] `packages/export/` & `packages/runtime/`: 4-target exporter (Windows 11 x64 DX12, Linux x64, macOS arm64, WebAssembly/WebGPU w/ escaped HTML/Plist/JS/shell launchers) + standalone `blood-runtime` (`open_mmap` `RUNTIME_PAK_OK`) + 3-target LLVM IR matrix (`Win11` 103 / `macOS` 50 / `Wasm32` 41 shards)
+- [x] `packages/profiler/` & Studio M5 upgrades: 20 C / 9 HLSL structs, 19 `extern "C"` entry points (`gfx_submit_m5_state`), live 120-frame CPU + DX12 `ID3D12QueryHeap` GPU + `std.perf` zero-alloc flamegraph profiler & Chrome Trace JSON, `PendingM5UiEdits` write-back, 19 balanced ImGui panels (`+Profiler & Flamegraph`, `Export & .bpak Inspector`), M4 daytime sky gradient + `512×512` splat road polish, 7/7 `scripts/audit.sh` green
 
 ### M6 — Deterministic Multiplayer & Live Concurrent Co-Dev *(Planned)*
 - [ ] `packages/net/`: `BNET` framing over `std.sys.Net` (`SimClock`/`NetEnv` deterministic), delta replication, prediction/reconciliation, 120-frame lag comp

@@ -1,0 +1,20 @@
+/// Standalone `.bpak` game runner (`mmap_ro` VFS + zero-alloc profiled simulation) and pure WebAssembly core entrypoint (Milestone 5).
+Package {
+    name: "blood_runtime"
+    version: "0.1.0"
+    entry: "blood_runtime.main"
+    src: "."
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "blood_pak", caps: [.Fs] }
+        Dep { name: "blood_profiler" }
+        Dep { name: "blood_ecs" }
+        Dep { name: "blood_scene", caps: [.Fs] }
+        Dep { name: "blood_physics" }
+        Dep { name: "blood_ui_game" }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

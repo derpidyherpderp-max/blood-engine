@@ -1,4 +1,4 @@
-/// Unit, property, and zero-allocation budget tests for `blood_editor` (Milestone 2).
+/// Unit, property, and zero-allocation budget tests for `blood_editor` (Milestone 5).
 namespace blood_editor
 
 priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -23,7 +23,7 @@ priv fn cols_array_to_mat4(m: [f32; 16]) -> math.Mat4 {
     )
 }
 
-test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6 dynamic lights" {
+test "M2/M3/M5 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6 dynamic lights" {
     let scene = create_showcase_scene()
     assert scene.world.alive_count() == 7u64
     assert scene.world.meshes.len() == 7u64
@@ -41,7 +41,7 @@ test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6
     extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
     assert bufs.instances.len() == 7u64
     assert bufs.hierarchy.len() == 7u64
-    assert bufs.assets.len() == 24u64
+    assert bufs.assets.len() == 27u64
     assert ASSET_KIND_SCENE == 0u8
     assert ASSET_KIND_MESH == 1u8
     assert ASSET_KIND_TEXTURE == 2u8
@@ -54,6 +54,9 @@ test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6
     assert bufs.assets[21].kind == ASSET_KIND_SCRIPT
     assert bufs.assets[22].kind == ASSET_KIND_OTHER
     assert bufs.assets[23].kind == ASSET_KIND_OTHER
+    assert bufs.assets[24].kind == ASSET_KIND_OTHER
+    assert bufs.assets[25].kind == ASSET_KIND_OTHER
+    assert bufs.assets[26].kind == ASSET_KIND_OTHER
 
     let seen_marble = false
     let seen_brass = false
@@ -94,6 +97,8 @@ test "M2/M3 3D showcase binds all 4 OpenPBR textures, uv_scale, hierarchy, and 6
     assert std.mem.size_of<blood_abi.DebugLine3D>() == 48u64
     assert std.mem.size_of<blood_abi.UiQuad2D>() == 64u64
     assert std.mem.size_of<blood_abi.WorldStudioState>() == 80u64
+    assert std.mem.size_of<blood_abi.ProfilerState>() == 160u64
+    assert std.mem.size_of<blood_abi.ExportPakState>() == 96u64
 }
 
 test "M2 Sequencer advances child torus rotation and floating orb bob deterministically" {
@@ -647,4 +652,127 @@ test "M4 zero-allocation hot frame proof: particles SIMD + foliage wind + partit
     assert bufs.debug_lines.len() > 0u64
     assert bufs.ui_quads.len() > 0u64
     assert bufs.bt_runner.ticks >= 6u32
+}
+
+test "M5 sync_m5_to_ui and apply_m5_ui round-trip GPU spans, selectors, trace export, reset, and hud_overlay_mode=3/4" {
+    let bufs = EditorBuffers.with_audio_config(false)
+    let packed = pack_bundle_name_48("preview/game.bpak")
+    assert count_cstr_bytes(packed) == 17u64
+    assert packed[47] == 0u8
+
+    bufs.profiler.record_synthetic_frame(4200.0, 900.0, 0u64, 0u64, 0u64)
+    bufs.export_state.pak_entry_count = 4u32
+    bufs.export_state.pak_crc_ok = 1u32
+
+    let (p_ui, e_ui) = sync_m5_to_ui(bufs)
+    assert approx_eq(p_ui.cpu_frame_us, 4200.0, 0.1)
+    assert e_ui.pak_entry_count == 4u32
+    assert e_ui.pak_crc_ok == 1u32
+    assert e_ui.target_platform == blood_export.ExportTarget.to_u8(.LinuxX64)
+    assert e_ui.codec_mode == blood_pak.PakCodec.to_u8(.Lz4)
+
+    p_ui.span_us[blood_profiler.SPAN_GPU_PBR.to_u64()] = 650.0
+    p_ui.span_us[blood_profiler.SPAN_GPU_POST.to_u64()] = 210.0
+    p_ui.act_export_trace = 1u8
+    e_ui.target_platform = blood_export.ExportTarget.to_u8(.Wasm32WebGpu)
+    e_ui.codec_mode = blood_pak.PakCodec.to_u8(.Zstd)
+    apply_m5_ui(mut bufs, p_ui, e_ui)
+
+    assert approx_eq(bufs.last_gpu_pbr_us, 650.0, 0.01)
+    assert approx_eq(bufs.last_gpu_post_us, 210.0, 0.01)
+    assert bufs.last_trace_events > 0u32
+    assert bufs.export_target_sel == blood_export.ExportTarget.to_u8(.Wasm32WebGpu)
+    assert bufs.export_codec_sel == blood_pak.PakCodec.to_u8(.Zstd)
+
+    p_ui.act_export_trace = 0u8
+    p_ui.act_reset_stats = 1u8
+    apply_m5_ui(mut bufs, p_ui, e_ui)
+    assert bufs.profiler.sample_count() == 0u64
+    assert approx_eq(bufs.last_gpu_pbr_us, 0.0, 0.001)
+    assert approx_eq(bufs.last_gpu_post_us, 0.0, 0.001)
+
+    let a_ui = sync_audio_to_ui(bufs)
+    let s_ui = sync_script_to_ui(bufs)
+    s_ui.hud_overlay_mode = 3u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 3u8
+    s_ui.hud_overlay_mode = 4u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 4u8
+    s_ui.hud_overlay_mode = 9u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 0u8
+}
+
+test "parse_cli_args supports M5 --profiler-overlay, --export-overlay, and --pak-export-qa flags" {
+    let args_prof: Vec<str> = [
+        "--headless-screenshot", "/tmp/blood_m5_profiler.png",
+        "--mode", "world",
+        "--render-path", "deferred",
+        "--shading", "lit",
+        "--profiler-overlay",
+        "--frames", "24",
+    ]
+    let pcfg = parse_cli_args(args_prof)
+    assert pcfg.error_msg.is_none()
+    assert pcfg.profiler_overlay
+    assert !pcfg.export_overlay
+    assert pcfg.world_mode == 1u8
+    assert pcfg.frames == 24i32
+
+    let args_exp: Vec<str> = [
+        "--headless-screenshot", "/tmp/blood_m5_export_pak.png",
+        "--mode", "world",
+        "--export-overlay",
+        "--frames", "6",
+    ]
+    let ecfg = parse_cli_args(args_exp)
+    assert ecfg.error_msg.is_none()
+    assert ecfg.export_overlay
+    assert !ecfg.profiler_overlay
+    assert ecfg.frames == 6i32
+
+    let args_qa: Vec<str> = ["--pak-export-qa", "/tmp/blood_m5_export"]
+    let qcfg = parse_cli_args(args_qa)
+    assert qcfg.error_msg.is_none()
+    assert qcfg.pak_export_qa_dir.is_some()
+
+    let args_bad_qa: Vec<str> = ["--pak-export-qa"]
+    assert parse_cli_args(args_bad_qa).error_msg.is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_m5_profiled_frame(mut bufs: EditorBuffers, input: blood_abi.InputSnapshot) {
+    for _ in 0..5u64 {
+        bufs.profiler.begin_frame()
+        step_m4_hot_sim_profiled(mut bufs, blood_scene.DEFAULT_FIXED_DT, input, 1280.0, 720.0)
+        bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+        let _cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+        bufs.profiler.end_span(blood_profiler.SPAN_EXTRACT)
+        bufs.profiler.record_gpu_pass_us(blood_profiler.SPAN_GPU_PBR, 410.0)
+        bufs.profiler.record_gpu_pass_us(blood_profiler.SPAN_GPU_POST, 125.0)
+        bufs.profiler.end_frame()
+        let (_pui, _eui) = sync_m5_to_ui(bufs)
+        let _hist = bufs.profiler.history_ms_view()
+    }
+}
+
+@tag("native")
+test "M5 zero-allocation instrumented hot frame proof: profiler spans + M4 sim + extract + ABI sync" {
+    let bufs = EditorBuffers.with_audio_config(false)
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 1u8
+    bufs.show_game_ui = 1u8
+    let inp = default_input()
+
+    // Warm once before asserting strictly zero heap allocations across 5 profiled frames.
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    let _warm_cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+    bufs.profiler.reset()
+
+    run_hot_m5_profiled_frame(mut bufs, inp)
+    assert bufs.profiler.sample_count() == 5u64
+    assert bufs.profiler.zero_alloc_violations() == 0u64
+    assert bufs.profiler.history_ms_view().len() == 5u64
+    assert bufs.instances.len() > 20u64
 }

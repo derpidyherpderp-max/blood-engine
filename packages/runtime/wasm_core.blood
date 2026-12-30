@@ -1,0 +1,280 @@
+/// Pure zero-OS WebAssembly/WebGPU runtime simulation core and in-memory `.bpak` boot check.
+namespace blood_runtime
+
+/// Fixed simulation timestep (60 Hz) used by default in WebAssembly and CLI runs.
+pub const DEFAULT_SIM_DT: f32 = 1.0 / 60.0
+
+/// Default viewport width passed to `blood_ui_game.UiTree.compute_layout`.
+pub const DEFAULT_VIEWPORT_W: f32 = 1280.0
+
+/// Default viewport height passed to `blood_ui_game.UiTree.compute_layout`.
+pub const DEFAULT_VIEWPORT_H: f32 = 720.0
+
+/// Maximum dynamic rigid bodies populated from a decoded scene.
+pub const MAX_DYNAMIC_SCENE_BODIES: u64 = 64u64
+
+/// Sanitizes frame `dt` into `(0, 0.1]`, falling back to 60 Hz for invalid inputs.
+priv fn sanitize_dt(dt: f32) -> f32 {
+    if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.1 {
+        dt
+    } else {
+        DEFAULT_SIM_DT
+    }
+}
+
+/// Closes a linear [[blood_pak.PakArchive]] without propagating `PakError`.
+priv fn close_pak_quiet(move pak: blood_pak.PakArchive) -> bool {
+    try {
+        blood_pak.PakArchive.close(move pak)?
+        true
+    } catch {
+        blood_pak.PakError { .. } => false,
+    }
+}
+
+/// Converts a string literal or owned string into owned UTF-8 bytes.
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+/// Returns `true` when two byte slices are length- and content-equal.
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Executes one zero-allocation simulation + UI layout + profiler frame.
+priv fn step_runtime_frame(
+    mut world: blood_ecs.World,
+    mut phys: blood_physics.PhysicsWorld3D,
+    mut ui_tree: blood_ui_game.UiTree,
+    mut profiler: blood_profiler.FrameProfiler,
+    tracked_entities: [blood_ecs.EntityId],
+    tracked_bodies: [u32],
+    dt: f32,
+) {
+    let safe_dt = sanitize_dt(dt)
+    profiler.begin_frame()
+
+    profiler.begin_span(blood_profiler.SPAN_PHYSICS)
+    phys.step(safe_dt)
+    let pair_count = if tracked_entities.len() < tracked_bodies.len() {
+        tracked_entities.len()
+    } else {
+        tracked_bodies.len()
+    }
+    for i in 0u64..pair_count {
+        let ent = tracked_entities[i]
+        let body_idx = tracked_bodies[i]
+        let pos = phys.get_body_pos(body_idx)
+        let rot = phys.get_body_rot(body_idx)
+        match world.locals.slot_of(ent) {
+            .Some(slot) => {
+                let s = slot.to_u64()
+                let cur = world.locals.get_at(s)
+                world.locals.set_at(
+                    s,
+                    blood_ecs.TransformLocal {
+                        px: pos.x,
+                        py: pos.y,
+                        pz: pos.z,
+                        rx: rot.x,
+                        ry: rot.y,
+                        rz: rot.z,
+                        rw: rot.w,
+                        sx: cur.sx,
+                        sy: cur.sy,
+                        sz: cur.sz,
+                    },
+                )
+            }
+            .None => {}
+        }
+    }
+    blood_ecs.propagate_transforms(mut world)
+    profiler.end_span(blood_profiler.SPAN_PHYSICS)
+
+    profiler.begin_span(blood_profiler.SPAN_EXTRACT)
+    ui_tree.compute_layout(DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H)
+    let _hit = ui_tree.hit_test(64.0, 64.0)
+    profiler.end_span(blood_profiler.SPAN_EXTRACT)
+
+    profiler.end_frame()
+}
+
+/// Builds a minimal zero-OS ECS world + ground plane + falling sphere at `y = 2.0`,
+/// attaches the open-world HUD and frame profiler, runs 1 warmup + `steps` frames,
+/// and returns the final sphere Y position checksum.
+pub fn wasm_step_sim(steps: u32, dt: f32) -> f32 {
+    let safe_dt = sanitize_dt(dt)
+    let world = blood_ecs.World.new()
+    world.reserve_entities(4u64)
+    let _ground_ent = world.spawn("WasmGround")
+    let sphere_ent = world.spawn("WasmSphere")
+    let _sl = world.set_local(sphere_ent, blood_ecs.TransformLocal.from_position(0.0, 2.0, 0.0))
+    blood_ecs.propagate_transforms(mut world)
+
+    let phys = blood_physics.PhysicsWorld3D.with_capacity(8u64)
+    let _plane = phys.add_body(
+        .Static,
+        blood_physics.ColliderShape3D.Plane { normal: math.Vec3.Y, offset: 0.0 },
+        math.Vec3.ZERO,
+        math.Quat.IDENTITY,
+        0.0,
+        0.2,
+        0.6,
+        1u32,
+    )
+    let sphere_body = phys.add_body(
+        .Dynamic,
+        blood_physics.ColliderShape3D.Sphere { radius: 0.5 },
+        math.Vec3.new(0.0, 2.0, 0.0),
+        math.Quat.IDENTITY,
+        1.0,
+        0.3,
+        0.5,
+        sphere_ent.index,
+    )
+
+    let ui_tree = blood_ui_game.UiTree.from_doc(blood_ui_game.build_open_world_hud())
+    let profiler = blood_profiler.FrameProfiler.new()
+
+    let tracked_entities: Vec<blood_ecs.EntityId> = Vec.with_capacity(1u64)
+    tracked_entities.push(sphere_ent)
+    let tracked_bodies: Vec<u32> = Vec.with_capacity(1u64)
+    tracked_bodies.push(sphere_body)
+
+    // Warm up internal scratch buffers before measured simulation steps.
+    step_runtime_frame(
+        mut world,
+        mut phys,
+        mut ui_tree,
+        mut profiler,
+        tracked_entities.view_of(),
+        tracked_bodies.view_of(),
+        safe_dt,
+    )
+    profiler.reset()
+
+    for _ in 0u32..steps {
+        step_runtime_frame(
+            mut world,
+            mut phys,
+            mut ui_tree,
+            mut profiler,
+            tracked_entities.view_of(),
+            tracked_bodies.view_of(),
+            safe_dt,
+        )
+    }
+
+    let final_y = phys.get_body_pos(sphere_body).y
+    if std.f32.is_finite(final_y) {
+        final_y
+    } else {
+        std.f32.NAN
+    }
+}
+
+/// Validates and reads all three codec test entries from an opened in-memory archive.
+priv fn verify_wasm_pak_contents(
+    pak: blood_pak.PakArchive,
+    store_data: [u8],
+    lz4_data: [u8],
+    zstd_data: [u8],
+) -> u8 {
+    let report = match try blood_pak.PakArchive.verify_all(pak) {
+        .Ok(r) => r
+        .Err(_) => {
+            return 3u8
+        }
+    }
+    if !report.all_ok || report.entry_count != 3u32 || pak.entry_count() != 3u64 {
+        return 4u8
+    }
+    let got_store = match try pak.read_entry_bytes("wasm/store.txt") {
+        .Ok(v) => v
+        .Err(_) => {
+            return 5u8
+        }
+    }
+    let got_lz4 = match try pak.read_entry_bytes("wasm/lz4.txt") {
+        .Ok(v) => v
+        .Err(_) => {
+            return 6u8
+        }
+    }
+    let got_zstd = match try pak.read_entry_bytes("wasm/zstd.txt") {
+        .Ok(v) => v
+        .Err(_) => {
+            return 7u8
+        }
+    }
+    if !bytes_eq(got_store.view_of(), store_data)
+        || !bytes_eq(got_lz4.view_of(), lz4_data)
+        || !bytes_eq(got_zstd.view_of(), zstd_data)
+    {
+        return 8u8
+    }
+    0u8
+}
+
+/// Zero-OS WebAssembly/WebGPU entrypoint: packs/verifies an in-memory `.bpak`
+/// (`Store` + `Lz4` + `Zstd`), closes cleanly, and steps the core simulation.
+/// Returns `0u8` on success or a non-zero error code on failure (`blood build`
+/// requires entrypoints to return `()` or `u8`).
+pub fn wasm_main() -> u8 {
+    let store_data = str_bytes("blood-wasm-store-payload")
+    let lz4_data = str_bytes("blood-wasm-lz4-payload-blood-wasm-lz4-payload-blood-wasm-lz4-payload-blood-wasm-lz4-payload")
+    let zstd_data = str_bytes("blood-wasm-zstd-payload-blood-wasm-zstd-payload-blood-wasm-zstd-payload-blood-wasm-zstd-payload")
+
+    let builder = blood_pak.PakBuilder.new()
+    let added = try {
+        builder.add_entry("wasm/store.txt", store_data.view_of(), .Store)?
+        builder.add_entry("wasm/lz4.txt", lz4_data.view_of(), .Lz4)?
+        builder.add_entry("wasm/zstd.txt", zstd_data.view_of(), .Zstd)?
+        true
+    } catch {
+        blood_pak.PakError { .. } => false,
+    }
+    if !added {
+        return 1u8
+    }
+
+    let packed = match try builder.build_bytes() {
+        .Ok(v) => v
+        .Err(_) => {
+            return 2u8
+        }
+    }
+
+    let pak = match try blood_pak.PakArchive.from_bytes(packed) {
+        .Ok(p) => p
+        .Err(_) => {
+            return 2u8
+        }
+    }
+    let rc = verify_wasm_pak_contents(pak, store_data.view_of(), lz4_data.view_of(), zstd_data.view_of())
+    let closed_ok = close_pak_quiet(move pak)
+    if rc != 0u8 {
+        return rc
+    }
+    if !closed_ok {
+        return 9u8
+    }
+
+    let final_y = wasm_step_sim(4u32, DEFAULT_SIM_DT)
+    if !std.f32.is_finite(final_y) || final_y >= 2.0 || final_y < 0.45 {
+        return 10u8
+    }
+    0u8
+}

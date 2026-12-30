@@ -1,0 +1,159 @@
+/// Target platform descriptors, error types, configuration, manifest, and report types for `blood_export`.
+namespace blood_export
+
+/// Current JSON schema version written to `blood_export_manifest.json` and `meta/export_manifest.json`.
+pub const EXPORT_SCHEMA_VERSION: u32 = 1u32
+
+/// Default archive filename written into the export output directory.
+pub const PAK_FILE_NAME: str = "game.bpak"
+
+/// Default manifest filename written alongside `game.bpak`.
+pub const MANIFEST_FILE_NAME: str = "blood_export_manifest.json"
+
+/// Supported standalone export target platforms.
+@derive(Copy, Eq, Show)
+pub enum ExportTarget {
+    WindowsX64
+    LinuxX64
+    MacosArm64
+    Wasm32WebGpu
+}
+
+/// Converts an [[ExportTarget]] into its stable ABI tag (`0..3`).
+pub fn ExportTarget.to_u8(t: ExportTarget) -> u8 {
+    match t {
+        .WindowsX64 => 0u8
+        .LinuxX64 => 1u8
+        .MacosArm64 => 2u8
+        .Wasm32WebGpu => 3u8
+    }
+}
+
+/// Parses an [[ExportTarget]] from its ABI tag (`0..3`).
+pub fn ExportTarget.from_u8(v: u8) -> Option<ExportTarget> {
+    match v {
+        0u8 => .Some(.WindowsX64)
+        1u8 => .Some(.LinuxX64)
+        2u8 => .Some(.MacosArm64)
+        3u8 => .Some(.Wasm32WebGpu)
+        _ => .None
+    }
+}
+
+/// Returns the LLVM/Rust-style target triple for `t`.
+pub fn target_triple(t: ExportTarget) -> str {
+    match t {
+        .WindowsX64 => "x86_64-pc-windows-msvc"
+        .LinuxX64 => "x86_64-unknown-linux-gnu"
+        .MacosArm64 => "aarch64-apple-darwin"
+        .Wasm32WebGpu => "wasm32-unknown-unknown"
+    }
+}
+
+/// Returns the human-readable display name for `t`.
+pub fn target_display_name(t: ExportTarget) -> str {
+    match t {
+        .WindowsX64 => "Windows 11 x64 (DX12)"
+        .LinuxX64 => "Linux x64 (OpenGL/Vulkan)"
+        .MacosArm64 => "macOS arm64 (Metal)"
+        .Wasm32WebGpu => "WebAssembly (WebGPU)"
+    }
+}
+
+/// Returns the primary graphics backend identifier for `t`.
+pub fn target_gfx_backend(t: ExportTarget) -> str {
+    match t {
+        .WindowsX64 => "dx12"
+        .LinuxX64 => "opengl"
+        .MacosArm64 => "metal"
+        .Wasm32WebGpu => "webgpu"
+    }
+}
+
+/// Returns the expected runtime binary filename for `t`.
+pub fn target_binary_name(t: ExportTarget) -> str {
+    match t {
+        .WindowsX64 => "blood-runtime.exe"
+        .LinuxX64 => "blood-runtime"
+        .MacosArm64 => "blood-runtime"
+        .Wasm32WebGpu => "game.wasm"
+    }
+}
+
+/// Returns the canonical lowercase slug for `t` used inside manifests.
+pub fn target_slug(t: ExportTarget) -> str {
+    match t {
+        .WindowsX64 => "windows-x64"
+        .LinuxX64 => "linux-x64"
+        .MacosArm64 => "macos-arm64"
+        .Wasm32WebGpu => "wasm32-webgpu"
+    }
+}
+
+/// Error category returned by [[export_project_bundle]].
+@derive(Copy, Eq, Show)
+pub enum ExportErrorKind {
+    PakFailed
+    IoFailed
+    InvalidConfig
+    VerifyFailed
+}
+
+/// Error payload returned when exporting or verifying a game bundle fails.
+pub struct ExportError {
+    pub kind: ExportErrorKind
+    pub msg: str
+}
+
+/// Constructs an [[ExportError]] from a category and message.
+pub fn ExportError.new(kind: ExportErrorKind, msg: str) -> ExportError {
+    ExportError {
+        kind: kind,
+        msg: msg.clone(),
+    }
+}
+
+/// Extra virtual asset bundled into `game.bpak`.
+pub struct ExportAsset {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// Configuration controlling a single-target project export.
+pub struct ExportConfig {
+    pub project_name: str
+    pub version: str
+    pub out_dir: str
+    pub target: ExportTarget
+    pub codec: blood_pak.PakCodec
+}
+
+/// JSON-serializable manifest describing an exported bundle and its `.bpak` integrity metadata.
+@derive(std.Json)
+pub struct ExportManifest {
+    pub schema_version: u32
+    pub project_name: str
+    pub version: str
+    pub target: str
+    pub target_triple: str
+    pub gfx_backend: str
+    pub pak_file: str
+    pub entry_count: u32
+    pub raw_bytes: u64
+    pub packed_bytes: u64
+    pub toc_crc32: u32
+}
+
+/// Result summary returned after a bundle has been built, verified, and written to disk.
+pub struct ExportReport {
+    pub target: ExportTarget
+    pub pak_path: str
+    pub manifest_path: str
+    pub entry_count: u32
+    pub raw_bytes: u64
+    pub packed_bytes: u64
+    pub compression_ratio: f32
+    pub toc_crc32: u32
+    pub crc_ok: bool
+    pub bundle_files: Vec<str>
+}

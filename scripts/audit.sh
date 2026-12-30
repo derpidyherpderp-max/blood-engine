@@ -5,16 +5,19 @@ export PATH="$HOME/.local/blood:$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SHOT_WORLD="/tmp/blood_m4_world.png"
-SHOT_WORLD_NAV="/tmp/blood_m4_world_navmesh.png"
-SHOT_STUDIO_UI="/tmp/blood_m4_studio_ui.png"
+SHOT_WORLD="/tmp/blood_m5_world_polish.png"
+SHOT_PROFILER="/tmp/blood_m5_profiler.png"
+SHOT_EXPORT_PAK="/tmp/blood_m5_export_pak.png"
+EXPORT_DIR="/tmp/blood_m5_export"
 PLUGIN_SO="/tmp/libblood_plugin_sample.so"
 PLUGIN_SO_ABI="/tmp/libblood_plugin_sample.so.state-abi.json"
 PLUGIN_DYLIB="/tmp/blood_plugin_sample.dylib"
 PLUGIN_DYLIB_ABI="/tmp/blood_plugin_sample.dylib.state-abi.json"
-WIN_IR_PATH="/tmp/blood_m4_win_ir"
+WIN_IR_PATH="/tmp/blood_m5_win_ir"
+MAC_IR_PATH="/tmp/blood_m5_mac_ir"
+WASM_IR_PATH="/tmp/blood_m5_wasm_ir"
 
-echo "=== [1/7] blood check --all-errors (all 15 packages) ==="
+echo "=== [1/7] blood check --all-errors (all 19 packages) ==="
 blood check --all-errors
 
 echo "=== [2/7] blood lint ==="
@@ -60,11 +63,12 @@ if not so_abi.get("hash") or so_abi.get("hash") != dy_abi.get("hash"):
 print(f"STATE_ABI_OK schema={so_abi['schema']} hash={so_abi['hash']}")
 PY
 
-echo "=== [6/7] Headless M4 screenshots, pick/smoke/audio-qa/plugin-test/world-qa & pixel checks ==="
-rm -f "$SHOT_WORLD" "$SHOT_WORLD_NAV" "$SHOT_STUDIO_UI"
+echo "=== [6/7] Headless M5 screenshots, QA suites, standalone runtime & pixel checks ==="
+rm -f "$SHOT_WORLD" "$SHOT_PROFILER" "$SHOT_EXPORT_PAK"
+rm -rf "$EXPORT_DIR"
 blood run blood_editor.main --release -- --headless-screenshot "$SHOT_WORLD" --mode world --render-path deferred --shading lit --frames 4
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_WORLD_NAV" --mode world --render-path deferred --shading lit --navmesh --frames 4
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_STUDIO_UI" --mode world --render-path deferred --shading lit --navmesh --game-ui --hud-overlay --frames 4
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_PROFILER" --mode world --render-path deferred --shading lit --profiler-overlay --frames 24
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_EXPORT_PAK" --mode world --render-path deferred --shading lit --export-overlay --frames 6
 
 PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
 echo "$PICK_OUT"
@@ -86,7 +90,15 @@ WORLD_OUT="$(blood run blood_editor.main --release -- --world-qa)"
 echo "$WORLD_OUT"
 echo "$WORLD_OUT" | grep -q '^WORLD_QA_OK '
 
-python3 - "$SHOT_WORLD" "$SHOT_WORLD_NAV" "$SHOT_STUDIO_UI" <<'PY'
+PAK_EXPORT_OUT="$(blood run blood_editor.main --release -- --pak-export-qa "$EXPORT_DIR")"
+echo "$PAK_EXPORT_OUT"
+echo "$PAK_EXPORT_OUT" | grep -q '^PAK_EXPORT_QA_OK '
+
+RUNTIME_OUT="$(blood run blood_runtime.main --release -- --pak "$EXPORT_DIR/linux/game.bpak" --frames 10)"
+echo "$RUNTIME_OUT"
+echo "$RUNTIME_OUT" | grep -q '^RUNTIME_PAK_OK '
+
+python3 - "$SHOT_WORLD" "$SHOT_PROFILER" "$SHOT_EXPORT_PAK" <<'PY'
 import math
 import struct
 import sys
@@ -190,11 +202,21 @@ check_png(sys.argv[2], 10.0, 10.0, 64)
 check_png(sys.argv[3], 10.0, 10.0, 64)
 PY
 
-echo "=== [7/7] Windows 11 target IR emission check ==="
-rm -rf "$WIN_IR_PATH" "${WIN_IR_PATH}.ll"
+echo "=== [7/7] 3-Target LLVM IR Matrix (Win11 x64, macOS arm64, Wasm32 WebGPU) ==="
+rm -rf "$WIN_IR_PATH" "${WIN_IR_PATH}.ll" "$MAC_IR_PATH" "${MAC_IR_PATH}.ll" "$WASM_IR_PATH" "${WASM_IR_PATH}.ll"
 blood build blood_editor.main --emit ir --target x86_64-pc-windows-msvc -o "$WIN_IR_PATH"
 test -s "$WIN_IR_PATH/MANIFEST.txt"
 ls -lh "$WIN_IR_PATH/MANIFEST.txt"
-ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows IR files:", $1}'
+ls -1 "$WIN_IR_PATH" | wc -l | awk '{print "Windows x64 IR files:", $1}'
 
-echo "=== ALL 7 MILESTONE 4 AUDIT GATES PASSED ==="
+blood build blood_runtime.main --emit ir --target aarch64-apple-darwin -o "$MAC_IR_PATH"
+test -s "$MAC_IR_PATH/MANIFEST.txt"
+ls -lh "$MAC_IR_PATH/MANIFEST.txt"
+ls -1 "$MAC_IR_PATH" | wc -l | awk '{print "macOS arm64 IR files:", $1}'
+
+blood build blood_runtime.wasm_main --emit ir --target wasm32-unknown-unknown -o "$WASM_IR_PATH"
+test -s "$WASM_IR_PATH/MANIFEST.txt"
+ls -lh "$WASM_IR_PATH/MANIFEST.txt"
+ls -1 "$WASM_IR_PATH" | wc -l | awk '{print "Wasm32 WebGPU IR files:", $1}'
+
+echo "=== ALL 7 MILESTONE 5 AUDIT GATES PASSED ==="
