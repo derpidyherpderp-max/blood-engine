@@ -2963,7 +2963,7 @@ void ApplyStudioTheme() {
     c[ImGuiCol_HeaderHovered] = ImVec4(0.235f, 0.314f, 0.467f, 0.95f);
     c[ImGuiCol_HeaderActive] = ImVec4(0.302f, 0.408f, 0.600f, 1.00f);
     c[ImGuiCol_Tab] = ImVec4(0.082f, 0.102f, 0.149f, 1.00f);
-    c[ImGuiCol_TabActive] = ImVec4(0.165f, 0.220f, 0.333f, 1.00f);
+    c[ImGuiCol_TabSelected] = ImVec4(0.165f, 0.220f, 0.333f, 1.00f);
 }
 
 const char* AssetKindBadge(uint8_t kind, ImVec4& out_col) {
