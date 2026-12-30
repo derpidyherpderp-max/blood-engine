@@ -1,0 +1,471 @@
+/// Audited FIPS/RFC vector tests, `@budget(max_heap_allocs: 0)` proofs, and `verify.property` tests for `blood_net_sec`.
+namespace blood_net_sec
+
+priv fn digest_to_hex(digest: [u8; 32]) -> str {
+    let out = std.text.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()] & 127u8)
+        out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()] & 127u8)
+    }
+    out
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.text.with_capacity(data.len() * 2u64)
+    for b in data {
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()] & 127u8)
+        out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()] & 127u8)
+    }
+    out
+}
+
+priv fn vec_repeat_byte(val: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(count)
+    for _ in 0..count {
+        out.push(val)
+    }
+    out
+}
+
+priv fn str_to_bytes(s: view str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn rfc8439_key() -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        key[i] = i.to_u8()
+    }
+    key
+}
+
+priv fn slices_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "FIPS 180-4 SHA-256 official vectors" {
+    let empty: [u8; 0] = []
+    assert sha256_hex(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc = str_to_bytes("abc")
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let m448 = str_to_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert sha256_hex(m448.view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let d1 = sha256(abc.view_of())
+    let d2 = sha256(abc.view_of())
+    let d3 = sha256(empty)
+    assert ct_eq_32(d1, d2)
+    assert !ct_eq_32(d1, d3)
+
+    let d_last = d2
+    d_last[31u64] = d_last[31u64] ^ 0x01u8
+    assert !ct_eq_32(d1, d_last)
+
+    let d_first = d2
+    d_first[0u64] = d_first[0u64] ^ 0x80u8
+    assert !ct_eq_32(d1, d_first)
+}
+
+test "RFC 4231 HMAC-SHA256 test cases 1, 2, 3, 4, 6, 7" {
+    // Test Case 1: 20 bytes of 0x0b, "Hi There"
+    let k1 = vec_repeat_byte(0x0Bu8, 20u64)
+    let m1 = str_to_bytes("Hi There")
+    assert digest_to_hex(hmac_sha256(k1.view_of(), m1.view_of()))
+        == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+    // Test Case 2: "Jefe", "what do ya want for nothing?"
+    let k2 = str_to_bytes("Jefe")
+    let m2 = str_to_bytes("what do ya want for nothing?")
+    assert digest_to_hex(hmac_sha256(k2.view_of(), m2.view_of()))
+        == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    // Test Case 3: 20 bytes of 0xaa, 50 bytes of 0xdd
+    let k3 = vec_repeat_byte(0xAAu8, 20u64)
+    let m3 = vec_repeat_byte(0xDDu8, 50u64)
+    assert digest_to_hex(hmac_sha256(k3.view_of(), m3.view_of()))
+        == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+
+    // Test Case 4: 0x01..0x19, 50 bytes of 0xcd
+    let k4: [u8; 25] = [0u8; 25]
+    for i in 0..25u64 {
+        k4[i] = (i + 1u64).to_u8()
+    }
+    let m4 = vec_repeat_byte(0xCDu8, 50u64)
+    assert digest_to_hex(hmac_sha256(k4, m4.view_of()))
+        == "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+
+    // Test Case 6: 131 bytes of 0xaa (larger than block size), 54-byte message
+    let k6 = vec_repeat_byte(0xAAu8, 131u64)
+    let m6 = str_to_bytes("Test Using Larger Than Block-Size Key - Hash Key First")
+    assert digest_to_hex(hmac_sha256(k6.view_of(), m6.view_of()))
+        == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+
+    // Test Case 7: 131 bytes of 0xaa, 152-byte message
+    let m7 = str_to_bytes(
+        "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+    )
+    assert digest_to_hex(hmac_sha256(k6.view_of(), m7.view_of()))
+        == "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+}
+
+test "RFC 8439 ChaCha20 2.3.2 block and 2.4.2 encryption vectors" {
+    let key = rfc8439_key()
+
+    // Section 2.3.2 block function vector
+    let nonce_232: [u8; 12] = [
+        0x00u8, 0x00u8, 0x00u8, 0x09u8,
+        0x00u8, 0x00u8, 0x00u8, 0x4Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let blk = chacha20_block(key, 1u32, nonce_232)
+    let blk_hex = bytes_to_hex(blk)
+    assert blk_hex
+        == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+
+    // Section 2.4.2 encryption vector (114-byte sunscreen plaintext)
+    let nonce_242: [u8; 12] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x4Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let pt_str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let data = str_to_bytes(pt_str)
+    assert data.len() == 114u64
+
+    chacha20_xor_in_place(key, 1u32, nonce_242, mut data)
+    let expected_ct = "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d"
+    assert bytes_to_hex(data.view_of()) == expected_ct
+
+    // Decrypting again recovers the exact original plaintext.
+    chacha20_xor_in_place(key, 1u32, nonce_242, mut data)
+    let orig = str_to_bytes(pt_str)
+    assert slices_eq(data.view_of(), orig.view_of())
+}
+
+test "Encrypt-then-MAC roundtrip and single-bit tamper rejection" {
+    let enc_key = rfc8439_key()
+    let mac_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        mac_key[i] = (0xA0u64 + i).to_u8()
+    }
+    let nonce: [u8; 12] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+    ]
+    let aad = str_to_bytes("bnet:v1:room=7:seq=42")
+    let pt = str_to_bytes("deterministic multiplayer delta snapshot payload")
+
+    let (ct, tag) = seal_encrypt_then_mac(enc_key, mac_key, nonce, aad.view_of(), pt.view_of())
+    assert ct.len() == pt.len()
+    assert !slices_eq(ct.view_of(), pt.view_of())
+
+    let opened = open_encrypt_then_mac(enc_key, mac_key, nonce, aad.view_of(), ct.view_of(), tag)
+    match opened {
+        .Some(recovered) => assert slices_eq(recovered.view_of(), pt.view_of()),
+        .None => assert false,
+    }
+
+    // Tamper 1 bit in ciphertext.
+    let bad_ct: Vec<u8> = Vec.with_capacity_u8(ct.len())
+    for b in ct.view_of() {
+        bad_ct.push(b)
+    }
+    bad_ct[5u64] = bad_ct[5u64] ^ 0x01u8
+    assert open_encrypt_then_mac(enc_key, mac_key, nonce, aad.view_of(), bad_ct.view_of(), tag)
+        is .None
+
+    // Tamper 1 bit in tag.
+    let bad_tag = tag
+    bad_tag[16u64] = bad_tag[16u64] ^ 0x08u8
+    assert open_encrypt_then_mac(enc_key, mac_key, nonce, aad.view_of(), ct.view_of(), bad_tag)
+        is .None
+
+    // Tamper 1 bit in AAD.
+    let bad_aad: Vec<u8> = Vec.with_capacity_u8(aad.len())
+    for b in aad.view_of() {
+        bad_aad.push(b)
+    }
+    bad_aad[0u64] = bad_aad[0u64] ^ 0x01u8
+    assert open_encrypt_then_mac(enc_key, mac_key, nonce, bad_aad.view_of(), ct.view_of(), tag)
+        is .None
+
+    // Tamper 1 bit in nonce.
+    let bad_nonce = nonce
+    bad_nonce[11u64] = bad_nonce[11u64] ^ 0x01u8
+    assert open_encrypt_then_mac(enc_key, mac_key, bad_nonce, aad.view_of(), ct.view_of(), tag)
+        is .None
+}
+
+test "AuthToken validation and 60-byte wire roundtrip" {
+    let secret = str_to_bytes("shared-session-signing-secret-v1")
+    let tok = issue_auth_token(7u32, 42u32, 1000u64, 2000u64, 2u8, secret.view_of())
+
+    // Valid at boundary and midpoint.
+    assert verify_auth_token(tok, secret.view_of(), 42u32, 1000u64)
+    assert verify_auth_token(tok, secret.view_of(), 42u32, 1500u64)
+    assert verify_auth_token(tok, secret.view_of(), 42u32, 2000u64)
+
+    // Expired, not-yet-valid, wrong room, forged MAC, tampered peer_id, tampered pad.
+    assert !verify_auth_token(tok, secret.view_of(), 42u32, 2001u64)
+    assert !verify_auth_token(tok, secret.view_of(), 42u32, 999u64)
+    assert !verify_auth_token(tok, secret.view_of(), 43u32, 1500u64)
+
+    let wrong_secret = str_to_bytes("other-signing-secret")
+    assert !verify_auth_token(tok, wrong_secret.view_of(), 42u32, 1500u64)
+
+    let forged = tok
+    forged.mac[0u64] = forged.mac[0u64] ^ 0x01u8
+    assert !verify_auth_token(forged, secret.view_of(), 42u32, 1500u64)
+
+    let tampered_peer = tok
+    tampered_peer.peer_id = 8u32
+    assert !verify_auth_token(tampered_peer, secret.view_of(), 42u32, 1500u64)
+
+    let tampered_pad = tok
+    tampered_pad.pad1 = 1u8
+    assert !verify_auth_token(tampered_pad, secret.view_of(), 42u32, 1500u64)
+
+    // Wire roundtrip.
+    let wire = encode_auth_token(tok)
+    assert wire.len() == AUTH_TOKEN_WIRE_BYTES
+    match decode_auth_token(wire) {
+        .Some(dec) => {
+            assert dec == tok
+            assert verify_auth_token(dec, secret.view_of(), 42u32, 1500u64)
+        },
+        .None => assert false,
+    }
+
+    // Wrong length rejected.
+    let short_wire: [u8; 59] = [0u8; 59]
+    assert decode_auth_token(short_wire) is .None
+}
+
+test "ReplayWindow ordering, duplicates, jump >= 64, and exact diff 63 vs 64 boundary" {
+    let win = ReplayWindow.new()
+    assert !win.initialized
+
+    // First packet & in-order.
+    assert win.check_and_accept(10u64)
+    assert win.initialized
+    assert win.highest_seq == 10u64
+    assert win.check_and_accept(11u64)
+    assert win.check_and_accept(15u64)
+
+    // Out-of-order within window.
+    assert win.check_and_accept(12u64)
+    assert win.check_and_accept(14u64)
+
+    // Duplicates rejected.
+    assert !win.check_and_accept(15u64)
+    assert !win.check_and_accept(12u64)
+    assert !win.check_and_accept(10u64)
+
+    // Exact boundary at highest_seq = 100: diff = 63 accepted, diff = 64 rejected.
+    let bw = ReplayWindow.new()
+    assert bw.check_and_accept(100u64)
+    assert !bw.check_and_accept(36u64)
+    assert bw.check_and_accept(37u64)
+    assert !bw.check_and_accept(37u64)
+    assert bw.accepted_count == 2u64
+    assert bw.rejected_count == 2u64
+
+    // Jump by 63 preserves old highest_seq at bit 63.
+    let j63 = ReplayWindow.new()
+    assert j63.check_and_accept(100u64)
+    assert j63.check_and_accept(163u64)
+    assert !j63.check_and_accept(100u64)
+    assert j63.check_and_accept(101u64)
+
+    // Jump by 64 clears prior window completely.
+    let j64 = ReplayWindow.new()
+    assert j64.check_and_accept(100u64)
+    assert j64.check_and_accept(164u64)
+    assert !j64.check_and_accept(100u64)
+    assert j64.check_and_accept(101u64)
+    assert !j64.check_and_accept(99u64)
+}
+
+test "RFC 5389 STUN Binding Request/Response roundtrip, exact wire bytes, and rejections" {
+    let tx_id: [u8; 12] = [
+        0xB7u8, 0xE7u8, 0xA7u8, 0x01u8,
+        0xBCu8, 0x34u8, 0xD6u8, 0x86u8,
+        0xFAu8, 0x87u8, 0xDFu8, 0xAEu8,
+    ]
+    let req = encode_stun_binding_request(tx_id)
+    assert req.len() == 20u64
+    assert bytes_to_hex(req.view_of()) == "000100002112a442b7e7a701bc34d686fa87dfae"
+
+    match decode_stun_binding_request(req.view_of()) {
+        .Some(got_tx) => assert got_tx == tx_id,
+        .None => assert false,
+    }
+
+    // Wrong magic cookie in request rejected.
+    let bad_req: Vec<u8> = Vec.with_capacity_u8(20u64)
+    for b in req.view_of() {
+        bad_req.push(b)
+    }
+    bad_req[4u64] = 0x20u8
+    assert decode_stun_binding_request(bad_req.view_of()) is .None
+
+    // RFC 5769 IPv4 XOR-MAPPED-ADDRESS vector: 192.0.2.1:32853.
+    let mapped = StunMappedAddr {
+        ip: [192u8, 0u8, 2u8, 1u8],
+        port: 32853u16,
+    }
+    let resp = encode_stun_binding_response(tx_id, mapped)
+    assert resp.len() == 32u64
+    assert bytes_to_hex(resp.view_of())
+        == "0101000c2112a442b7e7a701bc34d686fa87dfae002000080001a147e112a643"
+
+    match decode_stun_binding_response(resp.view_of(), tx_id) {
+        .Some(got_addr) => assert got_addr == mapped,
+        .None => assert false,
+    }
+
+    // Wrong magic cookie rejected.
+    let bad_cookie_resp: Vec<u8> = Vec.with_capacity_u8(32u64)
+    for b in resp.view_of() {
+        bad_cookie_resp.push(b)
+    }
+    bad_cookie_resp[7u64] = 0x43u8
+    assert decode_stun_binding_response(bad_cookie_resp.view_of(), tx_id) is .None
+
+    // Wrong tx_id rejected.
+    let wrong_tx = tx_id
+    wrong_tx[0u64] = wrong_tx[0u64] ^ 0xFFu8
+    assert decode_stun_binding_response(resp.view_of(), wrong_tx) is .None
+
+    // Truncated response rejected.
+    assert decode_stun_binding_response(resp.view_of()[0..28u64], tx_id) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replay_window_budget_proof() -> u64 {
+    let win = ReplayWindow.new()
+    let accepted = 0u64
+    for i in 0..128u64 {
+        if win.check_and_accept(i * 2u64) {
+            accepted += 1u64
+        }
+        if win.check_and_accept(i * 2u64) {
+            accepted += 1u64
+        }
+    }
+    if win.check_and_accept(254u64 - 63u64) {
+        accepted += 1u64
+    }
+    if win.check_and_accept(254u64 - 64u64) {
+        accepted += 1u64
+    }
+    accepted + win.rejected_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chacha20_block_budget_proof(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    data: [u8; 64],
+) -> u64 {
+    let ks = chacha20_block(key, 1u32, nonce)
+    let buf: [u8; 64] = data
+    let ct = chacha20_xor_fixed64(key, 1u32, nonce, mut buf)
+    let rt = chacha20_xor_fixed64(key, 1u32, nonce, mut ct)
+    ks[0u64].to_u64() + rt[0u64].to_u64() + rt[63u64].to_u64()
+}
+
+test "budget_zero_alloc_replay_window" {
+    let score = replay_window_budget_proof()
+    assert score == 258u64
+}
+
+test "budget_zero_alloc_chacha20_block" {
+    let key = rfc8439_key()
+    let nonce: [u8; 12] = [0u8; 12]
+    let data: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        data[i] = i.to_u8()
+    }
+    let score = chacha20_block_budget_proof(key, nonce, data)
+    assert score == (chacha20_block(key, 1u32, nonce)[0u64].to_u64() + 63u64)
+}
+
+test "property: ChaCha20 XOR is an involution across random keys, nonces, counters, and payloads" (
+    seed: u64,
+) {
+    verify.property(seed: seed, trials: 1u64, name: "chacha20_xor_involution") { mut t =>
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 {
+            key[i] = t.uint_span(0u64, 255u64).to_u8()
+        }
+        let nonce: [u8; 12] = [0u8; 12]
+        for i in 0..12u64 {
+            nonce[i] = t.uint_span(0u64, 255u64).to_u8()
+        }
+        let counter = t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32()
+        let msg_len = t.uint_span(0u64, 192u64)
+        let msg = t.bytes(msg_len)
+        let work: Vec<u8> = Vec.with_capacity_u8(msg.len())
+        for b in msg.view_of() {
+            work.push(b)
+        }
+        chacha20_xor_in_place(key, counter, nonce, mut work)
+        chacha20_xor_in_place(key, counter, nonce, mut work)
+        slices_eq(work.view_of(), msg.view_of())
+    }
+}
+
+test "property: ReplayWindow never accepts any sequence number twice and enforces 64-packet bound" (
+    seed: u64,
+) {
+    verify.property(seed: seed, trials: 1u64, name: "replay_window_duplicate_rejection") { mut t =>
+        let win = ReplayWindow.new()
+        let steps = t.uint_span(1u64, 48u64)
+        let seen: Vec<u64> = Vec.with_capacity(steps)
+        let ok = true
+        for _ in 0..steps {
+            let seq = t.uint_span(0u64, 200u64)
+            let already_seen = false
+            for prev in seen.view_of() {
+                if prev == seq {
+                    already_seen = true
+                    break
+                }
+            }
+            let accepted = win.check_and_accept(seq)
+            if already_seen && accepted {
+                ok = false
+            }
+            if !already_seen && accepted {
+                seen.push(seq)
+            }
+            // Immediate replay of any accepted sequence must be rejected.
+            if accepted && win.check_and_accept(seq) {
+                ok = false
+            }
+            if win.initialized && win.highest_seq >= 64u64 {
+                if win.check_and_accept(win.highest_seq - 64u64) {
+                    ok = false
+                }
+            }
+        }
+        ok && (win.accepted_count == seen.len())
+    }
+}

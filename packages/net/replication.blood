@@ -1,0 +1,587 @@
+/// Delta-compressed state replication, spatial interest culling, snapshot interpolation ring (`lerp`/`slerp`), and authority-validated RPC routing.
+namespace blood_net
+
+/// PI constant (`f32`) for shortest-arc angular wrapping.
+priv const NET_PI: f32 = 3.1415927f32
+
+/// Two-PI constant (`f32`) for shortest-arc angular wrapping.
+priv const NET_TWO_PI: f32 = 6.2831855f32
+
+/// Delta field bit: entity `pos` changed.
+pub const DELTA_FIELD_POS: u8 = 1u8
+
+/// Delta field bit: entity `yaw` changed.
+pub const DELTA_FIELD_YAW: u8 = 2u8
+
+/// Delta field bit: entity `pitch` changed.
+pub const DELTA_FIELD_PITCH: u8 = 4u8
+
+/// Delta field bit: entity `vel` changed.
+pub const DELTA_FIELD_VEL: u8 = 8u8
+
+/// Delta field bit: entity `flags` changed.
+pub const DELTA_FIELD_FLAGS: u8 = 16u8
+
+/// Delta field bit: entity `owner_peer` changed.
+pub const DELTA_FIELD_OWNER: u8 = 32u8
+
+/// Delta encoding flag indicating `pos`/`vel` components use compact signed 16-bit quantization.
+pub const DELTA_FIELD_QUANTIZED: u8 = 64u8
+
+/// Fixed ring capacity (number of timestamped snapshots) inside `SnapshotBuffer`.
+pub const SNAP_RING_CAP: u64 = 64u64
+
+/// Fixed maximum entity count stored per snapshot frame inside `SnapshotBuffer`.
+pub const SNAP_MAX_ENTITIES: u64 = 16u64
+
+/// Replicated kinematic and ownership state for one networked entity.
+@derive(Copy)
+pub struct NetEntityState {
+    pub entity_id: u32,
+    pub owner_peer: u32,
+    pub pos: math.Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub vel: math.Vec3,
+    pub flags: u32,
+}
+
+/// Returns a zeroed `NetEntityState`.
+pub fn NetEntityState.zero() -> NetEntityState {
+    NetEntityState {
+        entity_id: 0u32,
+        owner_peer: 0u32,
+        pos: math.Vec3.ZERO,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        vel: math.Vec3.ZERO,
+        flags: 0u32,
+    }
+}
+
+/// Encoded delta replication batch emitted for a single peer and server tick.
+pub struct DeltaBatch {
+    pub server_tick: u32,
+    pub entity_count: u32,
+    pub culled_out: u32,
+    pub changed_count: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Quantizes a float by `step` for delta comparison and compact serialization; returns `0` when `step <= 0`.
+priv fn quantize_i32(val: f32, step: f32) -> i32 {
+    if step <= 0.0f32 {
+        return 0i32
+    }
+    std.f32.round(val / step).to_i32_sat()
+}
+
+/// Returns true if two floats differ beyond the given quantization step (or exact bit equality when `step <= 0`).
+priv fn float_changed(a: f32, b: f32, step: f32) -> bool {
+    if step > 0.0f32 {
+        quantize_i32(a, step) != quantize_i32(b, step)
+    } else {
+        std.f32.to_bits(a) != std.f32.to_bits(b)
+    }
+}
+
+/// Returns true when `v` fits inside signed 16-bit integer range `[-32767, 32767]`.
+priv fn fits_i16(v: i32) -> bool {
+    v >= -32_767i32 && v <= 32_767i32
+}
+
+/// Appends a signed 16-bit integer in little-endian two's-complement byte order.
+priv fn push_i16_le(mut out: std.bytes.Bytes, v: i32) {
+    let bits = v.to_i16().to_u16()
+    out.push_u16_le(bits)
+}
+
+/// Appends an `f32` in IEEE 754 little-endian bit representation.
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Returns true if `vec` components all quantize within `i16` range for `step`.
+priv fn vec3_fits_quantized_i16(v: math.Vec3, step: f32) -> bool {
+    step > 0.0f32
+        && fits_i16(quantize_i32(v.x, step))
+        && fits_i16(quantize_i32(v.y, step))
+        && fits_i16(quantize_i32(v.z, step))
+}
+
+/// Per-entity acknowledged baseline stored per connected peer.
+@derive(Copy)
+priv struct PeerBaselineEntry {
+    priv entity_id: u32,
+    priv state: NetEntityState,
+    priv tick: u32,
+}
+
+/// Per-peer replication baseline snapshot history.
+priv struct PeerBaseline {
+    priv peer_id: u32,
+    priv last_acked_tick: u32,
+    priv entries: Vec<PeerBaselineEntry>,
+}
+
+/// Server-side authoritative replication manager with spatial interest culling and per-peer delta encoding.
+pub struct ReplicationServer {
+    pub entities: Vec<NetEntityState>,
+    priv baselines: Vec<PeerBaseline>,
+}
+
+/// Creates an empty `ReplicationServer`.
+pub fn ReplicationServer.new() -> ReplicationServer {
+    ReplicationServer {
+        entities: Vec.new(),
+        baselines: Vec.new(),
+    }
+}
+
+/// Inserts or updates an authoritative entity state.
+pub fn ReplicationServer.upsert_entity(mut s: ReplicationServer, state: NetEntityState) {
+    let n = s.entities.len()
+    for i in 0..n {
+        if s.entities[i].entity_id == state.entity_id {
+            s.entities[i] = state
+            return
+        }
+    }
+    s.entities.push(state)
+}
+
+/// Finds the baseline state of `entity_id` for `peer_id` if previously acknowledged.
+priv fn find_peer_baseline_state(
+    baselines: [PeerBaseline],
+    peer_id: u32,
+    entity_id: u32,
+) -> Option<NetEntityState> {
+    for pb in baselines {
+        if pb.peer_id == peer_id {
+            for e in pb.entries.view_of() {
+                if e.entity_id == entity_id {
+                    return .Some(e.state)
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Computes the field-dirty bitmask comparing `cur` against `prev` at quantization resolution `step`.
+priv fn compute_dirty_mask(cur: NetEntityState, prev: NetEntityState, step: f32) -> u8 {
+    let mask = 0u8
+    if float_changed(cur.pos.x, prev.pos.x, step)
+        || float_changed(cur.pos.y, prev.pos.y, step)
+        || float_changed(cur.pos.z, prev.pos.z, step)
+    {
+        mask = mask | DELTA_FIELD_POS
+    }
+    if float_changed(cur.yaw, prev.yaw, step) {
+        mask = mask | DELTA_FIELD_YAW
+    }
+    if float_changed(cur.pitch, prev.pitch, step) {
+        mask = mask | DELTA_FIELD_PITCH
+    }
+    if float_changed(cur.vel.x, prev.vel.x, step)
+        || float_changed(cur.vel.y, prev.vel.y, step)
+        || float_changed(cur.vel.z, prev.vel.z, step)
+    {
+        mask = mask | DELTA_FIELD_VEL
+    }
+    if cur.flags != prev.flags {
+        mask = mask | DELTA_FIELD_FLAGS
+    }
+    if cur.owner_peer != prev.owner_peer {
+        mask = mask | DELTA_FIELD_OWNER
+    }
+    mask
+}
+
+/// Builds a spatially culled delta-encoded replication batch for `peer_id`.
+/// Wire format: `server_tick (u32 LE) | changed_count (u32 LE) | [entity_id (u32 LE) | mask (u8) | dirty fields...]`
+pub fn ReplicationServer.build_delta_for_peer(
+    mut s: ReplicationServer,
+    peer_id: u32,
+    server_tick: u32,
+    observer: math.Vec3,
+    interest_radius: f32,
+    quantize_step: f32,
+) -> DeltaBatch {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u32_le(server_tick)
+    out.push_u32_le(0u32)
+
+    let radius_sq = interest_radius * interest_radius
+    let entity_count = s.entities.len().to_u32()
+    let culled_out = 0u32
+    let changed_count = 0u32
+
+    for e in s.entities.view_of() {
+        if math.Vec3.distance_sq(e.pos, observer) > radius_sq {
+            culled_out += 1u32
+            continue
+        }
+        let mask = match find_peer_baseline_state(s.baselines.view_of(), peer_id, e.entity_id) {
+            .Some(prev) => compute_dirty_mask(e, prev, quantize_step),
+            .None => {
+                DELTA_FIELD_POS
+                    | DELTA_FIELD_YAW
+                    | DELTA_FIELD_PITCH
+                    | DELTA_FIELD_VEL
+                    | DELTA_FIELD_FLAGS
+                    | DELTA_FIELD_OWNER
+            }
+        }
+        if mask == 0u8 {
+            continue
+        }
+
+        let use_q = quantize_step > 0.0f32
+            && ((mask & DELTA_FIELD_POS) == 0u8 || vec3_fits_quantized_i16(e.pos, quantize_step))
+            && ((mask & DELTA_FIELD_VEL) == 0u8 || vec3_fits_quantized_i16(e.vel, quantize_step))
+            && ((mask & DELTA_FIELD_YAW) == 0u8 || fits_i16(quantize_i32(e.yaw, quantize_step)))
+            && ((mask & DELTA_FIELD_PITCH) == 0u8 || fits_i16(quantize_i32(e.pitch, quantize_step)))
+        let wire_mask = if use_q { mask | DELTA_FIELD_QUANTIZED } else { mask }
+
+        out.push_u32_le(e.entity_id)
+        out.push_byte(wire_mask)
+        if (mask & DELTA_FIELD_OWNER) != 0u8 {
+            out.push_u32_le(e.owner_peer)
+        }
+        if (mask & DELTA_FIELD_POS) != 0u8 {
+            if use_q {
+                push_i16_le(mut out, quantize_i32(e.pos.x, quantize_step))
+                push_i16_le(mut out, quantize_i32(e.pos.y, quantize_step))
+                push_i16_le(mut out, quantize_i32(e.pos.z, quantize_step))
+            } else {
+                push_f32_le(mut out, e.pos.x)
+                push_f32_le(mut out, e.pos.y)
+                push_f32_le(mut out, e.pos.z)
+            }
+        }
+        if (mask & DELTA_FIELD_YAW) != 0u8 {
+            if use_q && fits_i16(quantize_i32(e.yaw, quantize_step)) {
+                push_i16_le(mut out, quantize_i32(e.yaw, quantize_step))
+            } else {
+                push_f32_le(mut out, e.yaw)
+            }
+        }
+        if (mask & DELTA_FIELD_PITCH) != 0u8 {
+            if use_q && fits_i16(quantize_i32(e.pitch, quantize_step)) {
+                push_i16_le(mut out, quantize_i32(e.pitch, quantize_step))
+            } else {
+                push_f32_le(mut out, e.pitch)
+            }
+        }
+        if (mask & DELTA_FIELD_VEL) != 0u8 {
+            if use_q {
+                push_i16_le(mut out, quantize_i32(e.vel.x, quantize_step))
+                push_i16_le(mut out, quantize_i32(e.vel.y, quantize_step))
+                push_i16_le(mut out, quantize_i32(e.vel.z, quantize_step))
+            } else {
+                push_f32_le(mut out, e.vel.x)
+                push_f32_le(mut out, e.vel.y)
+                push_f32_le(mut out, e.vel.z)
+            }
+        }
+        if (mask & DELTA_FIELD_FLAGS) != 0u8 {
+            out.push_u32_le(e.flags)
+        }
+        changed_count += 1u32
+    }
+
+    out.put_u32_le(4u64, changed_count)
+    DeltaBatch {
+        server_tick,
+        entity_count,
+        culled_out,
+        changed_count,
+        bytes: out.into_vec(),
+    }
+}
+
+/// Commits acknowledged entity states into `peer_id`'s delta baseline for `ack_tick`.
+pub fn ReplicationServer.ack_baseline(
+    mut s: ReplicationServer,
+    peer_id: u32,
+    ack_tick: u32,
+    states: [NetEntityState],
+) {
+    let pb_idx: Option<u64> = .None
+    for i in 0..s.baselines.len() {
+        if s.baselines[i].peer_id == peer_id {
+            pb_idx = .Some(i)
+            break
+        }
+    }
+    let idx = match pb_idx {
+        .Some(i) => i,
+        .None => {
+            s.baselines.push(PeerBaseline {
+                peer_id,
+                last_acked_tick: ack_tick,
+                entries: Vec.new(),
+            })
+            s.baselines.len() - 1u64
+        }
+    }
+    s.baselines[idx].last_acked_tick = ack_tick
+    for st in states {
+        let updated = for j in 0..s.baselines[idx].entries.len() {
+            if s.baselines[idx].entries[j].entity_id == st.entity_id {
+                s.baselines[idx].entries[j].state = st
+                s.baselines[idx].entries[j].tick = ack_tick
+                break true
+            }
+        } else {
+            false
+        }
+        if !updated {
+            s.baselines[idx].entries.push(PeerBaselineEntry {
+                entity_id: st.entity_id,
+                state: st,
+                tick: ack_tick,
+            })
+        }
+    }
+}
+
+/// Zero-allocation spatial interest culling writing matching entity indices into pre-reserved `out_indices`.
+@budget(max_heap_allocs: 0)
+pub fn cull_interest_in_place(
+    entities: [NetEntityState],
+    observer: math.Vec3,
+    radius: f32,
+    mut out_indices: Vec<u32>,
+    max_out: u64,
+) -> u32 {
+    out_indices.clear()
+    let radius_sq = radius * radius
+    let count = 0u32
+    let n = entities.len()
+    for i in 0..n {
+        if out_indices.len() >= max_out {
+            break
+        }
+        if math.Vec3.distance_sq(entities[i].pos, observer) <= radius_sq {
+            out_indices.push(i.to_u32())
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Wraps an angle delta in radians into `[-pi, pi]`.
+priv fn wrap_angle_pi(angle: f32) -> f32 {
+    let a = angle
+    while a > NET_PI {
+        a = a - NET_TWO_PI
+    }
+    while a < -NET_PI {
+        a = a + NET_TWO_PI
+    }
+    a
+}
+
+/// Shortest-arc angular interpolation (equivalent to single-axis quaternion `slerp`).
+pub fn lerp_angle_shortest(a: f32, b: f32, t: f32) -> f32 {
+    let delta = wrap_angle_pi(b - a)
+    a + delta * t
+}
+
+/// Spherical linear interpolation (`math.Quat.slerp`) between two Y-axis yaw orientations.
+pub fn slerp_yaw_quat(yaw_a: f32, yaw_b: f32, t: f32) -> math.Quat {
+    let qa = math.Quat.from_rotation_y(yaw_a)
+    let qb = math.Quat.from_rotation_y(yaw_b)
+    math.Quat.slerp(qa, qb, t)
+}
+
+/// Fixed-capacity snapshot frame stored inside `SnapshotBuffer`.
+pub struct SnapshotFrame {
+    pub tick: u32,
+    pub time_s: f32,
+    pub count: u32,
+    pub valid: bool,
+    pub entities: [NetEntityState; 16],
+}
+
+/// Creates an empty invalid `SnapshotFrame`.
+priv fn empty_snapshot_frame() -> SnapshotFrame {
+    SnapshotFrame {
+        tick: 0u32,
+        time_s: 0.0f32,
+        count: 0u32,
+        valid: false,
+        entities: [NetEntityState.zero(); 16],
+    }
+}
+
+/// Fixed-capacity 64-frame snapshot ring supporting zero-allocation `lerp`/`slerp` interpolation.
+pub struct SnapshotBuffer {
+    pub frames: Vec<SnapshotFrame>,
+    pub head: u64,
+    pub count: u64,
+}
+
+/// Allocates a 64-frame `SnapshotBuffer` upfront so sampling and recording perform zero heap allocations.
+pub fn SnapshotBuffer.new() -> SnapshotBuffer {
+    let frames: Vec<SnapshotFrame> = Vec.with_capacity(SNAP_RING_CAP)
+    for _ in 0..SNAP_RING_CAP {
+        frames.push(empty_snapshot_frame())
+    }
+    SnapshotBuffer {
+        frames: move frames,
+        head: 0u64,
+        count: 0u64,
+    }
+}
+
+/// Pushes a timestamped entity snapshot into the ring buffer, overwriting the oldest frame when full.
+pub fn SnapshotBuffer.push_snapshot(
+    mut buf: SnapshotBuffer,
+    tick: u32,
+    time_s: f32,
+    entities: [NetEntityState],
+) {
+    let slot = buf.head % SNAP_RING_CAP
+    let take = if entities.len() < SNAP_MAX_ENTITIES {
+        entities.len()
+    } else {
+        SNAP_MAX_ENTITIES
+    }
+    buf.frames[slot].tick = tick
+    buf.frames[slot].time_s = time_s
+    buf.frames[slot].count = take.to_u32()
+    buf.frames[slot].valid = true
+    for i in 0..take {
+        buf.frames[slot].entities[i] = entities[i]
+    }
+    buf.head = (buf.head + 1u64) % SNAP_RING_CAP
+    if buf.count < SNAP_RING_CAP {
+        buf.count += 1u64
+    }
+}
+
+/// Finds `entity_id` inside `frame` if present.
+priv fn find_entity_in_frame(frame: SnapshotFrame, entity_id: u32) -> Option<NetEntityState> {
+    let n = frame.count.to_u64()
+    for i in 0..n {
+        if frame.entities[i].entity_id == entity_id {
+            return .Some(frame.entities[i])
+        }
+    }
+    .None
+}
+
+/// Samples an interpolated entity state at `render_time_s` using `math.Vec3.lerp` and shortest-arc angular interpolation.
+@budget(max_heap_allocs: 0)
+pub fn SnapshotBuffer.sample_interpolated(
+    buf: SnapshotBuffer,
+    render_time_s: f32,
+    entity_id: u32,
+) -> Option<NetEntityState> {
+    let has_prev = false
+    let prev_t = 0.0f32
+    let prev_s = NetEntityState.zero()
+    let has_next = false
+    let next_t = 0.0f32
+    let next_s = NetEntityState.zero()
+
+    for i in 0..SNAP_RING_CAP {
+        let f = buf.frames[i]
+        if !f.valid {
+            continue
+        }
+        let st = match find_entity_in_frame(f, entity_id) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if f.time_s <= render_time_s {
+            if !has_prev || f.time_s >= prev_t {
+                has_prev = true
+                prev_t = f.time_s
+                prev_s = st
+            }
+        }
+        if f.time_s >= render_time_s {
+            if !has_next || f.time_s <= next_t {
+                has_next = true
+                next_t = f.time_s
+                next_s = st
+            }
+        }
+    }
+
+    if has_prev && has_next {
+        let span = next_t - prev_t
+        let alpha = if span > 0.000_001f32 {
+            std.f32.clamp((render_time_s - prev_t) / span, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        return .Some(NetEntityState {
+            entity_id: prev_s.entity_id,
+            owner_peer: prev_s.owner_peer,
+            pos: math.Vec3.lerp(prev_s.pos, next_s.pos, alpha),
+            yaw: lerp_angle_shortest(prev_s.yaw, next_s.yaw, alpha),
+            pitch: lerp_angle_shortest(prev_s.pitch, next_s.pitch, alpha),
+            vel: math.Vec3.lerp(prev_s.vel, next_s.vel, alpha),
+            flags: prev_s.flags,
+        })
+    }
+    if has_prev {
+        return .Some(prev_s)
+    }
+    if has_next {
+        return .Some(next_s)
+    }
+    .None
+}
+
+/// Authority-checked RPC request categories routed to the simulation server.
+@derive(Copy, Eq, Show)
+pub enum RpcKind {
+    MoveRequest,
+    FireWeapon,
+    InteractEntity,
+    AdminKick,
+}
+
+/// Server-side RPC authorization gate rejecting spoofed ownership and unauthorized admin actions.
+@derive(Copy, Eq)
+pub struct RpcRouter {
+    pub accepted: u64,
+    pub rejected: u64,
+}
+
+/// Creates a zeroed `RpcRouter`.
+pub fn RpcRouter.new() -> RpcRouter {
+    RpcRouter {
+        accepted: 0u64,
+        rejected: 0u64,
+    }
+}
+
+/// Validates peer ownership/role authority for `kind`, incrementing `accepted` or `rejected`.
+pub fn RpcRouter.validate_and_route(
+    mut r: RpcRouter,
+    sender_peer: u32,
+    sender_role: u8,
+    target_owner: u32,
+    kind: RpcKind,
+) -> bool {
+    let allowed = match kind {
+        .MoveRequest => sender_peer != 0u32 && sender_peer == target_owner,
+        .FireWeapon => sender_peer != 0u32 && sender_peer == target_owner,
+        .InteractEntity => sender_peer != 0u32,
+        .AdminKick => sender_peer != 0u32 && sender_role >= 1u8,
+    }
+    if allowed {
+        r.accepted += 1u64
+    } else {
+        r.rejected += 1u64
+    }
+    allowed
+}

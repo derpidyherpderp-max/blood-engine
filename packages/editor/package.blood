@@ -1,9 +1,9 @@
-/// Core Blood Engine Studio editor application (Milestone 5).
+/// Core Blood Engine Studio editor application (Milestone 6).
 Package {
     name: "blood_editor"
     version: "0.1.0"
     entry: "blood_editor.main"
-    caps: [.Fs, .Env, .Stdio, .Clock]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
         Dep { name: "blood_abi" }
         Dep { name: "blood_ecs" }
@@ -20,6 +20,9 @@ Package {
         Dep { name: "blood_pak", caps: [.Fs] }
         Dep { name: "blood_profiler" }
         Dep { name: "blood_export", caps: [.Fs] }
+        Dep { name: "blood_net_sec" }
+        Dep { name: "blood_net", caps: [.Net, .Clock] }
+        Dep { name: "blood_codev" }
         Dep { name: "math", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]

@@ -1,0 +1,798 @@
+/// Deterministic `std.sim.NetEnv` WAN simulation test, unit tests, zero-allocation `@budget` proofs, and 256-seed `verify.property` tests for `blood_net`.
+namespace blood_net
+
+priv fn test_enc_key() -> [u8; 32] {
+    [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8,
+        0x28u8, 0x29u8, 0x2Au8, 0x2Bu8, 0x2Cu8, 0x2Du8, 0x2Eu8, 0x2Fu8,
+    ]
+}
+
+priv fn test_mac_key() -> [u8; 32] {
+    [
+        0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8,
+        0xA8u8, 0xA9u8, 0xAAu8, 0xABu8, 0xACu8, 0xADu8, 0xAEu8, 0xAFu8,
+        0xB0u8, 0xB1u8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8,
+        0xB8u8, 0xB9u8, 0xBAu8, 0xBBu8, 0xBCu8, 0xBDu8, 0xBEu8, 0xBFu8,
+    ]
+}
+
+priv fn test_room_secret() -> [u8; 16] {
+    [
+        0x53u8, 0x45u8, 0x43u8, 0x52u8, 0x45u8, 0x54u8, 0x2Du8, 0x42u8,
+        0x4Eu8, 0x45u8, 0x54u8, 0x2Du8, 0x52u8, 0x4Fu8, 0x4Fu8, 0x4Du8,
+    ]
+}
+
+priv fn slices_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_repetitive_payload(len: u64, tag: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    for i in 0..len {
+        let b = if i == 0u64 { tag } else { (i % 4u64).to_u8() + 0x41u8 }
+        out.push(b)
+    }
+    out
+}
+
+priv fn make_incompressible_payload(len: u64, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let x = seed
+    for _ in 0..len {
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ (x << 5u32)
+        out.push((x & 0xFFu32).to_u8())
+    }
+    out
+}
+
+priv fn copy_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "BNET LZ4 + CRC32 + ChaCha20 + HMAC roundtrip, fallback, and tamper rejections" {
+    let empty: Vec<u8> = Vec.new()
+    assert crc32_ieee(empty.view_of()) == 0u32
+    let check_vec: Vec<u8> = Vec.with_capacity_u8(9u64)
+    check_vec.push_bytes([49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8])
+    assert crc32_ieee(check_vec.view_of()) == 0xCBF4_3926u32
+
+    let ek = test_enc_key()
+    let mk = test_mac_key()
+    let hdr = bnet_header_default(BNET_CHAN_RELIABLE, 7u32, 42u32, 40u32, 0x05u32)
+
+    // Repetitive payload compresses smaller than raw and seals with ChaCha20+HMAC.
+    let raw_rep = make_repetitive_payload(512u64, 0x7Eu8)
+    let wire = encode_bnet_packet(hdr, raw_rep.view_of(), true, .Some(ek), .Some(mk))
+    assert wire.len() < BNET_WIRE_HEADER_BYTES + raw_rep.len() + BNET_MAC_TAG_BYTES
+    match decode_bnet_packet(wire.view_of(), .Some(ek), .Some(mk)) {
+        .Some(pkt) => {
+            assert pkt.header.magic == BNET_MAGIC
+            assert pkt.header.version == BNET_VERSION
+            assert pkt.header.channel == BNET_CHAN_RELIABLE
+            assert pkt.header.peer_id == 7u32
+            assert pkt.header.seq == 42u32
+            assert pkt.header.ack == 40u32
+            assert pkt.header.ack_bits == 0x05u32
+            assert (pkt.header.flags & BNET_FLAG_COMPRESSED) != 0u8
+            assert (pkt.header.flags & BNET_FLAG_ENCRYPTED) != 0u8
+            assert (pkt.header.flags & BNET_FLAG_AUTH_MAC) != 0u8
+            assert pkt.header.raw_len == 512u16
+            assert slices_eq(pkt.payload.view_of(), raw_rep.view_of())
+        }
+        .None => assert false,
+    }
+
+    // Incompressible payload stays uncompressed cleanly.
+    let raw_rand = make_incompressible_payload(128u64, 0xDEAD_BEEFu32)
+    let wire_rand = encode_bnet_packet(hdr, raw_rand.view_of(), true, .Some(ek), .Some(mk))
+    match decode_bnet_packet(wire_rand.view_of(), .Some(ek), .Some(mk)) {
+        .Some(pkt) => {
+            assert (pkt.header.flags & BNET_FLAG_COMPRESSED) == 0u8
+            assert slices_eq(pkt.payload.view_of(), raw_rand.view_of())
+        }
+        .None => assert false,
+    }
+
+    // Flipping header byte, ciphertext byte, or HMAC tag byte must fail authentication.
+    let bad_hdr = copy_to_vec(wire.view_of())
+    bad_hdr[8u64] = bad_hdr[8u64] ^ 0x01u8
+    assert decode_bnet_packet(bad_hdr.view_of(), .Some(ek), .Some(mk)) is .None
+
+    let bad_ct = copy_to_vec(wire.view_of())
+    bad_ct[BNET_WIRE_HEADER_BYTES] = bad_ct[BNET_WIRE_HEADER_BYTES] ^ 0x01u8
+    assert decode_bnet_packet(bad_ct.view_of(), .Some(ek), .Some(mk)) is .None
+
+    let bad_tag = copy_to_vec(wire.view_of())
+    let last_idx = bad_tag.len() - 1u64
+    bad_tag[last_idx] = bad_tag[last_idx] ^ 0x80u8
+    assert decode_bnet_packet(bad_tag.view_of(), .Some(ek), .Some(mk)) is .None
+
+    // Wrong MAC key rejected.
+    let wrong_mk = mk
+    wrong_mk[0u64] = wrong_mk[0u64] ^ 0xFFu8
+    assert decode_bnet_packet(wire.view_of(), .Some(ek), .Some(wrong_mk)) is .None
+
+    // Plaintext downgrade rejected when keys are configured, allowed only with (.None, .None).
+    let plain_wire = encode_bnet_packet(hdr, raw_rep.view_of(), true, .None, .None)
+    assert decode_bnet_packet(plain_wire.view_of(), .Some(ek), .Some(mk)) is .None
+    assert decode_bnet_packet(plain_wire.view_of(), .None, .None) is .Some(_)
+
+    // Truncated packet rejected.
+    assert decode_bnet_packet(wire.view_of()[0..16u64], .Some(ek), .Some(mk)) is .None
+
+    // Half-protected flag (Encrypted without AuthMac) rejected.
+    let half_flag = copy_to_vec(plain_wire.view_of())
+    half_flag[6u64] = BNET_FLAG_ENCRYPTED
+    assert decode_bnet_packet(half_flag.view_of(), .None, .None) is .None
+}
+
+test "AckTracker sliding 32-bit bitmask, wraparound, and packet loss calculation" {
+    let t = AckTracker.new()
+    assert t.observe_remote(10u32)
+    assert t.remote_seq == 10u32
+    assert t.ack_bits == 0u32
+    assert !t.observe_remote(10u32)
+
+    assert t.observe_remote(13u32)
+    assert t.remote_seq == 13u32
+    // Bit 2 corresponds to 13 - 3 = 10.
+    assert ack_bitmask_contains(t.remote_seq, t.ack_bits, 13u32)
+    assert ack_bitmask_contains(t.remote_seq, t.ack_bits, 10u32)
+    assert !ack_bitmask_contains(t.remote_seq, t.ack_bits, 11u32)
+
+    // Out-of-order fill for 11 succeeds once and rejects duplicates.
+    assert t.observe_remote(11u32)
+    assert !t.observe_remote(11u32)
+    assert ack_bitmask_contains(t.remote_seq, t.ack_bits, 11u32)
+
+    // Boundary: diff == 32 accepted, diff == 33 rejected.
+    let b = AckTracker.new()
+    assert b.observe_remote(100u32)
+    assert b.observe_remote(68u32)
+    assert !b.observe_remote(67u32)
+    assert !b.observe_remote(68u32)
+
+    // Wraparound across u32::MAX.
+    let w = AckTracker.new()
+    assert w.observe_remote(0xFFFF_FFFEu32)
+    assert w.observe_remote(1u32)
+    assert w.remote_seq == 1u32
+    assert ack_bitmask_contains(w.remote_seq, w.ack_bits, 0xFFFF_FFFEu32)
+
+    // Apply remote ack and verify loss percentage.
+    let sender = AckTracker.new()
+    let sent: [u32; 4] = [1u32, 38u32, 39u32, 40u32]
+    let acked = sender.apply_remote_ack(40u32, 0b01u32, sent)
+    assert acked == 2u32
+    assert sender.acked_count == 2u64
+    assert sender.lost_count == 1u64
+    assert approx_eq(sender.packet_loss_pct(), 33.3333f32, 0.05f32)
+}
+
+test "RttEstimator follows RFC 6298, ignores retransmits per Karn, and clamps RTO" {
+    let est = RttEstimator.new()
+    assert approx_eq(est.rto_ms, 1000.0f32, 0.001f32)
+
+    // Retransmitted samples are ignored before and after initialization.
+    est.observe_sample(500.0f32, true)
+    assert !est.initialized
+    assert est.samples == 0u64
+    assert est.ignored_retransmits == 1u64
+
+    est.observe_sample(40.0f32, false)
+    assert est.initialized
+    assert est.samples == 1u64
+    assert approx_eq(est.srtt_ms, 40.0f32, 0.001f32)
+    assert approx_eq(est.rttvar_ms, 20.0f32, 0.001f32)
+    assert approx_eq(est.rto_ms, 120.0f32, 0.001f32)
+
+    est.observe_sample(999.0f32, true)
+    assert est.ignored_retransmits == 2u64
+    assert approx_eq(est.srtt_ms, 40.0f32, 0.001f32)
+
+    // Lower clamp check at 50.0 ms.
+    let low = RttEstimator.new()
+    low.observe_sample(2.0f32, false)
+    assert approx_eq(low.rto_ms, 50.0f32, 0.001f32)
+
+    // Exponential backoff clamps at 2000.0 ms.
+    let hi = RttEstimator.new()
+    hi.observe_sample(600.0f32, false)
+    hi.backoff_timeout()
+    hi.backoff_timeout()
+    assert approx_eq(hi.rto_ms, 2000.0f32, 0.001f32)
+}
+
+test "ReplicationServer spatial culling, delta byte savings, SnapshotBuffer lerp/slerp, and RpcRouter" {
+    let srv = ReplicationServer.new()
+    let e1 = NetEntityState {
+        entity_id: 1u32,
+        owner_peer: 10u32,
+        pos: math.Vec3.new(1.0f32, 0.0f32, 2.0f32),
+        yaw: 0.5f32,
+        pitch: 0.1f32,
+        vel: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        flags: 3u32,
+    }
+    let e2 = NetEntityState {
+        entity_id: 2u32,
+        owner_peer: 20u32,
+        pos: math.Vec3.new(500.0f32, 0.0f32, 0.0f32),
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        vel: math.Vec3.ZERO,
+        flags: 0u32,
+    }
+    srv.upsert_entity(e1)
+    srv.upsert_entity(e2)
+
+    let first = srv.build_delta_for_peer(10u32, 1u32, math.Vec3.ZERO, 50.0f32, 0.01f32)
+    assert first.entity_count == 2u32
+    assert first.culled_out == 1u32
+    assert first.changed_count == 1u32
+    let ack1: [NetEntityState; 1] = [e1]
+    srv.ack_baseline(10u32, 1u32, ack1)
+
+    // Unchanged state emits only the 8-byte batch header.
+    let idle = srv.build_delta_for_peer(10u32, 2u32, math.Vec3.ZERO, 50.0f32, 0.01f32)
+    assert idle.changed_count == 0u32
+    assert idle.bytes.len() == 8u64
+
+    // Moving only position emits fewer bytes than full initial snapshot.
+    let e1_moved = e1
+    e1_moved.pos = math.Vec3.new(2.5f32, 0.0f32, 2.0f32)
+    srv.upsert_entity(e1_moved)
+    let delta = srv.build_delta_for_peer(10u32, 3u32, math.Vec3.ZERO, 50.0f32, 0.01f32)
+    assert delta.changed_count == 1u32
+    assert delta.bytes.len() < first.bytes.len()
+
+    // SnapshotBuffer midpoint lerp + shortest-arc angular wrap across +pi / -pi.
+    let buf = SnapshotBuffer.new()
+    let s0 = NetEntityState {
+        entity_id: 9u32,
+        owner_peer: 1u32,
+        pos: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        yaw: 3.0f32,
+        pitch: -0.2f32,
+        vel: math.Vec3.new(10.0f32, 0.0f32, 0.0f32),
+        flags: 1u32,
+    }
+    let s1 = NetEntityState {
+        entity_id: 9u32,
+        owner_peer: 1u32,
+        pos: math.Vec3.new(10.0f32, 6.0f32, 4.0f32),
+        yaw: -3.0f32,
+        pitch: 0.2f32,
+        vel: math.Vec3.new(20.0f32, 0.0f32, 0.0f32),
+        flags: 1u32,
+    }
+    let f0: [NetEntityState; 1] = [s0]
+    let f1: [NetEntityState; 1] = [s1]
+    buf.push_snapshot(1u32, 1.0f32, f0)
+    buf.push_snapshot(2u32, 2.0f32, f1)
+
+    match buf.sample_interpolated(1.5f32, 9u32) {
+        .Some(mid) => {
+            assert approx_eq(mid.pos.x, 5.0f32, 0.001f32)
+            assert approx_eq(mid.pos.y, 4.0f32, 0.001f32)
+            assert approx_eq(mid.pos.z, 2.0f32, 0.001f32)
+            // Shortest arc from +3.0 to -3.0 passes near +pi (~3.14159), not 0.0.
+            assert approx_eq(std.f32.abs(mid.yaw), 3.1415927f32, 0.01f32)
+            assert approx_eq(mid.pitch, 0.0f32, 0.001f32)
+        }
+        .None => assert false,
+    }
+    let qmid = slerp_yaw_quat(3.0f32, -3.0f32, 0.5f32)
+    assert math.Quat.is_finite(qmid)
+    assert approx_eq(math.Quat.length(qmid), 1.0f32, 0.001f32)
+
+    // RpcRouter enforces ownership and admin role authority.
+    let router = RpcRouter.new()
+    assert router.validate_and_route(10u32, 0u8, 10u32, .MoveRequest)
+    assert !router.validate_and_route(11u32, 0u8, 10u32, .MoveRequest)
+    assert !router.validate_and_route(11u32, 0u8, 10u32, .FireWeapon)
+    assert router.validate_and_route(11u32, 0u8, 10u32, .InteractEntity)
+    assert !router.validate_and_route(0u32, 1u8, 0u32, .InteractEntity)
+    assert !router.validate_and_route(10u32, 0u8, 20u32, .AdminKick)
+    assert router.validate_and_route(10u32, 1u8, 20u32, .AdminKick)
+    assert router.accepted == 3u64
+    assert router.rejected == 4u64
+}
+
+test "PredictedEntityController misprediction reconciliation and 120-frame LagCompensator rewind hit" {
+    let client = PredictedEntityController.new()
+    let dt = 1.0f32 / 60.0f32
+    for i in 1..6u32 {
+        let cmd = PlayerInputCmd {
+            seq: i,
+            dt,
+            move_x: 1.0f32,
+            move_z: 0.0f32,
+            jump: i == 1u32,
+        }
+        client.predict_local(cmd)
+    }
+
+    // Matching server state for seq 2 causes zero mispredicts.
+    let expected_p2 = client.pos_ring[2u64]
+    let (_, server_v1) = step_player_kinematic(
+        math.Vec3.ZERO,
+        math.Vec3.ZERO,
+        client.cmd_ring[1u64],
+    )
+    let (_, server_v2) = step_player_kinematic(
+        client.pos_ring[1u64],
+        server_v1,
+        client.cmd_ring[2u64],
+    )
+    assert !client.reconcile_server_state(2u32, expected_p2, server_v2, 0.001f32)
+    assert client.mispredicts == 0u32
+
+    // Server correction (e.g. knockback at seq 2) snaps and replays seq 3..5 deterministically.
+    let corrected_p2 = math.Vec3.new(expected_p2.x + 2.0f32, expected_p2.y, expected_p2.z)
+    let ref_pos = corrected_p2
+    let ref_vel = server_v2
+    for s in 3..6u32 {
+        let (np, nv) = step_player_kinematic(ref_pos, ref_vel, client.cmd_ring[s.to_u64()])
+        ref_pos = np
+        ref_vel = nv
+    }
+    assert client.reconcile_server_state(2u32, corrected_p2, server_v2, 0.001f32)
+    assert client.mispredicts == 1u32
+    assert client.total_replayed == 3u64
+    assert math.Vec3.distance(client.pos, ref_pos) <= 0.0001f32
+
+    // 120-frame LagCompensator: target moves along +X from 0 to 11.9 over 120 frames (0.00..1.9833s).
+    let lc = LagCompensator.new()
+    for i in 0..120u32 {
+        let t_s = i.to_f32() * dt
+        let pose: [HitboxPose; 1] = [HitboxPose {
+            entity_id: 77u32,
+            center: math.Vec3.new(i.to_f32() * 0.1f32, 1.0f32, 5.0f32),
+            radius: 0.4f32,
+        }]
+        lc.record_frame(i, t_s, pose)
+    }
+
+    // Ray aimed at frame-30 position (x = 3.0) hits when rewound to t = 30 * dt, misses at current frame.
+    let ray_origin = math.Vec3.new(3.0f32, 1.0f32, 0.0f32)
+    let ray_dir = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let rewound_hit = lc.rewind_ray_hit(30.0f32 * dt, ray_origin, ray_dir, 20.0f32)
+    assert rewound_hit.hit
+    assert rewound_hit.entity_id == 77u32
+    assert approx_eq(rewound_hit.distance, 4.6f32, 0.01f32)
+
+    let current_miss = lc.rewind_ray_hit(119.0f32 * dt, ray_origin, ray_dir, 20.0f32)
+    assert !current_miss.hit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_snapshot_budget(buf: SnapshotBuffer) -> f32 {
+    match buf.sample_interpolated(0.5f32, 1u32) {
+        .Some(st) => st.pos.x,
+        .None => -1.0f32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_lag_comp_budget(lc: LagCompensator) -> f32 {
+    let h = lc.rewind_ray_hit(
+        0.5f32,
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        50.0f32,
+    )
+    if h.hit { h.distance } else { -1.0f32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_prediction_budget(mut c: PredictedEntityController) -> bool {
+    c.reconcile_server_state(1u32, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.ZERO, 0.001f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_cull_budget(entities: [NetEntityState], mut out_indices: Vec<u32>) -> u32 {
+    cull_interest_in_place(entities, math.Vec3.ZERO, 10.0f32, mut out_indices, 16u64)
+}
+
+test "budget_zero_alloc_snapshot_sample" {
+    let buf = SnapshotBuffer.new()
+    let f0: [NetEntityState; 1] = [NetEntityState {
+        entity_id: 1u32,
+        owner_peer: 1u32,
+        pos: math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        vel: math.Vec3.ZERO,
+        flags: 0u32,
+    }]
+    let f1: [NetEntityState; 1] = [NetEntityState {
+        entity_id: 1u32,
+        owner_peer: 1u32,
+        pos: math.Vec3.new(6.0f32, 0.0f32, 0.0f32),
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        vel: math.Vec3.ZERO,
+        flags: 0u32,
+    }]
+    buf.push_snapshot(0u32, 0.0f32, f0)
+    buf.push_snapshot(1u32, 1.0f32, f1)
+    assert approx_eq(run_snapshot_budget(buf), 4.0f32, 0.001f32)
+}
+
+test "budget_zero_alloc_lag_comp_rewind" {
+    let lc = LagCompensator.new()
+    let p: [HitboxPose; 1] = [HitboxPose {
+        entity_id: 3u32,
+        center: math.Vec3.new(0.0f32, 1.0f32, 10.0f32),
+        radius: 1.0f32,
+    }]
+    lc.record_frame(0u32, 0.0f32, p)
+    lc.record_frame(1u32, 1.0f32, p)
+    assert approx_eq(run_lag_comp_budget(lc), 9.0f32, 0.001f32)
+}
+
+test "budget_zero_alloc_prediction_reconcile" {
+    let c = PredictedEntityController.new()
+    c.predict_local(PlayerInputCmd {
+        seq: 1u32,
+        dt: 0.016f32,
+        move_x: 1.0f32,
+        move_z: 0.0f32,
+        jump: false,
+    })
+    c.predict_local(PlayerInputCmd {
+        seq: 2u32,
+        dt: 0.016f32,
+        move_x: 1.0f32,
+        move_z: 0.0f32,
+        jump: false,
+    })
+    assert run_prediction_budget(mut c)
+    assert c.mispredicts == 1u32
+}
+
+test "budget_zero_alloc_interest_cull" {
+    let ents: [NetEntityState; 3] = [
+        NetEntityState {
+            entity_id: 1u32,
+            owner_peer: 1u32,
+            pos: math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            vel: math.Vec3.ZERO,
+            flags: 0u32,
+        },
+        NetEntityState {
+            entity_id: 2u32,
+            owner_peer: 1u32,
+            pos: math.Vec3.new(50.0f32, 0.0f32, 0.0f32),
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            vel: math.Vec3.ZERO,
+            flags: 0u32,
+        },
+        NetEntityState {
+            entity_id: 3u32,
+            owner_peer: 1u32,
+            pos: math.Vec3.new(0.0f32, 0.0f32, 8.0f32),
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            vel: math.Vec3.ZERO,
+            flags: 0u32,
+        },
+    ]
+    let out: Vec<u32> = Vec.with_capacity(16u64)
+    let matched = run_cull_budget(ents, mut out)
+    assert matched == 2u32
+    assert out.len() == 2u64
+}
+
+priv fn wan_sim_body() needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } fails { std.sys.IoError } {
+    std.sim.Env.seed(42u64)
+    // Start with clean delay/jitter for STUN discovery, then turn on 25% loss.
+    std.sim.Env.set_net_faults(std.sim.NetFaults {
+        short_io: false,
+        eagain_one_in: 0u64,
+        reset_one_in: 0u64,
+        base_delay_ns: 25_000_000u64,
+        max_jitter_ns: 10_000_000u64,
+        drop_one_in: 0u64,
+        connect_timeout_one_in: 0u64,
+    })
+
+    let stun_tx = UdpTransport.bind_local(0u16)?
+    defer UdpTransport.close(move stun_tx)
+    let relay_tx = UdpTransport.bind_local(0u16)?
+    defer UdpTransport.close(move relay_tx)
+    let client_tx = UdpTransport.bind_local(0u16)?
+    defer UdpTransport.close(move client_tx)
+    let server_tx = UdpTransport.bind_local(0u16)?
+    defer UdpTransport.close(move server_tx)
+
+    let stun_addr = std.sys.SocketAddr.localhost(stun_tx.local_port)
+    let relay_addr = std.sys.SocketAddr.localhost(relay_tx.local_port)
+    let client_addr = std.sys.SocketAddr.localhost(client_tx.local_port)
+    let server_addr = std.sys.SocketAddr.localhost(server_tx.local_port)
+
+    // 1. RFC 5389 STUN discovery over simulated delayed WAN.
+    let punch = NatPunchSession.new(.Some(relay_addr))
+    punch.start_stun()
+    assert punch.state == .StunQuery
+
+    let stun_srv = StunServer.new()
+    let tx_id: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let stun_req = blood_net_sec.encode_stun_binding_request(tx_id)
+    let _ = client_tx.send_to(stun_addr, stun_req.view_of())?
+    std.sim.Env.advance_ns(50_000_000u64)
+    assert stun_srv.poll_once(stun_tx)?
+    assert stun_srv.requests_served == 1u64
+
+    std.sim.Env.advance_ns(50_000_000u64)
+    let rx_buf = std.bytes.Bytes.with_capacity(512u64)
+    let stun_reply = client_tx.try_recv_from(mut rx_buf, 512u64)?
+    assert stun_reply is .Some(_)
+    match blood_net_sec.decode_stun_binding_response(rx_buf.view_of(), tx_id) {
+        .Some(mapped) => {
+            assert mapped.ip == [127u8, 0u8, 0u8, 1u8]
+            assert mapped.port == client_tx.local_port
+            punch.on_stun_response(mapped, server_addr)
+        }
+        .None => assert false,
+    }
+    assert punch.state == .Punching
+    punch.on_punch_reply()
+    assert punch.state == .DirectConnected
+
+    // 2. Reliable encrypted BNET delivery under 25% loss + 25ms base delay + 10ms jitter.
+    std.sim.Env.set_net_faults(std.sim.NetFaults {
+        short_io: false,
+        eagain_one_in: 0u64,
+        reset_one_in: 0u64,
+        base_delay_ns: 25_000_000u64,
+        max_jitter_ns: 10_000_000u64,
+        drop_one_in: 4u64,
+        connect_timeout_one_in: 0u64,
+    })
+
+    let ek = test_enc_key()
+    let mk = test_mac_key()
+    let client_ack = AckTracker.new()
+    let server_ack = AckTracker.new()
+    let replay = blood_net_sec.ReplayWindow.new()
+    let rtt = RttEstimator.new()
+
+    let total_msgs = 12u32
+    let delivered = 0u32
+    for seq in 1..(total_msgs + 1u32) {
+        let payload = make_repetitive_payload(128u64, seq.to_u8())
+        let hdr = bnet_header_default(
+            BNET_CHAN_RELIABLE,
+            1u32,
+            seq,
+            client_ack.remote_seq,
+            client_ack.ack_bits,
+        )
+        let wire = encode_bnet_packet(hdr, payload.view_of(), true, .Some(ek), .Some(mk))
+
+        let got = false
+        let attempt = 0u32
+        while !got && attempt < 24u32 {
+            let send_ns = std.sys.Clock.now()
+            let _ = client_tx.send_to(server_addr, wire.view_of())?
+            client_ack.sent_count += 1u64
+            std.sim.Env.advance_ns(50_000_000u64)
+
+            rx_buf.clear()
+            if server_tx.try_recv_from(mut rx_buf, 512u64)? is .Some(_) {
+                match decode_bnet_packet(rx_buf.view_of(), .Some(ek), .Some(mk)) {
+                    .Some(pkt) => {
+                        assert slices_eq(pkt.payload.view_of(), payload.view_of())
+                        if replay.check_and_accept(pkt.header.seq.to_u64()) {
+                            let _ = server_ack.observe_remote(pkt.header.seq)
+                            delivered += 1u32
+                        }
+                        let ahdr = bnet_header_default(
+                            BNET_CHAN_CONTROL,
+                            2u32,
+                            seq,
+                            server_ack.remote_seq,
+                            server_ack.ack_bits,
+                        )
+                        let empty_ack: Vec<u8> = Vec.new()
+                        let ack_wire = encode_bnet_packet(
+                            ahdr,
+                            empty_ack.view_of(),
+                            false,
+                            .Some(ek),
+                            .Some(mk),
+                        )
+                        let _ = server_tx.send_to(client_addr, ack_wire.view_of())?
+                        std.sim.Env.advance_ns(50_000_000u64)
+
+                        rx_buf.clear()
+                        if client_tx.try_recv_from(mut rx_buf, 512u64)? is .Some(_) {
+                            if decode_bnet_packet(rx_buf.view_of(), .Some(ek), .Some(mk)) is .Some(apkt) {
+                                let _ = client_ack.observe_remote(apkt.header.seq)
+                                let seq_list: [u32; 1] = [seq]
+                                let _ = client_ack.apply_remote_ack(
+                                    apkt.header.ack,
+                                    apkt.header.ack_bits,
+                                    seq_list,
+                                )
+                                let rtt_ms = (std.sys.Clock.now() - send_ns).to_f32() / 1_000_000.0f32
+                                rtt.observe_sample(rtt_ms, attempt > 0u32)
+                                got = true
+                            }
+                        } else {
+                            rtt.backoff_timeout()
+                        }
+                    }
+                    .None => assert false,
+                }
+            } else {
+                rtt.backoff_timeout()
+            }
+            attempt += 1u32
+        }
+        assert got
+    }
+    assert delivered == total_msgs
+    assert server_ack.recv_count == total_msgs.to_u64()
+    assert rtt.samples > 0u64
+    assert rtt.srtt_ms >= 25.0f32
+    assert rtt.rto_ms >= 50.0f32 && rtt.rto_ms <= 2000.0f32
+
+    // 3. Partition triggers relay fallback through authenticated UdpRelayServer.
+    let ep_client = std.sim.Endpoint.loopback(client_tx.local_port)
+    let ep_server = std.sim.Endpoint.loopback(server_tx.local_port)
+    std.sim.Env.partition_both(ep_client, ep_server)
+
+    let probe_hdr = bnet_header_default(BNET_CHAN_UNRELIABLE, 1u32, 99u32, 0u32, 0u32)
+    let probe_body = make_repetitive_payload(32u64, 0xCCu8)
+    let probe_wire = encode_bnet_packet(probe_hdr, probe_body.view_of(), false, .Some(ek), .Some(mk))
+    for _ in 0..3u32 {
+        let _ = client_tx.send_to(server_addr, probe_wire.view_of())?
+        std.sim.Env.advance_ns(50_000_000u64)
+        rx_buf.clear()
+        let direct_rx = server_tx.try_recv_from(mut rx_buf, 512u64)?
+        assert direct_rx is .None
+        punch.on_timeout(3u32)
+    }
+    assert punch.state == .RelayFallback
+    assert punch.fallback_count == 1u64
+
+    let relay = UdpRelayServer.new()
+    let secret = test_room_secret()
+    let tok1 = blood_net_sec.issue_auth_token(1u32, 7u32, 100u64, 200u64, 0u8, secret)
+    let tok2 = blood_net_sec.issue_auth_token(2u32, 7u32, 100u64, 200u64, 0u8, secret)
+    let bad_tok = tok1
+    bad_tok.mac[0u64] = bad_tok.mac[0u64] ^ 0xFFu8
+    assert !relay.register_peer(1u32, bad_tok, client_addr, secret, 7u32, 150u64)
+    assert relay.rejected_auth == 1u64
+    assert relay.register_peer(1u32, tok1, client_addr, secret, 7u32, 150u64)
+    assert relay.register_peer(2u32, tok2, server_addr, secret, 7u32, 150u64)
+
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    let env_pkt = encode_relay_envelope(2u32, 1u32, probe_wire.view_of())
+    let _ = client_tx.send_to(relay_addr, env_pkt.view_of())?
+    assert relay.poll_once(relay_tx)?
+    assert relay.forwarded_packets == 1u64
+    assert relay.forwarded_bytes == env_pkt.len()
+
+    rx_buf.clear()
+    assert server_tx.try_recv_from(mut rx_buf, 512u64)? is .Some(_)
+    let rview = rx_buf.view_of()
+    match decode_relay_envelope_header(rview) {
+        .Some(rh) => {
+            assert rh.target_peer_id == 2u32
+            assert rh.sender_peer_id == 1u32
+            match decode_bnet_packet(rview[RELAY_HEADER_BYTES..rview.len()], .Some(ek), .Some(mk)) {
+                .Some(inner) => assert slices_eq(inner.payload.view_of(), probe_body.view_of()),
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+
+    // 4. Heal partition and recover direct encrypted communication.
+    std.sim.Env.heal_both(ep_client, ep_server)
+    let heal_hdr = bnet_header_default(BNET_CHAN_CONTROL, 1u32, 100u32, 0u32, 0u32)
+    let heal_wire = encode_bnet_packet(heal_hdr, probe_body.view_of(), false, .Some(ek), .Some(mk))
+    let _ = client_tx.send_to(server_addr, heal_wire.view_of())?
+    rx_buf.clear()
+    assert server_tx.try_recv_from(mut rx_buf, 512u64)? is .Some(_)
+    assert decode_bnet_packet(rx_buf.view_of(), .Some(ek), .Some(mk)) is .Some(_)
+    punch.on_direct_healed()
+    assert punch.state == .DirectConnected
+    assert punch.heal_count == 1u64
+}
+
+@tag("native")
+test "deterministic std.sim.NetEnv WAN simulation: STUN, 25% loss BNET, Karn RTT, partition relay fallback, and heal" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        provide { std.sim.NetEnv } {
+            wan_sim_body()?
+        }
+    }
+}
+
+test "property: bnet_packet_roundtrip" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "bnet_packet_roundtrip") { mut t =>
+        let ek = test_enc_key()
+        let mk = test_mac_key()
+        let peer_id = t.uint_span(1u64, 10_000u64).to_u32()
+        let seq = t.uint_span(0u64, 100_000u64).to_u32()
+        let chan = t.uint_span(0u64, 2u64).to_u8()
+        let use_lz4 = t.uint_span(0u64, 1u64) == 1u64
+        let seal = t.uint_span(0u64, 1u64) == 1u64
+        let n = t.uint_span(0u64, 256u64)
+        let payload = t.bytes(n)
+
+        let hdr = bnet_header_default(chan, peer_id, seq, seq, 0xAAu32)
+        let ek_opt: Option<[u8; 32]> = if seal { .Some(ek) } else { .None }
+        let mk_opt: Option<[u8; 32]> = if seal { .Some(mk) } else { .None }
+        let wire = encode_bnet_packet(hdr, payload.view_of(), use_lz4, ek_opt, mk_opt)
+        match decode_bnet_packet(wire.view_of(), ek_opt, mk_opt) {
+            .Some(pkt) => {
+                pkt.header.peer_id == peer_id
+                    && pkt.header.seq == seq
+                    && pkt.header.channel == chan
+                    && slices_eq(pkt.payload.view_of(), payload.view_of())
+            }
+            .None => false,
+        }
+    }
+}
+
+test "property: ack_tracker_bitmask_consistency" (seed: u64) {
+    verify.property(seed: seed, trials: 1u64, name: "ack_tracker_bitmask_consistency") { mut t =>
+        let tr = AckTracker.new()
+        let steps = t.uint_span(1u64, 48u64)
+        let seen: Vec<u32> = Vec.with_capacity(steps)
+        let ok = true
+        for _ in 0..steps {
+            let seq = t.uint_span(0u64, 80u64).to_u32()
+            let accepted = tr.observe_remote(seq)
+            let already = false
+            for prev in seen.view_of() {
+                if prev == seq {
+                    already = true
+                    break
+                }
+            }
+            if already && accepted {
+                ok = false
+                break
+            }
+            if accepted {
+                seen.push(seq)
+                if !ack_bitmask_contains(tr.remote_seq, tr.ack_bits, seq) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        ok
+    }
+}

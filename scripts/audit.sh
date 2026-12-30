@@ -5,19 +5,19 @@ export PATH="$HOME/.local/blood:$PATH"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-SHOT_WORLD="/tmp/blood_m5_world_polish.png"
-SHOT_PROFILER="/tmp/blood_m5_profiler.png"
-SHOT_EXPORT_PAK="/tmp/blood_m5_export_pak.png"
+SHOT_CODEV_WORLD="/tmp/blood_m6_codev_world.png"
+SHOT_NET_LAB="/tmp/blood_m6_net_lab.png"
+SHOT_QUICK_GUIDE="/tmp/blood_m6_quick_guide.png"
 EXPORT_DIR="/tmp/blood_m5_export"
 PLUGIN_SO="/tmp/libblood_plugin_sample.so"
 PLUGIN_SO_ABI="/tmp/libblood_plugin_sample.so.state-abi.json"
 PLUGIN_DYLIB="/tmp/blood_plugin_sample.dylib"
 PLUGIN_DYLIB_ABI="/tmp/blood_plugin_sample.dylib.state-abi.json"
-WIN_IR_PATH="/tmp/blood_m5_win_ir"
-MAC_IR_PATH="/tmp/blood_m5_mac_ir"
-WASM_IR_PATH="/tmp/blood_m5_wasm_ir"
+WIN_IR_PATH="/tmp/blood_m6_win_ir"
+MAC_IR_PATH="/tmp/blood_m6_mac_ir"
+WASM_IR_PATH="/tmp/blood_m6_wasm_ir"
 
-echo "=== [1/7] blood check --all-errors (all 19 packages) ==="
+echo "=== [1/7] blood check --all-errors (all 22 packages) ==="
 blood check --all-errors
 
 echo "=== [2/7] blood lint ==="
@@ -63,12 +63,12 @@ if not so_abi.get("hash") or so_abi.get("hash") != dy_abi.get("hash"):
 print(f"STATE_ABI_OK schema={so_abi['schema']} hash={so_abi['hash']}")
 PY
 
-echo "=== [6/7] Headless M5 screenshots, QA suites, standalone runtime & pixel checks ==="
-rm -f "$SHOT_WORLD" "$SHOT_PROFILER" "$SHOT_EXPORT_PAK"
+echo "=== [6/7] Headless M6 screenshots, QA suites, standalone runtime & pixel checks ==="
+rm -f "$SHOT_CODEV_WORLD" "$SHOT_NET_LAB" "$SHOT_QUICK_GUIDE"
 rm -rf "$EXPORT_DIR"
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_WORLD" --mode world --render-path deferred --shading lit --frames 4
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_PROFILER" --mode world --render-path deferred --shading lit --profiler-overlay --frames 24
-blood run blood_editor.main --release -- --headless-screenshot "$SHOT_EXPORT_PAK" --mode world --render-path deferred --shading lit --export-overlay --frames 6
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_CODEV_WORLD" --mode world --render-path deferred --shading lit --frames 6
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_NET_LAB" --mode world --render-path deferred --shading lit --net-overlay --frames 12
+blood run blood_editor.main --release -- --headless-screenshot "$SHOT_QUICK_GUIDE" --mode world --render-path deferred --shading lit --quick-guide --frames 4
 
 PICK_OUT="$(blood run blood_editor.main --release -- --pick-test)"
 echo "$PICK_OUT"
@@ -94,11 +94,15 @@ PAK_EXPORT_OUT="$(blood run blood_editor.main --release -- --pak-export-qa "$EXP
 echo "$PAK_EXPORT_OUT"
 echo "$PAK_EXPORT_OUT" | grep -q '^PAK_EXPORT_QA_OK '
 
+NET_OUT="$(blood run blood_editor.main --release -- --net-qa)"
+echo "$NET_OUT"
+echo "$NET_OUT" | grep -q '^NET_QA_OK '
+
 RUNTIME_OUT="$(blood run blood_runtime.main --release -- --pak "$EXPORT_DIR/linux/game.bpak" --frames 10)"
 echo "$RUNTIME_OUT"
 echo "$RUNTIME_OUT" | grep -q '^RUNTIME_PAK_OK '
 
-python3 - "$SHOT_WORLD" "$SHOT_PROFILER" "$SHOT_EXPORT_PAK" <<'PY'
+python3 - "$SHOT_CODEV_WORLD" "$SHOT_NET_LAB" "$SHOT_QUICK_GUIDE" <<'PY'
 import math
 import struct
 import sys
@@ -219,4 +223,4 @@ test -s "$WASM_IR_PATH/MANIFEST.txt"
 ls -lh "$WASM_IR_PATH/MANIFEST.txt"
 ls -1 "$WASM_IR_PATH" | wc -l | awk '{print "Wasm32 WebGPU IR files:", $1}'
 
-echo "=== ALL 7 MILESTONE 5 AUDIT GATES PASSED ==="
+echo "=== ALL 7 MILESTONE 6 AUDIT GATES PASSED ==="

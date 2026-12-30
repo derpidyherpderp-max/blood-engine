@@ -10,7 +10,7 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 | **M3** | **Complete** | Zero-alloc 3D/2D Physics, `pkg/audio` Studio DSP Mixer, Dual Scripting (Blueprints VM + `pkg/lua` + hot-reload `dylib`) |
 | **M4** | **Complete** | Open-World Terrain (erosion, voxels, splines, foliage, World Partition), GPU FX, model-checked NavMesh/AI, Retained UI & InputMap |
 | **M5** | **Complete** | `.bpak` compressed VFS, live CPU + GPU + Zero-Alloc Flamegraph Profiler, Multi-Platform Exporter |
-| **M6** | Planned | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited WAN security, STUN/Relay) & model-checked Live Co-Dev |
+| **M6** | **Complete** | Deterministic Multiplayer (`BNET`, prediction, lag comp, audited RFC WAN security, STUN/Relay), model-checked Live Co-Dev & `F1` Quick Start Guide |
 | **M7** | Planned | Blood Hub launcher, 4 Genre Starter Kits, Extension SDK, Automated Visual Regression CI, Offline Docs Portal |
 
 ## Milestone Checklists
@@ -53,10 +53,11 @@ Milestone tracking aligned with the Blood Engine Architecture & Implementation P
 - [x] `packages/export/` & `packages/runtime/`: 4-target exporter (Windows 11 x64 DX12, Linux x64, macOS arm64, WebAssembly/WebGPU w/ escaped HTML/Plist/JS/shell launchers) + standalone `blood-runtime` (`open_mmap` `RUNTIME_PAK_OK`) + 3-target LLVM IR matrix (`Win11` 103 / `macOS` 50 / `Wasm32` 41 shards)
 - [x] `packages/profiler/` & Studio M5 upgrades: 20 C / 9 HLSL structs, 19 `extern "C"` entry points (`gfx_submit_m5_state`), live 120-frame CPU + DX12 `ID3D12QueryHeap` GPU + `std.perf` zero-alloc flamegraph profiler & Chrome Trace JSON, `PendingM5UiEdits` write-back, 19 balanced ImGui panels (`+Profiler & Flamegraph`, `Export & .bpak Inspector`), M4 daytime sky gradient + `512×512` splat road polish, 7/7 `scripts/audit.sh` green
 
-### M6 — Deterministic Multiplayer & Live Concurrent Co-Dev *(Planned)*
-- [ ] `packages/net/`: `BNET` framing over `std.sys.Net` (`SimClock`/`NetEnv` deterministic), delta replication, prediction/reconciliation, 120-frame lag comp
-- [ ] Audited pure-Blood RFC test-vector WAN security (HMAC-SHA256, ChaCha20, `AuthToken`, `ReplayWindow`), STUN/NAT hole-punching, `UdpRelayServer`
-- [ ] Live Concurrent Co-Dev (Lamport LWW, soft locks, camera frustums, pins, chat, Multi-Client PIE) model-checked via `pkg/verify`
+### M6 — Deterministic Multiplayer & Live Concurrent Co-Dev *(Complete)*
+- [x] `packages/net_sec/` (`caps: []`): audited pure-Blood FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256 (TC 1/2/3/4/6/7), RFC 8439 ChaCha20 (§2.3.2 & §2.4.2), constant-time EtM, expiring `AuthToken`, 64-bit `ReplayWindow`, RFC 5389/5769 STUN codec (`2` `@budget(max_heap_allocs: 0)` proofs, `2×` 256-seed properties, `0` unaudited crypto)
+- [x] `packages/net/` (`caps: [.Net, .Clock]`): `BNET` framing (`pkg/lz4`, CRC32, ChaCha20+HMAC, `AckTracker`, Karn RTT/RTO), `UdpTransport`, `StunServer`, `NatPunchSession`, `UdpRelayServer`, delta `ReplicationServer` + spatial culling, `SnapshotBuffer`, `RpcRouter`, `PredictedEntityController`, 120-frame `LagCompensator`, deterministic `std.sim.NetEnv` WAN loss/partition/heal sim (`12/12` release, `8` `@budget(max_heap_allocs: 0)` attrs, `2×` 256-seed properties)
+- [x] `packages/codev/` (`caps: []`): Lamport LWW `CoDevDoc`, `SoftLockTable`, `CoDevSession` (valley collaborator frustums, 3D pins, team chat), `MultiClientPie`; formal `pkg/verify` proofs (`CoDevLwwModel`: `308` states / `504` edges `Proof.Proved`; `SoftLockModel`: `5` states / `14` edges `fair=0` `Proof.Proved` + non-vacuity check); `2` `@budget(max_heap_allocs: 0)` proofs + `2×` 256-seed properties
+- [x] Studio, DX12 & Linux M6 upgrades + M5 polish: `22` C / `9` HLSL structs, `20` `extern "C"` prototypes (`gfx_submit_m6_state`), `PendingM6UiEdits` write-back, Outliner collaborator lock tags, **21 balanced ImGui panels** (`+Net & Co-Dev Lab`, `Quick Start Guide (F1)`), DX12 Forward+ 3-stop daytime sky + `kQueriesPerFrame = 4u`, Linux `V0.6 | M6` HUD modes `5`/`6` + `10000.0f` profiler threshold + sub-ms sparkline scaling, crowd agent 0 `ts[0]=0.23`, `--net-overlay` / `--quick-guide` / `--net-qa` (`NET_QA_OK`), `7/7` `scripts/audit.sh` green (VM `180/180` + `32/32` 256-seed, Release `213/213` + `35/35` 256-seed, **36 `@budget` attrs** [`35` zero-alloc + `1` `max_steps: 500_000`], 3-target IR `109`/`50`/`41` shards)
 
 ### M7 — Blood Hub, Starter Kits, Extension SDK, Visual Regression CI & Docs Portal *(Planned)*
 - [ ] `packages/sdk/`: `.bext.json` extension SDK with 4 built-in extensions

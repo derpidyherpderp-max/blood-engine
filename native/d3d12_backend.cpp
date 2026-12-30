@@ -32,7 +32,7 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "ole32.lib")
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 20 M5 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 22 M6 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -53,6 +53,24 @@ static_assert(sizeof(UiQuad2D) == 64 && alignof(UiQuad2D) == 4, "UiQuad2D ABI mi
 static_assert(sizeof(WorldStudioState) == 80 && alignof(WorldStudioState) == 4, "WorldStudioState ABI mismatch");
 static_assert(sizeof(ProfilerState) == 160 && alignof(ProfilerState) == 8, "ProfilerState ABI mismatch");
 static_assert(sizeof(ExportPakState) == 96 && alignof(ExportPakState) == 8, "ExportPakState ABI mismatch");
+static_assert(sizeof(CollaboratorBadge) == 48 && alignof(CollaboratorBadge) == 4, "CollaboratorBadge ABI mismatch");
+static_assert(offsetof(CollaboratorBadge, peer_id) == 0, "CollaboratorBadge.peer_id offset mismatch");
+static_assert(offsetof(CollaboratorBadge, locked_entity_id) == 4, "CollaboratorBadge.locked_entity_id offset mismatch");
+static_assert(offsetof(CollaboratorBadge, color_r) == 8, "CollaboratorBadge.color_r offset mismatch");
+static_assert(offsetof(CollaboratorBadge, color_g) == 12, "CollaboratorBadge.color_g offset mismatch");
+static_assert(offsetof(CollaboratorBadge, color_b) == 16, "CollaboratorBadge.color_b offset mismatch");
+static_assert(offsetof(CollaboratorBadge, active) == 20, "CollaboratorBadge.active offset mismatch");
+static_assert(offsetof(CollaboratorBadge, role) == 21, "CollaboratorBadge.role offset mismatch");
+static_assert(offsetof(CollaboratorBadge, name) == 24, "CollaboratorBadge.name offset mismatch");
+static_assert(sizeof(NetCoDevState) == 144 && alignof(NetCoDevState) == 8, "NetCoDevState ABI mismatch");
+static_assert(offsetof(NetCoDevState, bnet_packets_sent) == 0, "NetCoDevState.bnet_packets_sent offset mismatch");
+static_assert(offsetof(NetCoDevState, bnet_packets_recv) == 8, "NetCoDevState.bnet_packets_recv offset mismatch");
+static_assert(offsetof(NetCoDevState, lamport_clock) == 16, "NetCoDevState.lamport_clock offset mismatch");
+static_assert(offsetof(NetCoDevState, rtt_ms) == 24, "NetCoDevState.rtt_ms offset mismatch");
+static_assert(offsetof(NetCoDevState, peer_count) == 40, "NetCoDevState.peer_count offset mismatch");
+static_assert(offsetof(NetCoDevState, relay_active) == 76, "NetCoDevState.relay_active offset mismatch");
+static_assert(offsetof(NetCoDevState, last_chat_msg) == 88, "NetCoDevState.last_chat_msg offset mismatch");
+static_assert(offsetof(NetCoDevState, nat_mode) == 136, "NetCoDevState.nat_mode offset mismatch");
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -1060,6 +1078,106 @@ float4 PSDeferredLight(VSFsOut p) : SV_TARGET0 {
 }
 )";
 
+// Forward+ open-world 3-stop daytime sky shader (matches Deferred PSDeferredLight sky gradient).
+const char* kForwardSkyShaderSrc = R"(
+cbuffer FrameCb : register(b0) {
+    float4 vp_c0;
+    float4 vp_c1;
+    float4 vp_c2;
+    float4 vp_c3;
+    float4 ivp_c0;
+    float4 ivp_c1;
+    float4 ivp_c2;
+    float4 ivp_c3;
+    float3 eye_pos;
+    float  near_z;
+    float3 sun_dir;
+    float  sun_intensity;
+    uint   render_path;
+    uint   shading_mode;
+    uint   post_flags;
+    float  bloom_threshold;
+    float  bloom_intensity;
+    float  exposure;
+    float  ssao_radius;
+    float  ssao_strength;
+    float  fog_density;
+    float3 fog_color;
+    uint   selected_entity_id;
+    uint   light_count;
+    uint   light2d_count;
+    float  viewport_w;
+    float  viewport_h;
+    float  cb_pad0;
+    float  cb_pad1;
+    float  cb_pad2;
+};
+
+#define CLUSTER_X 16u
+#define CLUSTER_Y 9u
+
+struct VSFsOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSFsOut VSForwardSky(uint vid : SV_VertexID) {
+    float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+    VSFsOut o;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+float3 LinearToSrgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float3 AcesFilmic(float3 c) {
+    c = max(c, 0.0);
+    return saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
+}
+
+float4 PSForwardSky(VSFsOut p) : SV_TARGET0 {
+    float v_sky = saturate(p.uv.y);
+    float3 sky;
+    if (cb_pad0 > 0.5) {
+        float3 day_zenith = float3(0.14, 0.34, 0.68);
+        float3 day_azure = float3(0.36, 0.62, 0.88);
+        float3 day_horizon = float3(0.76, 0.85, 0.94);
+        float3 day_nadir = float3(0.18, 0.24, 0.28);
+        if (v_sky < 0.32) {
+            sky = lerp(day_zenith, day_azure, pow(max(saturate(v_sky / 0.32), 1e-6), 0.85));
+        } else if (v_sky < 0.58) {
+            sky = lerp(day_azure, day_horizon, pow(max(saturate((v_sky - 0.32) / 0.26), 1e-6), 1.15));
+        } else {
+            sky = lerp(day_horizon, day_nadir, pow(max(saturate((v_sky - 0.58) / 0.42), 1e-6), 0.80));
+        }
+    } else {
+        float3 zenith = float3(0.020, 0.026, 0.046);
+        float3 horizon = float3(0.078, 0.098, 0.148);
+        float3 nadir = float3(0.026, 0.030, 0.046);
+        sky = (v_sky < 0.62)
+            ? lerp(zenith, horizon, pow(max(saturate(v_sky / 0.62), 1e-6), 1.35))
+            : lerp(horizon, nadir, pow(max(saturate((v_sky - 0.62) / 0.38), 1e-6), 0.90));
+    }
+    if (shading_mode == 3u) {
+        int px = (int)p.pos.x;
+        int py = (int)p.pos.y;
+        uint vw = max((uint)viewport_w, 1u);
+        uint vh = max((uint)viewport_h, 1u);
+        bool ch = (((uint)max(py, 0) * CLUSTER_Y) % vh) < CLUSTER_Y;
+        bool cv = (((uint)max(px, 0) * CLUSTER_X) % vw) < CLUSTER_X;
+        if (ch || cv) sky = lerp(sky, float3(0.18, 0.24, 0.36), 0.45);
+    }
+    float exp_sky = clamp(exposure, 0.05, 16.0);
+    return float4(LinearToSrgb((shading_mode == 0u) ? AcesFilmic(sky * exp_sky) : saturate(sky)), 1.0);
+}
+)";
+
 // 2D Sprite + Tilemap bevel + Light2D shader (matching native/shaders_abi.hlsli).
 const char* kSprite2DShaderSrc = R"(
 static const uint MAX_LIGHTS_2D = 64u;
@@ -1436,6 +1554,8 @@ uint64_t g_next_fence_value = 0u;
 ID3D12RootSignature* g_root_sig_3d = nullptr;
 ID3D12PipelineState* g_pso_3d = nullptr;
 ID3D12PipelineState* g_pso_3d_wire = nullptr;
+ID3D12RootSignature* g_root_sig_fwd_sky = nullptr;
+ID3D12PipelineState* g_pso_fwd_sky = nullptr;
 
 ID3D12PipelineState* g_pso_gbuf = nullptr;
 ID3D12PipelineState* g_pso_gbuf_wire = nullptr;
@@ -1488,7 +1608,7 @@ struct PendingWorldUiEdits {
 };
 PendingWorldUiEdits g_world_ui_pending = {};
 
-constexpr UINT kQueriesPerFrame = 6u;
+constexpr UINT kQueriesPerFrame = 4u;
 constexpr UINT kTotalTimestampQueries = kQueriesPerFrame * kFramesInFlight;
 constexpr size_t kMaxFrameHistory = 120u;
 
@@ -1518,6 +1638,27 @@ struct PendingM5UiEdits {
     uint8_t act_verify_pak = 0u;
 };
 PendingM5UiEdits g_m5_ui_pending = {};
+
+constexpr size_t kMaxCollabBadges = 16u;
+std::vector<CollaboratorBadge> g_collab_badges;
+NetCoDevState g_net_ui = {};
+bool g_has_net_ui = false;
+
+struct PendingM6UiEdits {
+    bool dirty_show_frustums = false;
+    bool dirty_show_pins = false;
+    bool dirty_show_quick_guide = false;
+    bool dirty_multi_pie_active = false;
+    uint8_t show_frustums = 1u;
+    uint8_t show_pins = 1u;
+    uint8_t show_quick_guide = 0u;
+    uint8_t multi_pie_active = 0u;
+    uint8_t act_simulate_wan = 0u;
+    uint8_t act_spawn_pin = 0u;
+    uint8_t act_toggle_multi_pie = 0u;
+    uint8_t act_send_chat = 0u;
+};
+PendingM6UiEdits g_m6_ui_pending = {};
 
 // WASAPI 48 kHz stereo render thread + capture ring buffer fallback (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
@@ -2469,6 +2610,73 @@ bool CreatePipelines() {
     vs_fs->Release();
     ps_def->Release();
 
+    // Forward+ open-world 3-stop daytime sky Root Signature (b0 CBV) and PSO (no depth test/write).
+    D3D12_ROOT_PARAMETER param_sky = {};
+    param_sky.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    param_sky.Descriptor.ShaderRegister = 0u;
+    param_sky.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsd_sky = {};
+    rsd_sky.NumParameters = 1u;
+    rsd_sky.pParameters = &param_sky;
+    rsd_sky.NumStaticSamplers = 0u;
+    rsd_sky.pStaticSamplers = nullptr;
+    rsd_sky.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    if (FAILED(D3D12SerializeRootSignature(&rsd_sky, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(g_device->CreateRootSignature(0u, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_root_sig_fwd_sky)))) {
+        sig_blob->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    sig_blob->Release();
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    ID3DBlob* vs_sky = nullptr;
+    ID3DBlob* ps_sky = nullptr;
+    if (FAILED(D3DCompile(kForwardSkyShaderSrc, std::strlen(kForwardSkyShaderSrc),
+                          nullptr, nullptr, nullptr, "VSForwardSky", "vs_5_0", 0u, 0u, &vs_sky, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(D3DCompile(kForwardSkyShaderSrc, std::strlen(kForwardSkyShaderSrc),
+                          nullptr, nullptr, nullptr, "PSForwardSky", "ps_5_0", 0u, 0u, &ps_sky, &err_blob))) {
+        vs_sky->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC sky_pso_desc = {};
+    sky_pso_desc.pRootSignature = g_root_sig_fwd_sky;
+    sky_pso_desc.VS = { vs_sky->GetBufferPointer(), vs_sky->GetBufferSize() };
+    sky_pso_desc.PS = { ps_sky->GetBufferPointer(), ps_sky->GetBufferSize() };
+    sky_pso_desc.InputLayout = { nullptr, 0u };
+    sky_pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    sky_pso_desc.NumRenderTargets = 1u;
+    sky_pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sky_pso_desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    sky_pso_desc.SampleDesc.Count = 1u;
+    sky_pso_desc.SampleMask = UINT_MAX;
+    sky_pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    sky_pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    sky_pso_desc.RasterizerState.DepthClipEnable = FALSE;
+    sky_pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    sky_pso_desc.DepthStencilState.DepthEnable = FALSE;
+    sky_pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+
+    if (FAILED(g_device->CreateGraphicsPipelineState(&sky_pso_desc, IID_PPV_ARGS(&g_pso_fwd_sky)))) {
+        vs_sky->Release();
+        ps_sky->Release();
+        return false;
+    }
+    vs_sky->Release();
+    ps_sky->Release();
+
     // M4 Compute Particle Simulation Root Signature: b0 (4 32-bit constants), u0 (root UAV).
     D3D12_ROOT_PARAMETER params_cs[2] = {};
     params_cs[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -2988,6 +3196,23 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
                 const bool is_sel = (item.entity_id == ui->selected_entity_id);
                 if (ImGui::Selectable(name_buf, is_sel)) {
                     ui->selected_entity_id = item.entity_id;
+                }
+                for (const CollaboratorBadge& badge : g_collab_badges) {
+                    if (badge.active != 0u &&
+                        badge.locked_entity_id != 0u &&
+                        badge.locked_entity_id != kNoEntityId &&
+                        badge.locked_entity_id == item.entity_id) {
+                        char badge_name[25];
+                        CopyBoundedString(badge_name, sizeof(badge_name), badge.name, sizeof(badge.name));
+                        if (badge_name[0] == '\0') {
+                            std::snprintf(badge_name, sizeof(badge_name), "Peer%u", badge.peer_id);
+                        }
+                        const float br = std::isfinite(badge.color_r) ? std::clamp(badge.color_r, 0.0f, 1.0f) : 0.4f;
+                        const float bg = std::isfinite(badge.color_g) ? std::clamp(badge.color_g, 0.0f, 1.0f) : 0.8f;
+                        const float bb = std::isfinite(badge.color_b) ? std::clamp(badge.color_b, 0.0f, 1.0f) : 1.0f;
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(br, bg, bb, 1.0f), "[%s]", badge_name);
+                    }
                 }
                 ImGui::PopID();
                 if (indent > 0.0f) ImGui::Unindent(indent);
@@ -3603,6 +3828,212 @@ void DrawEditorUi(const HierarchyItem* hierarchy, size_t hier_count,
     }
     ImGui::End();
 
+    // 20. Net & Co-Dev Lab Panel (M6)
+    if (ImGui::Begin("Net & Co-Dev Lab")) {
+        if (g_has_net_ui) {
+            const bool proved = (g_net_ui.codev_proved != 0u);
+            ImGui::TextColored(
+                proved ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
+                proved ? "CRDT PROVED" : "SYNCING");
+            ImGui::SameLine();
+            ImGui::Text("  |  Peers: %u  |  Lamport: %llu",
+                        g_net_ui.peer_count,
+                        static_cast<unsigned long long>(g_net_ui.lamport_clock));
+
+            ImGui::Separator();
+            const float rtt = std::isfinite(g_net_ui.rtt_ms) ? std::max(0.0f, g_net_ui.rtt_ms) : 0.0f;
+            const float rto = std::isfinite(g_net_ui.rto_ms) ? std::max(0.0f, g_net_ui.rto_ms) : 0.0f;
+            const float loss = std::isfinite(g_net_ui.packet_loss_pct)
+                ? std::clamp(g_net_ui.packet_loss_pct, 0.0f, 100.0f) : 0.0f;
+            ImGui::Text("BNET: RTT %.1f ms  |  RTO %.1f ms  |  Loss %.1f%%",
+                        static_cast<double>(rtt), static_cast<double>(rto), static_cast<double>(loss));
+            ImGui::Text("TX: %llu pkts  |  RX: %llu pkts  |  Delta: %u B",
+                        static_cast<unsigned long long>(g_net_ui.bnet_packets_sent),
+                        static_cast<unsigned long long>(g_net_ui.bnet_packets_recv),
+                        g_net_ui.delta_bytes_last);
+            const bool relay_on = (g_net_ui.relay_active != 0u);
+            ImGui::Text("NAT: %s  |  Mapped Port: %u",
+                        relay_on ? "RELAY" : "STUN", g_net_ui.stun_mapped_port);
+
+            const bool crypto_ok = (g_net_ui.wan_crypto_ok != 0u);
+            const bool replay_ok = (g_net_ui.replay_window_ok != 0u);
+            ImGui::TextColored(
+                crypto_ok ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
+                crypto_ok ? "SHA256+HMAC+ChaCha20: OK" : "SHA256+HMAC+ChaCha20: WARN");
+            ImGui::SameLine();
+            ImGui::TextColored(
+                replay_ok ? ImVec4(0.24f, 0.84f, 0.52f, 1.0f) : ImVec4(0.96f, 0.73f, 0.19f, 1.0f),
+                replay_ok ? "  |  Replay-64: OK" : "  |  Replay-64: ERR");
+
+            ImGui::Separator();
+            const float rewind_ms = std::isfinite(g_net_ui.lag_comp_rewind_ms)
+                ? std::max(0.0f, g_net_ui.lag_comp_rewind_ms) : 0.0f;
+            ImGui::Text("Mispredicts: %u  |  Rewind: %.1f ms  |  Ring: %uF",
+                        g_net_ui.prediction_mispredicts,
+                        static_cast<double>(rewind_ms),
+                        g_net_ui.lag_comp_frames);
+            ImGui::Text("Multi-PIE Clients: %u (%s)  |  Locks: %u  |  Pins: %u",
+                        g_net_ui.multi_pie_clients,
+                        (g_net_ui.multi_pie_active != 0u) ? "ON" : "OFF",
+                        g_net_ui.active_soft_locks,
+                        g_net_ui.pin_count);
+
+            ImGui::Separator();
+            ImGui::Text("Collaborators:");
+            bool any_active = false;
+            for (size_t i = 0u; i < g_collab_badges.size(); ++i) {
+                const CollaboratorBadge& b = g_collab_badges[i];
+                if (b.active == 0u) continue;
+                any_active = true;
+                const float br = std::isfinite(b.color_r) ? std::clamp(b.color_r, 0.0f, 1.0f) : 0.4f;
+                const float bg = std::isfinite(b.color_g) ? std::clamp(b.color_g, 0.0f, 1.0f) : 0.8f;
+                const float bb = std::isfinite(b.color_b) ? std::clamp(b.color_b, 0.0f, 1.0f) : 1.0f;
+                char peer_name[25];
+                CopyBoundedString(peer_name, sizeof(peer_name), b.name, sizeof(b.name));
+                if (peer_name[0] == '\0') {
+                    std::snprintf(peer_name, sizeof(peer_name), "Peer_%u", b.peer_id);
+                }
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::ColorButton("##peer_swatch", ImVec4(br, bg, bb, 1.0f),
+                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                                   ImVec2(12.0f, 12.0f));
+                ImGui::PopID();
+                ImGui::SameLine();
+                const bool locked = (b.locked_entity_id != 0u && b.locked_entity_id != kNoEntityId);
+                if (locked) {
+                    ImGui::Text("%s  (Lock:#%u)", peer_name, b.locked_entity_id);
+                } else {
+                    ImGui::Text("%s  (Free)", peer_name);
+                }
+            }
+            if (!any_active) {
+                ImGui::TextDisabled("No active collaborators.");
+            }
+
+            ImGui::Separator();
+            char chat_buf[49];
+            CopyBoundedString(chat_buf, sizeof(chat_buf),
+                              g_net_ui.last_chat_msg, sizeof(g_net_ui.last_chat_msg));
+            ImGui::Text("Team Chat (%u): %s", g_net_ui.chat_count,
+                        (chat_buf[0] != '\0') ? chat_buf : "(none)");
+
+            bool show_frustums = (g_net_ui.show_frustums != 0u);
+            if (ImGui::Checkbox("Show Frustums", &show_frustums)) {
+                g_net_ui.show_frustums = show_frustums ? 1u : 0u;
+                g_m6_ui_pending.dirty_show_frustums = true;
+                g_m6_ui_pending.show_frustums = g_net_ui.show_frustums;
+            }
+            ImGui::SameLine();
+            bool show_pins = (g_net_ui.show_pins != 0u);
+            if (ImGui::Checkbox("Show 3D Pins", &show_pins)) {
+                g_net_ui.show_pins = show_pins ? 1u : 0u;
+                g_m6_ui_pending.dirty_show_pins = true;
+                g_m6_ui_pending.show_pins = g_net_ui.show_pins;
+            }
+            bool mpie_active = (g_net_ui.multi_pie_active != 0u);
+            if (ImGui::Checkbox("Multi-Client PIE", &mpie_active)) {
+                g_net_ui.multi_pie_active = mpie_active ? 1u : 0u;
+                g_m6_ui_pending.dirty_multi_pie_active = true;
+                g_m6_ui_pending.multi_pie_active = g_net_ui.multi_pie_active;
+            }
+
+            if (ImGui::Button("Simulate WAN Burst")) {
+                g_net_ui.act_simulate_wan = 1u;
+                g_m6_ui_pending.act_simulate_wan = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Drop 3D Pin")) {
+                g_net_ui.act_spawn_pin = 1u;
+                g_m6_ui_pending.act_spawn_pin = 1u;
+            }
+            if (ImGui::Button("Send Chat")) {
+                g_net_ui.act_send_chat = 1u;
+                g_m6_ui_pending.act_send_chat = 1u;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Open Quick Guide (F1)")) {
+                g_net_ui.show_quick_guide = 1u;
+                g_m6_ui_pending.dirty_show_quick_guide = true;
+                g_m6_ui_pending.show_quick_guide = 1u;
+            }
+        } else {
+            ImGui::TextDisabled("Net & Co-Dev telemetry unavailable.");
+        }
+    }
+    ImGui::End();
+
+    if (ImGui::IsKeyPressed(ImGuiKey_F1)) {
+        const uint8_t next_show = (g_net_ui.show_quick_guide == 0u) ? 1u : 0u;
+        g_net_ui.show_quick_guide = next_show;
+        g_m6_ui_pending.dirty_show_quick_guide = true;
+        g_m6_ui_pending.show_quick_guide = next_show;
+    }
+
+    // 21. Quick Start Guide (F1) Panel (M6)
+    if (g_net_ui.show_quick_guide != 0u) {
+        bool guide_open = true;
+        ImGui::SetNextWindowSize(ImVec2(760.0f, 440.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Quick Start Guide (F1)", &guide_open)) {
+            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                guide_open = false;
+            }
+            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
+                               "Blood Engine Studio  |  v0.0.26  |  Press F1 or Esc to close");
+            ImGui::Separator();
+            ImGui::Columns(2, "QuickGuideCols", true);
+
+            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "VIEWPORT & GIZMOS");
+            ImGui::BulletText("RMB+WASD Fly Camera");
+            ImGui::BulletText("Q/W/E/R Transform Gizmos");
+            ImGui::BulletText("F Focus  |  LMB Entity Pick");
+            ImGui::Spacing();
+
+            ImGui::TextColored(ImVec4(0.24f, 0.84f, 0.52f, 1.0f), "PLAY-IN-EDITOR & PHYSICS");
+            ImGui::BulletText("Ctrl+P PIE  |  Multi-PIE");
+            ImGui::BulletText("0-Alloc SoA + SIMD Core");
+            ImGui::BulletText("BVH / GJK-EPA / PGS Solver");
+            ImGui::Spacing();
+
+            ImGui::TextColored(ImVec4(0.34f, 0.88f, 0.77f, 1.0f), "WORLD, AI & RETAINED UI");
+            ImGui::BulletText("1-4 Terrain Sculpt Brushes");
+            ImGui::BulletText("NavMesh A* + Funnel Path");
+            ImGui::BulletText("FSM Proved (verify)");
+
+            ImGui::NextColumn();
+
+            ImGui::TextColored(ImVec4(0.97f, 0.73f, 0.31f, 1.0f), "AUDIO DSP & SCRIPTING");
+            ImGui::BulletText("4-Bus DSP Rack + LUFS");
+            ImGui::BulletText("Blueprints Bytecode VM");
+            ImGui::BulletText("Lua 5.1 + Hot dylib");
+            ImGui::Spacing();
+
+            ImGui::TextColored(ImVec4(0.77f, 0.60f, 0.97f, 1.0f), "PROFILER & .BPAK EXPORT");
+            ImGui::BulletText("120F CPU/GPU Flamegraph");
+            ImGui::BulletText("0 Alloc/F Proof HUD");
+            ImGui::BulletText("Win / Lin / Mac / Wasm32");
+            ImGui::Spacing();
+
+            ImGui::TextColored(ImVec4(0.97f, 0.57f, 0.70f, 1.0f), "MULTIPLAYER & LIVE CO-DEV");
+            ImGui::BulletText("BNET + ChaCha20 / HMAC");
+            ImGui::BulletText("STUN + NAT + Relay");
+            ImGui::BulletText("LWW CRDT + Soft Locks");
+
+            ImGui::Columns(1);
+            ImGui::Separator();
+            ImGui::TextDisabled("CLI: --net-overlay  --quick-guide  --profiler-overlay  --export-overlay  --world-qa  --net-qa");
+            if (ImGui::Button("Close (F1)")) {
+                guide_open = false;
+            }
+        }
+        ImGui::End();
+        if (!guide_open) {
+            g_net_ui.show_quick_guide = 0u;
+            g_m6_ui_pending.dirty_show_quick_guide = true;
+            g_m6_ui_pending.show_quick_guide = 0u;
+        }
+    }
+
     ImGui::Render();
 }
 
@@ -3763,6 +4194,11 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_has_prof_ui = false;
     g_has_export_ui = false;
     g_m5_ui_pending = PendingM5UiEdits{};
+    g_collab_badges.reserve(kMaxCollabBadges);
+    g_collab_badges.clear();
+    g_net_ui = NetCoDevState{};
+    g_has_net_ui = false;
+    g_m6_ui_pending = PendingM6UiEdits{};
     g_last_gpu_pbr_us = 0.0f;
     g_last_gpu_post_us = 0.0f;
     for (UINT i = 0u; i < kFramesInFlight; ++i) {
@@ -4315,6 +4751,16 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         g_cmd->ClearRenderTargetView(color_rtv, clear_color, 0u, nullptr);
         g_cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
 
+        if (world_sky && g_root_sig_fwd_sky && g_pso_fwd_sky) {
+            g_cmd->OMSetRenderTargets(1u, &color_rtv, FALSE, nullptr);
+            g_cmd->SetPipelineState(g_pso_fwd_sky);
+            g_cmd->SetGraphicsRootSignature(g_root_sig_fwd_sky);
+            g_cmd->SetGraphicsRootConstantBufferView(0u, fc.cb_buf->GetGPUVirtualAddress());
+            g_cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_cmd->DrawInstanced(3u, 1u, 0u, 0u);
+            g_cmd->SetPipelineState((cfg.shading_mode == 2u) ? g_pso_3d_wire : g_pso_3d);
+        }
+
         D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2] = { color_rtv, pick_rtv };
         g_cmd->OMSetRenderTargets(2u, rtvs, FALSE, &dsv);
 
@@ -4606,6 +5052,54 @@ void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count,
     }
 }
 
+void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count,
+                         NetCoDevState* net_ui) {
+    g_collab_badges.clear();
+    if (peers && peer_count > 0u) {
+        const size_t n = std::min<size_t>(peer_count, kMaxCollabBadges);
+        g_collab_badges.assign(peers, peers + n);
+    }
+
+    if (net_ui) {
+        // Clear incoming one-shot flags first, then apply pending ImGui edits/actions.
+        net_ui->act_simulate_wan = 0u;
+        net_ui->act_spawn_pin = 0u;
+        net_ui->act_toggle_multi_pie = 0u;
+        net_ui->act_send_chat = 0u;
+        if (g_m6_ui_pending.dirty_show_frustums) {
+            net_ui->show_frustums = g_m6_ui_pending.show_frustums;
+        }
+        if (g_m6_ui_pending.dirty_show_pins) {
+            net_ui->show_pins = g_m6_ui_pending.show_pins;
+        }
+        if (g_m6_ui_pending.dirty_show_quick_guide) {
+            net_ui->show_quick_guide = g_m6_ui_pending.show_quick_guide;
+        }
+        if (g_m6_ui_pending.dirty_multi_pie_active) {
+            net_ui->multi_pie_active = g_m6_ui_pending.multi_pie_active;
+        }
+        if (g_m6_ui_pending.act_simulate_wan != 0u) {
+            net_ui->act_simulate_wan = 1u;
+        }
+        if (g_m6_ui_pending.act_spawn_pin != 0u) {
+            net_ui->act_spawn_pin = 1u;
+        }
+        if (g_m6_ui_pending.act_toggle_multi_pie != 0u) {
+            net_ui->act_toggle_multi_pie = 1u;
+        }
+        if (g_m6_ui_pending.act_send_chat != 0u) {
+            net_ui->act_send_chat = 1u;
+        }
+        g_m6_ui_pending = PendingM6UiEdits{};
+        g_net_ui = *net_ui;
+        g_has_net_ui = true;
+    } else {
+        g_m6_ui_pending = PendingM6UiEdits{};
+        g_net_ui = NetCoDevState{};
+        g_has_net_ui = false;
+    }
+}
+
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
     if (mouse_x < 0 || mouse_x >= g_width || mouse_y < 0 || mouse_y >= g_height) {
         return kNoEntityId;
@@ -4705,6 +5199,8 @@ void gfx_shutdown(void) {
     if (g_pso_2d_add) { g_pso_2d_add->Release(); g_pso_2d_add = nullptr; }
     if (g_pso_2d) { g_pso_2d->Release(); g_pso_2d = nullptr; }
     if (g_root_sig_2d) { g_root_sig_2d->Release(); g_root_sig_2d = nullptr; }
+    if (g_pso_fwd_sky) { g_pso_fwd_sky->Release(); g_pso_fwd_sky = nullptr; }
+    if (g_root_sig_fwd_sky) { g_root_sig_fwd_sky->Release(); g_root_sig_fwd_sky = nullptr; }
     if (g_pso_3d_wire) { g_pso_3d_wire->Release(); g_pso_3d_wire = nullptr; }
     if (g_pso_3d) { g_pso_3d->Release(); g_pso_3d = nullptr; }
     if (g_root_sig_3d) { g_root_sig_3d->Release(); g_root_sig_3d = nullptr; }
@@ -4738,6 +5234,10 @@ void gfx_shutdown(void) {
     g_has_prof_ui = false;
     g_has_export_ui = false;
     g_m5_ui_pending = PendingM5UiEdits{};
+    g_collab_badges.clear();
+    g_net_ui = NetCoDevState{};
+    g_has_net_ui = false;
+    g_m6_ui_pending = PendingM6UiEdits{};
     g_srv_free_list.clear();
 }
 

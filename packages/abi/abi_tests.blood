@@ -378,3 +378,163 @@ test "gen_hlsl_header emits all 9 GPU struct declarations and omits u8 CPU struc
     assert !h.contains("struct ProfilerState {")
     assert !h.contains("struct ExportPakState {")
 }
+
+test "M6 FFI struct sizes, alignments, and default constructors match the native contract" {
+    assert std.mem.size_of<CollaboratorBadge>() == 48
+    assert std.mem.align_of<CollaboratorBadge>() == 4
+
+    assert std.mem.size_of<NetCoDevState>() == 144
+    assert std.mem.align_of<NetCoDevState>() == 8
+
+    let badge = CollaboratorBadge.empty()
+    assert badge.peer_id == 0u32
+    assert badge.locked_entity_id == 0u32
+    assert badge.color_r == 0.0f32
+    assert badge.color_g == 0.0f32
+    assert badge.color_b == 0.0f32
+    assert badge.active == 0u8
+    assert badge.role == 0u8
+    assert badge.pad0 == 0u8
+    assert badge.pad1 == 0u8
+    assert badge.name[0] == 0u8
+    assert badge.name[23] == 0u8
+
+    let net = NetCoDevState.default()
+    assert net.bnet_packets_sent == 0u64
+    assert net.bnet_packets_recv == 0u64
+    assert net.lamport_clock == 0u64
+    assert net.rtt_ms == 0.0f32
+    assert net.rto_ms == 0.0f32
+    assert net.packet_loss_pct == 0.0f32
+    assert net.lag_comp_rewind_ms == 0.0f32
+    assert net.peer_count == 0u32
+    assert net.delta_bytes_last == 0u32
+    assert net.prediction_mispredicts == 0u32
+    assert net.lag_comp_frames == 120u32
+    assert net.stun_mapped_port == 0u32
+    assert net.active_soft_locks == 0u32
+    assert net.pin_count == 0u32
+    assert net.chat_count == 0u32
+    assert net.multi_pie_clients == 3u32
+    assert net.relay_active == 0u8
+    assert net.wan_crypto_ok == 0u8
+    assert net.replay_window_ok == 0u8
+    assert net.codev_proved == 0u8
+    assert net.show_frustums == 1u8
+    assert net.show_pins == 1u8
+    assert net.show_quick_guide == 0u8
+    assert net.multi_pie_active == 0u8
+    assert net.act_simulate_wan == 0u8
+    assert net.act_spawn_pin == 0u8
+    assert net.act_toggle_multi_pie == 0u8
+    assert net.act_send_chat == 0u8
+    assert net.last_chat_msg[0] == 0u8
+    assert net.last_chat_msg[47] == 0u8
+    assert net.nat_mode == 0u8
+    assert net.pad0 == 0u8
+    assert net.pad6 == 0u8
+}
+
+test "pack_bytes_24 and pack_bytes_48 copy, NUL-terminate, and preserve UTF-8 boundaries" {
+    let empty24 = pack_bytes_24("")
+    assert empty24[0] == 0u8
+    assert empty24[23] == 0u8
+
+    let b24 = pack_bytes_24("Alice")
+    assert b24[0] == 65u8
+    assert b24[1] == 108u8
+    assert b24[2] == 105u8
+    assert b24[3] == 99u8
+    assert b24[4] == 101u8
+    assert b24[5] == 0u8
+    assert b24[23] == 0u8
+
+    let long24 = pack_bytes_24("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+    assert long24[0] == 65u8
+    assert long24[22] == 87u8
+    assert long24[23] == 0u8
+
+    let utf24 = pack_bytes_24("aaaaaaaaaaaaaaaaaaaaaaé")
+    assert utf24[21] == 97u8
+    assert utf24[22] == 0u8
+    assert utf24[23] == 0u8
+
+    let b48 = pack_bytes_48("ready for playtest")
+    assert b48[0] == 114u8
+    assert b48[17] == 116u8
+    assert b48[18] == 0u8
+    assert b48[47] == 0u8
+
+    let long48 = pack_bytes_48("01234567890123456789012345678901234567890123456789")
+    assert long48[0] == 48u8
+    assert long48[46] == 54u8
+    assert long48[47] == 0u8
+}
+
+test "gen_c_header emits M6 structs, full offset asserts, and gfx_submit_m6_state prototype" {
+    let h = gen_c_header()
+
+    assert h.contains("typedef struct CollaboratorBadge {")
+    assert h.contains("_Static_assert(sizeof(CollaboratorBadge) == 48, \"CollaboratorBadge: size\");")
+    assert h.contains("_Static_assert(_Alignof(CollaboratorBadge) == 4, \"CollaboratorBadge: align\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, peer_id) == 0, \"CollaboratorBadge.peer_id: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, locked_entity_id) == 4, \"CollaboratorBadge.locked_entity_id: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, color_r) == 8, \"CollaboratorBadge.color_r: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, color_g) == 12, \"CollaboratorBadge.color_g: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, color_b) == 16, \"CollaboratorBadge.color_b: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, active) == 20, \"CollaboratorBadge.active: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, role) == 21, \"CollaboratorBadge.role: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, pad0) == 22, \"CollaboratorBadge.pad0: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, pad1) == 23, \"CollaboratorBadge.pad1: offset\");")
+    assert h.contains("_Static_assert(offsetof(CollaboratorBadge, name) == 24, \"CollaboratorBadge.name: offset\");")
+
+    assert h.contains("typedef struct NetCoDevState {")
+    assert h.contains("_Static_assert(sizeof(NetCoDevState) == 144, \"NetCoDevState: size\");")
+    assert h.contains("_Static_assert(_Alignof(NetCoDevState) == 8, \"NetCoDevState: align\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, bnet_packets_sent) == 0, \"NetCoDevState.bnet_packets_sent: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, bnet_packets_recv) == 8, \"NetCoDevState.bnet_packets_recv: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, lamport_clock) == 16, \"NetCoDevState.lamport_clock: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, rtt_ms) == 24, \"NetCoDevState.rtt_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, rto_ms) == 28, \"NetCoDevState.rto_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, packet_loss_pct) == 32, \"NetCoDevState.packet_loss_pct: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, lag_comp_rewind_ms) == 36, \"NetCoDevState.lag_comp_rewind_ms: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, peer_count) == 40, \"NetCoDevState.peer_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, delta_bytes_last) == 44, \"NetCoDevState.delta_bytes_last: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, prediction_mispredicts) == 48, \"NetCoDevState.prediction_mispredicts: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, lag_comp_frames) == 52, \"NetCoDevState.lag_comp_frames: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, stun_mapped_port) == 56, \"NetCoDevState.stun_mapped_port: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, active_soft_locks) == 60, \"NetCoDevState.active_soft_locks: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pin_count) == 64, \"NetCoDevState.pin_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, chat_count) == 68, \"NetCoDevState.chat_count: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, multi_pie_clients) == 72, \"NetCoDevState.multi_pie_clients: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, relay_active) == 76, \"NetCoDevState.relay_active: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, wan_crypto_ok) == 77, \"NetCoDevState.wan_crypto_ok: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, replay_window_ok) == 78, \"NetCoDevState.replay_window_ok: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, codev_proved) == 79, \"NetCoDevState.codev_proved: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, show_frustums) == 80, \"NetCoDevState.show_frustums: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, show_pins) == 81, \"NetCoDevState.show_pins: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, show_quick_guide) == 82, \"NetCoDevState.show_quick_guide: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, multi_pie_active) == 83, \"NetCoDevState.multi_pie_active: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, act_simulate_wan) == 84, \"NetCoDevState.act_simulate_wan: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, act_spawn_pin) == 85, \"NetCoDevState.act_spawn_pin: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, act_toggle_multi_pie) == 86, \"NetCoDevState.act_toggle_multi_pie: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, act_send_chat) == 87, \"NetCoDevState.act_send_chat: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, last_chat_msg) == 88, \"NetCoDevState.last_chat_msg: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, nat_mode) == 136, \"NetCoDevState.nat_mode: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad0) == 137, \"NetCoDevState.pad0: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad1) == 138, \"NetCoDevState.pad1: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad2) == 139, \"NetCoDevState.pad2: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad3) == 140, \"NetCoDevState.pad3: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad4) == 141, \"NetCoDevState.pad4: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad5) == 142, \"NetCoDevState.pad5: offset\");")
+    assert h.contains("_Static_assert(offsetof(NetCoDevState, pad6) == 143, \"NetCoDevState.pad6: offset\");")
+
+    assert h.contains("void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count, NetCoDevState* net_ui);")
+}
+
+test "gen_hlsl_header omits M6 CPU-only structs" {
+    let h = gen_hlsl_header()
+    assert h.contains("CollaboratorBadge, NetCoDevState")
+    assert !h.contains("struct CollaboratorBadge {")
+    assert !h.contains("struct NetCoDevState {")
+}

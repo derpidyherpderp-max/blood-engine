@@ -1,0 +1,176 @@
+/// Lease-based cooperative soft-lock table preventing concurrent entity edits in Co-Dev sessions.
+namespace blood_codev
+
+priv const MAX_U64_TICK: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Active or pending lease entry binding an entity to one owning collaborator peer.
+@derive(Copy, Eq)
+pub struct SoftLock {
+    pub entity_id: u32,
+    pub owner_peer_id: u32,
+    pub acquired_tick: u64,
+    pub expires_tick: u64,
+}
+
+/// Cooperative entity soft-lock table enforcing single-owner leases with tick-based expiry.
+pub struct SoftLockTable {
+    pub locks: Vec<SoftLock>,
+}
+
+/// Constructs an empty `SoftLockTable`.
+pub fn SoftLockTable.new() -> SoftLockTable {
+    SoftLockTable { locks: Vec.new() }
+}
+
+priv fn saturating_add_tick(a: u64, b: u64) -> u64 {
+    if b > (MAX_U64_TICK - a) {
+        MAX_U64_TICK
+    } else {
+        a + b
+    }
+}
+
+priv fn find_lock_index(locks: [SoftLock], entity_id: u32) -> Option<u64> {
+    for i in 0u64..locks.len() {
+        if locks[i].entity_id == entity_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Acquires or re-acquires the soft lock on `entity_id` for `peer_id`.
+/// Succeeds if unlocked, expired (`expires_tick <= now_tick`), or already owned by `peer_id`;
+/// returns `false` if actively held by another peer.
+pub fn SoftLockTable.acquire(
+    mut tbl: SoftLockTable,
+    entity_id: u32,
+    peer_id: u32,
+    now_tick: u64,
+    ttl_ticks: u64,
+) -> bool {
+    let next_exp = saturating_add_tick(now_tick, ttl_ticks)
+    match find_lock_index(tbl.locks.view_of(), entity_id) {
+        .Some(idx) => {
+            let cur = tbl.locks[idx]
+            if cur.expires_tick <= now_tick {
+                tbl.locks[idx] = SoftLock {
+                    entity_id,
+                    owner_peer_id: peer_id,
+                    acquired_tick: now_tick,
+                    expires_tick: next_exp,
+                }
+                true
+            } else if cur.owner_peer_id == peer_id {
+                tbl.locks[idx] = SoftLock {
+                    entity_id,
+                    owner_peer_id: peer_id,
+                    acquired_tick: cur.acquired_tick,
+                    expires_tick: next_exp,
+                }
+                true
+            } else {
+                false
+            }
+        },
+        .None => {
+            tbl.locks.push(SoftLock {
+                entity_id,
+                owner_peer_id: peer_id,
+                acquired_tick: now_tick,
+                expires_tick: next_exp,
+            })
+            true
+        },
+    }
+}
+
+/// Renews an active lock lease. Only the current non-expired owner may renew.
+pub fn SoftLockTable.renew(
+    mut tbl: SoftLockTable,
+    entity_id: u32,
+    peer_id: u32,
+    now_tick: u64,
+    ttl_ticks: u64,
+) -> bool {
+    match find_lock_index(tbl.locks.view_of(), entity_id) {
+        .Some(idx) => {
+            let cur = tbl.locks[idx]
+            if cur.owner_peer_id == peer_id && cur.expires_tick > now_tick {
+                tbl.locks[idx] = SoftLock {
+                    entity_id,
+                    owner_peer_id: peer_id,
+                    acquired_tick: cur.acquired_tick,
+                    expires_tick: saturating_add_tick(now_tick, ttl_ticks),
+                }
+                true
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Explicitly releases `entity_id`. Only the owning peer may release its lock.
+pub fn SoftLockTable.release(mut tbl: SoftLockTable, entity_id: u32, peer_id: u32) -> bool {
+    match find_lock_index(tbl.locks.view_of(), entity_id) {
+        .Some(idx) => {
+            if tbl.locks[idx].owner_peer_id != peer_id {
+                return false
+            }
+            let last = tbl.locks.len() - 1u64
+            if idx < last {
+                tbl.locks[idx] = tbl.locks[last]
+            }
+            tbl.locks.truncate(last)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Removes all locks with `expires_tick <= now_tick` and returns the number expired.
+pub fn SoftLockTable.expire_stale(mut tbl: SoftLockTable, now_tick: u64) -> u32 {
+    let removed = 0u32
+    let i = 0u64
+    while i < tbl.locks.len() {
+        if tbl.locks[i].expires_tick <= now_tick {
+            let last = tbl.locks.len() - 1u64
+            if i < last {
+                tbl.locks[i] = tbl.locks[last]
+            }
+            tbl.locks.truncate(last)
+            removed = removed + 1u32
+        } else {
+            i = i + 1u64
+        }
+    }
+    removed
+}
+
+/// Returns the active owner peer ID for `entity_id` at `now_tick`, or `None` if unlocked/expired.
+pub fn SoftLockTable.owner_of(tbl: SoftLockTable, entity_id: u32, now_tick: u64) -> Option<u32> {
+    match find_lock_index(tbl.locks.view_of(), entity_id) {
+        .Some(idx) => {
+            let cur = tbl.locks[idx]
+            if cur.expires_tick > now_tick {
+                .Some(cur.owner_peer_id)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Counts locks that remain unexpired (`expires_tick > now_tick`).
+pub fn SoftLockTable.active_count(tbl: SoftLockTable, now_tick: u64) -> u32 {
+    let count = 0u32
+    for i in 0u64..tbl.locks.len() {
+        if tbl.locks[i].expires_tick > now_tick {
+            count = count + 1u32
+        }
+    }
+    count
+}

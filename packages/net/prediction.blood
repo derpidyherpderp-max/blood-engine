@@ -1,0 +1,392 @@
+/// Client-side input prediction/reconciliation ring and 120-frame server-side lag compensation ray-rewind ring.
+namespace blood_net
+
+/// Fixed ring size of unacknowledged local player commands stored for reconciliation replay.
+pub const PREDICTION_HISTORY_CAP: u64 = 128u64
+
+/// Fixed history depth of the server-side lag compensation ring (2 seconds at 60 Hz).
+pub const LAG_COMP_HISTORY_FRAMES: u64 = 120u64
+
+/// Fixed maximum tracked hitboxes per lag-compensation snapshot frame.
+pub const LAG_COMP_MAX_HITBOXES: u64 = 8u64
+
+/// Deterministic horizontal movement speed (m/s).
+priv const PLAYER_MOVE_SPEED: f32 = 6.0f32
+
+/// Deterministic vertical gravity acceleration (m/s^2).
+priv const PLAYER_GRAVITY: f32 = -18.0f32
+
+/// Deterministic jump launch velocity (m/s).
+priv const PLAYER_JUMP_VEL: f32 = 7.5f32
+
+/// One fixed-step player movement command submitted by a local client.
+@derive(Copy)
+pub struct PlayerInputCmd {
+    pub seq: u32,
+    pub dt: f32,
+    pub move_x: f32,
+    pub move_z: f32,
+    pub jump: bool,
+}
+
+/// Creates a zeroed `PlayerInputCmd`.
+pub fn PlayerInputCmd.empty() -> PlayerInputCmd {
+    PlayerInputCmd {
+        seq: 0u32,
+        dt: 0.0f32,
+        move_x: 0.0f32,
+        move_z: 0.0f32,
+        jump: false,
+    }
+}
+
+/// Pure deterministic fixed-step kinematic integrator with gravity and ground clamp (`y >= 0.0`).
+pub fn step_player_kinematic(
+    pos: math.Vec3,
+    vel: math.Vec3,
+    cmd: PlayerInputCmd,
+) -> (math.Vec3, math.Vec3) {
+    let vx = cmd.move_x * PLAYER_MOVE_SPEED
+    let vz = cmd.move_z * PLAYER_MOVE_SPEED
+    let vy = vel.y
+    if cmd.jump && pos.y <= 0.001f32 && vy <= 0.001f32 {
+        vy = PLAYER_JUMP_VEL
+    }
+    vy = vy + PLAYER_GRAVITY * cmd.dt
+    let nx = pos.x + vx * cmd.dt
+    let ny = pos.y + vy * cmd.dt
+    let nz = pos.z + vz * cmd.dt
+    if ny < 0.0f32 {
+        ny = 0.0f32
+        if vy < 0.0f32 {
+            vy = 0.0f32
+        }
+    }
+    (math.Vec3.new(nx, ny, nz), math.Vec3.new(vx, vy, vz))
+}
+
+/// Client-side entity predictor with a 128-slot circular input/position history for zero-alloc reconciliation replay.
+pub struct PredictedEntityController {
+    pub cmd_ring: [PlayerInputCmd; 128],
+    pub pos_ring: [math.Vec3; 128],
+    pub pos: math.Vec3,
+    pub vel: math.Vec3,
+    pub last_seq: u32,
+    pub has_cmd: bool,
+    pub mispredicts: u32,
+    pub total_replayed: u64,
+}
+
+/// Creates a zeroed `PredictedEntityController` at the world origin.
+pub fn PredictedEntityController.new() -> PredictedEntityController {
+    PredictedEntityController {
+        cmd_ring: [PlayerInputCmd.empty(); 128],
+        pos_ring: [math.Vec3.ZERO; 128],
+        pos: math.Vec3.ZERO,
+        vel: math.Vec3.ZERO,
+        last_seq: 0u32,
+        has_cmd: false,
+        mispredicts: 0u32,
+        total_replayed: 0u64,
+    }
+}
+
+/// Applies `cmd` optimistically on the client and records the command and resulting predicted position.
+pub fn PredictedEntityController.predict_local(
+    mut c: PredictedEntityController,
+    cmd: PlayerInputCmd,
+) {
+    let (next_pos, next_vel) = step_player_kinematic(c.pos, c.vel, cmd)
+    let slot = cmd.seq.to_u64() % PREDICTION_HISTORY_CAP
+    c.cmd_ring[slot] = cmd
+    c.pos_ring[slot] = next_pos
+    c.pos = next_pos
+    c.vel = next_vel
+    c.last_seq = cmd.seq
+    c.has_cmd = true
+}
+
+/// Reconciles local predicted state against an authoritative server snapshot for `ack_seq`.
+/// Returns `true` if a misprediction forced snap-and-replay of unacknowledged commands.
+@budget(max_heap_allocs: 0)
+pub fn PredictedEntityController.reconcile_server_state(
+    mut c: PredictedEntityController,
+    ack_seq: u32,
+    server_pos: math.Vec3,
+    server_vel: math.Vec3,
+    epsilon: f32,
+) -> bool {
+    let slot = ack_seq.to_u64() % PREDICTION_HISTORY_CAP
+    if !c.has_cmd || c.cmd_ring[slot].seq != ack_seq {
+        c.mispredicts += 1u32
+        c.pos = server_pos
+        c.vel = server_vel
+        return true
+    }
+
+    let err = math.Vec3.distance(c.pos_ring[slot], server_pos)
+    if err <= epsilon {
+        return false
+    }
+
+    c.mispredicts += 1u32
+    let cur_pos = server_pos
+    let cur_vel = server_vel
+    c.pos_ring[slot] = server_pos
+
+    if seq_more_recent_u32(c.last_seq, ack_seq) {
+        let pending = seq_diff_u32(c.last_seq, ack_seq)
+        let limit = if pending < (PREDICTION_HISTORY_CAP - 1u64).to_u32() {
+            pending
+        } else {
+            (PREDICTION_HISTORY_CAP - 1u64).to_u32()
+        }
+        for step in 1..(limit.to_u64() + 1u64) {
+            let s = seq_add_u32(ack_seq, step.to_u32())
+            let rslot = s.to_u64() % PREDICTION_HISTORY_CAP
+            if c.cmd_ring[rslot].seq == s {
+                let (np, nv) = step_player_kinematic(cur_pos, cur_vel, c.cmd_ring[rslot])
+                cur_pos = np
+                cur_vel = nv
+                c.pos_ring[rslot] = cur_pos
+                c.total_replayed += 1u64
+            }
+        }
+    }
+
+    c.pos = cur_pos
+    c.vel = cur_vel
+    true
+}
+
+/// Bounding-sphere hitbox snapshot for one entity at a recorded server tick.
+@derive(Copy)
+pub struct HitboxPose {
+    pub entity_id: u32,
+    pub center: math.Vec3,
+    pub radius: f32,
+}
+
+/// Returns a zeroed `HitboxPose`.
+priv fn empty_hitbox_pose() -> HitboxPose {
+    HitboxPose {
+        entity_id: 0u32,
+        center: math.Vec3.ZERO,
+        radius: 0.0f32,
+    }
+}
+
+/// Result returned by a lag-compensated rewind ray intersection test.
+@derive(Copy)
+pub struct LagCompHit {
+    pub hit: bool,
+    pub entity_id: u32,
+    pub distance: f32,
+    pub rewound_time_s: f32,
+}
+
+/// One server tick's hitbox snapshot stored in the 120-frame lag compensation ring.
+pub struct LagCompFrame {
+    pub tick: u32,
+    pub time_s: f32,
+    pub count: u32,
+    pub valid: bool,
+    pub poses: [HitboxPose; 8],
+}
+
+/// Returns an empty invalid `LagCompFrame`.
+priv fn empty_lag_comp_frame() -> LagCompFrame {
+    LagCompFrame {
+        tick: 0u32,
+        time_s: 0.0f32,
+        count: 0u32,
+        valid: false,
+        poses: [empty_hitbox_pose(); 8],
+    }
+}
+
+/// Server-side 120-frame hitbox history ring supporting zero-allocation ray-sphere rewind queries.
+pub struct LagCompensator {
+    pub frames: Vec<LagCompFrame>,
+    pub head: u64,
+    pub count: u64,
+}
+
+/// Creates an empty 120-frame `LagCompensator` with all frames pre-allocated upfront.
+pub fn LagCompensator.new() -> LagCompensator {
+    let frames: Vec<LagCompFrame> = Vec.with_capacity(LAG_COMP_HISTORY_FRAMES)
+    for _ in 0..LAG_COMP_HISTORY_FRAMES {
+        frames.push(empty_lag_comp_frame())
+    }
+    LagCompensator {
+        frames: move frames,
+        head: 0u64,
+        count: 0u64,
+    }
+}
+
+/// Records hitbox poses for `(tick, time_s)` into the 120-frame ring, overwriting the oldest entry when full.
+pub fn LagCompensator.record_frame(
+    mut lc: LagCompensator,
+    tick: u32,
+    time_s: f32,
+    poses: [HitboxPose],
+) {
+    let slot = lc.head % LAG_COMP_HISTORY_FRAMES
+    let take = if poses.len() < LAG_COMP_MAX_HITBOXES {
+        poses.len()
+    } else {
+        LAG_COMP_MAX_HITBOXES
+    }
+    lc.frames[slot].tick = tick
+    lc.frames[slot].time_s = time_s
+    lc.frames[slot].count = take.to_u32()
+    lc.frames[slot].valid = true
+    for i in 0..take {
+        lc.frames[slot].poses[i] = poses[i]
+    }
+    lc.head = (lc.head + 1u64) % LAG_COMP_HISTORY_FRAMES
+    if lc.count < LAG_COMP_HISTORY_FRAMES {
+        lc.count += 1u64
+    }
+}
+
+/// Computes the nearest non-negative ray-sphere hit distance `<= max_dist`, given unit `dir_unit`.
+priv fn ray_sphere_intersect(
+    origin: math.Vec3,
+    dir_unit: math.Vec3,
+    center: math.Vec3,
+    radius: f32,
+    max_dist: f32,
+) -> Option<f32> {
+    if radius < 0.0f32 {
+        return .None
+    }
+    let oc = math.Vec3.sub(origin, center)
+    let b = math.Vec3.dot(oc, dir_unit)
+    let c = math.Vec3.dot(oc, oc) - radius * radius
+    let disc = b * b - c
+    if disc < 0.0f32 {
+        return .None
+    }
+    let s = std.f32.sqrt(disc)
+    let t0 = -b - s
+    if t0 >= 0.0f32 && t0 <= max_dist {
+        return .Some(t0)
+    }
+    let t1 = -b + s
+    if t1 >= 0.0f32 && t1 <= max_dist {
+        return .Some(t1)
+    }
+    .None
+}
+
+/// Finds a matching hitbox pose for `entity_id` inside `frame`.
+priv fn find_hitbox_in_frame(frame: LagCompFrame, entity_id: u32) -> Option<HitboxPose> {
+    let n = frame.count.to_u64()
+    for i in 0..n {
+        if frame.poses[i].entity_id == entity_id {
+            return .Some(frame.poses[i])
+        }
+    }
+    .None
+}
+
+/// Rewinds tracked hitboxes to `target_time_s` (bracketing `t0 <= target_time_s <= t1` with linear center interpolation) and returns the closest ray-sphere hit.
+@budget(max_heap_allocs: 0)
+pub fn LagCompensator.rewind_ray_hit(
+    lc: LagCompensator,
+    target_time_s: f32,
+    ray_origin: math.Vec3,
+    ray_dir: math.Vec3,
+    max_dist: f32,
+) -> LagCompHit {
+    let dir_unit = match math.Vec3.try_normalize(ray_dir) {
+        .Some(d) => d,
+        .None => {
+            return LagCompHit {
+                hit: false,
+                entity_id: 0u32,
+                distance: 0.0f32,
+                rewound_time_s: target_time_s,
+            }
+        }
+    }
+
+    let has_prev = false
+    let prev_idx = 0u64
+    let prev_t = 0.0f32
+    let has_next = false
+    let next_idx = 0u64
+    let next_t = 0.0f32
+
+    for i in 0..LAG_COMP_HISTORY_FRAMES {
+        let f = lc.frames[i]
+        if !f.valid {
+            continue
+        }
+        if f.time_s <= target_time_s {
+            if !has_prev || f.time_s >= prev_t {
+                has_prev = true
+                prev_idx = i
+                prev_t = f.time_s
+            }
+        }
+        if f.time_s >= target_time_s {
+            if !has_next || f.time_s <= next_t {
+                has_next = true
+                next_idx = i
+                next_t = f.time_s
+            }
+        }
+    }
+
+    if !has_prev && !has_next {
+        return LagCompHit {
+            hit: false,
+            entity_id: 0u32,
+            distance: 0.0f32,
+            rewound_time_s: target_time_s,
+        }
+    }
+
+    let f0 = if has_prev { lc.frames[prev_idx] } else { lc.frames[next_idx] }
+    let f1 = if has_next { lc.frames[next_idx] } else { f0 }
+    let alpha = if has_prev && has_next && (next_t - prev_t) > 0.000_001f32 {
+        std.f32.clamp((target_time_s - prev_t) / (next_t - prev_t), 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+
+    let best_hit = false
+    let best_entity = 0u32
+    let best_dist = max_dist
+    let n = f0.count.to_u64()
+    for i in 0..n {
+        let p0 = f0.poses[i]
+        let center = p0.center
+        let radius = p0.radius
+        if has_prev && has_next && prev_idx != next_idx {
+            if find_hitbox_in_frame(f1, p0.entity_id) is .Some(p1) {
+                center = math.Vec3.lerp(p0.center, p1.center, alpha)
+                radius = std.f32.lerp(p0.radius, p1.radius, alpha)
+            }
+        }
+        if ray_sphere_intersect(ray_origin, dir_unit, center, radius, best_dist) is .Some(dist) {
+            best_hit = true
+            best_entity = p0.entity_id
+            best_dist = dist
+        }
+    }
+
+    LagCompHit {
+        hit: best_hit,
+        entity_id: best_entity,
+        distance: if best_hit { best_dist } else { 0.0f32 },
+        rewound_time_s: if has_prev && has_next {
+            target_time_s
+        } else {
+            f0.time_s
+        },
+    }
+}

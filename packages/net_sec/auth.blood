@@ -1,0 +1,228 @@
+/// Pure-Blood HMAC-SHA256 session authentication tokens and 64-bit sliding anti-replay window (`caps: []`, zero FFI).
+namespace blood_net_sec
+
+/// Fixed wire size of an encoded `AuthToken`:
+/// bytes `0..4` peer_id (u32 LE), `4..8` room_id (u32 LE), `8..16` issued_at_s (u64 LE),
+/// `16..24` expires_at_s (u64 LE), `24` role (u8), `25..28` pad0..pad2 (u8), `28..60` mac (32 bytes).
+pub const AUTH_TOKEN_WIRE_BYTES: u64 = 60u64
+
+/// Fixed header length covered by the `AuthToken` HMAC-SHA256 tag.
+priv const AUTH_TOKEN_BODY_BYTES: u64 = 28u64
+
+/// Authenticated room session token signed with HMAC-SHA256.
+@derive(Copy, Eq)
+pub struct AuthToken {
+    pub peer_id: u32,
+    pub room_id: u32,
+    pub issued_at_s: u64,
+    pub expires_at_s: u64,
+    pub role: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub mac: [u8; 32],
+}
+
+/// Writes a little-endian `u32` into a 60-byte wire buffer at `off`.
+priv fn write_u32_le_60(mut out: [u8; 60], off: u64, val: u32) -> [u8; 60] {
+    out[off] = (val & 0xFFu32).to_u8()
+    out[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+/// Writes a little-endian `u64` into a 60-byte wire buffer at `off`.
+priv fn write_u64_le_60(mut out: [u8; 60], off: u64, val: u64) -> [u8; 60] {
+    out = write_u32_le_60(mut out, off, (val & 0xFFFF_FFFFu64).to_u32())
+    out = write_u32_le_60(mut out, off + 4u64, ((val >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    out
+}
+
+/// Writes a little-endian `u32` into a 28-byte token body buffer at `off`.
+priv fn write_u32_le_28(mut out: [u8; 28], off: u64, val: u32) -> [u8; 28] {
+    out[off] = (val & 0xFFu32).to_u8()
+    out[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+/// Writes a little-endian `u64` into a 28-byte token body buffer at `off`.
+priv fn write_u64_le_28(mut out: [u8; 28], off: u64, val: u64) -> [u8; 28] {
+    out = write_u32_le_28(mut out, off, (val & 0xFFFF_FFFFu64).to_u32())
+    out = write_u32_le_28(mut out, off + 4u64, ((val >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    out
+}
+
+/// Serializes the 28-byte authenticated body of an `AuthToken`.
+priv fn auth_token_body(
+    peer_id: u32,
+    room_id: u32,
+    issued_at_s: u64,
+    expires_at_s: u64,
+    role: u8,
+    pad0: u8,
+    pad1: u8,
+    pad2: u8,
+) -> [u8; 28] {
+    let body: [u8; 28] = [0u8; 28]
+    body = write_u32_le_28(mut body, 0u64, peer_id)
+    body = write_u32_le_28(mut body, 4u64, room_id)
+    body = write_u64_le_28(mut body, 8u64, issued_at_s)
+    body = write_u64_le_28(mut body, 16u64, expires_at_s)
+    body[24u64] = role
+    body[25u64] = pad0
+    body[26u64] = pad1
+    body[27u64] = pad2
+    body
+}
+
+/// Issues a signed `AuthToken` bound to `peer_id`, `room_id`, validity window, and `role`.
+pub fn issue_auth_token(
+    peer_id: u32,
+    room_id: u32,
+    issued_at_s: u64,
+    expires_at_s: u64,
+    role: u8,
+    secret: [u8],
+) -> AuthToken {
+    let body = auth_token_body(peer_id, room_id, issued_at_s, expires_at_s, role, 0u8, 0u8, 0u8)
+    let mac = hmac_sha256(secret, body)
+    AuthToken {
+        peer_id,
+        room_id,
+        issued_at_s,
+        expires_at_s,
+        role,
+        pad0: 0u8,
+        pad1: 0u8,
+        pad2: 0u8,
+        mac,
+    }
+}
+
+/// Verifies room binding, timestamp bounds, and constant-time HMAC-SHA256 signature of `token`.
+pub fn verify_auth_token(
+    token: AuthToken,
+    secret: [u8],
+    expected_room: u32,
+    now_s: u64,
+) -> bool {
+    let body = auth_token_body(
+        token.peer_id,
+        token.room_id,
+        token.issued_at_s,
+        token.expires_at_s,
+        token.role,
+        token.pad0,
+        token.pad1,
+        token.pad2,
+    )
+    let expected_mac = hmac_sha256(secret, body)
+    let mac_ok = ct_eq_32(expected_mac, token.mac)
+    let room_ok = token.room_id == expected_room
+    let time_ok = token.issued_at_s <= token.expires_at_s
+        && now_s >= token.issued_at_s
+        && now_s <= token.expires_at_s
+    mac_ok && room_ok && time_ok
+}
+
+/// Encodes an `AuthToken` into its canonical 60-byte little-endian wire format.
+pub fn encode_auth_token(token: AuthToken) -> [u8; 60] {
+    let out: [u8; 60] = [0u8; 60]
+    out = write_u32_le_60(mut out, 0u64, token.peer_id)
+    out = write_u32_le_60(mut out, 4u64, token.room_id)
+    out = write_u64_le_60(mut out, 8u64, token.issued_at_s)
+    out = write_u64_le_60(mut out, 16u64, token.expires_at_s)
+    out[24u64] = token.role
+    out[25u64] = token.pad0
+    out[26u64] = token.pad1
+    out[27u64] = token.pad2
+    for i in 0..32u64 {
+        out[AUTH_TOKEN_BODY_BYTES + i] = token.mac[i]
+    }
+    out
+}
+
+/// Decodes a 60-byte little-endian wire buffer into an `AuthToken`, rejecting wrong lengths.
+pub fn decode_auth_token(bytes: [u8]) -> Option<AuthToken> {
+    if bytes.len() != AUTH_TOKEN_WIRE_BYTES {
+        return .None
+    }
+    let mac: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        mac[i] = bytes[AUTH_TOKEN_BODY_BYTES + i]
+    }
+    .Some(AuthToken {
+        peer_id: read_u32_le_slice(bytes, 0u64),
+        room_id: read_u32_le_slice(bytes, 4u64),
+        issued_at_s: read_u64_le_slice(bytes, 8u64),
+        expires_at_s: read_u64_le_slice(bytes, 16u64),
+        role: bytes[24u64],
+        pad0: bytes[25u64],
+        pad1: bytes[26u64],
+        pad2: bytes[27u64],
+        mac,
+    })
+}
+
+/// Sliding 64-bit packet sequence anti-replay window.
+@derive(Copy, Eq)
+pub struct ReplayWindow {
+    pub highest_seq: u64,
+    pub bitmap: u64,
+    pub initialized: bool,
+    pub accepted_count: u64,
+    pub rejected_count: u64,
+}
+
+/// Creates an empty, uninitialized `ReplayWindow`.
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow {
+        highest_seq: 0u64,
+        bitmap: 0u64,
+        initialized: false,
+        accepted_count: 0u64,
+        rejected_count: 0u64,
+    }
+}
+
+/// Checks `seq` against the sliding 64-packet window, recording acceptance or rejection.
+pub fn ReplayWindow.check_and_accept(mut w: ReplayWindow, seq: u64) -> bool {
+    if !w.initialized {
+        w.initialized = true
+        w.highest_seq = seq
+        w.bitmap = 1u64
+        w.accepted_count += 1u64
+        return true
+    }
+
+    if seq > w.highest_seq {
+        let shift = seq - w.highest_seq
+        if shift >= 64u64 {
+            w.bitmap = 1u64
+        } else {
+            w.bitmap = (w.bitmap << shift) | 1u64
+        }
+        w.highest_seq = seq
+        w.accepted_count += 1u64
+        return true
+    }
+
+    let diff = w.highest_seq - seq
+    if diff >= 64u64 {
+        w.rejected_count += 1u64
+        return false
+    }
+
+    let bit = 1u64 << diff
+    if (w.bitmap & bit) != 0u64 {
+        w.rejected_count += 1u64
+        return false
+    }
+
+    w.bitmap = w.bitmap | bit
+    w.accepted_count += 1u64
+    true
+}

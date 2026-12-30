@@ -1,4 +1,4 @@
-/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M5 CLI modes.
+/// Blood Engine Studio executable entrypoint, native `Gfx`/`Audio`/`PluginSys` bindings, and M6 CLI modes.
 namespace blood_editor
 
 priv struct CliConfig {
@@ -11,9 +11,12 @@ priv struct CliConfig {
     priv hud_overlay: bool,
     priv profiler_overlay: bool,
     priv export_overlay: bool,
+    priv net_overlay: bool,
+    priv quick_guide: bool,
     priv show_navmesh: bool,
     priv show_game_ui: bool,
     priv world_qa: bool,
+    priv net_qa: bool,
     priv pak_export_qa_dir: Option<str>,
     priv physics_steps: i32,
     priv audio_qa: bool,
@@ -62,6 +65,10 @@ extern service Gfx {
         mut prof_ui: blood_abi.ProfilerState,
         mut export_ui: blood_abi.ExportPakState,
     ) -> () = "gfx_submit_m5_state"
+    fn submit_m6_state(
+        peers: [blood_abi.CollaboratorBadge],
+        mut net_ui: blood_abi.NetCoDevState,
+    ) -> () = "gfx_submit_m6_state"
     fn submit_frame(
         cam: blood_abi.CameraFrame,
         post: blood_abi.PostProcessConfig,
@@ -335,6 +342,7 @@ priv fn step_studio_frame(
         }
         bufs.elapsed_s = bufs.elapsed_s + safe_dt
         step_m4_hot_sim_profiled(mut bufs, safe_dt, input, vp_w, vp_h)
+        step_m6_hot_sim(mut bufs, safe_dt)
         bufs.profiler.begin_span(blood_profiler.SPAN_EXTRACT)
         extract_hierarchy(scene, mut bufs.hierarchy, mut bufs.dfs_stack)
         let world_cam = build_open_world_frame(mut bufs, aspect, safe_dt)
@@ -418,8 +426,9 @@ priv fn step_studio_frame(
     let script_ui = sync_script_to_ui(bufs)
     let world_ui = sync_world_to_ui(bufs)
     let (prof_ui, export_ui) = sync_m5_to_ui(bufs)
+    let net_ui = sync_m6_to_ui(bufs)
 
-    // Submit M4 world overlays and M5 profiler/export state immediately BEFORE submit_frame.
+    // Submit M4 world overlays, M5 profiler/export, and M6 net/co-dev state BEFORE submit_frame.
     Gfx.submit_world_overlays(
         bufs.particle_instances.view_of(),
         bufs.debug_lines.view_of(),
@@ -430,6 +439,10 @@ priv fn step_studio_frame(
         bufs.profiler.history_ms_view(),
         mut prof_ui,
         mut export_ui,
+    )
+    Gfx.submit_m6_state(
+        bufs.m6.collab_badges.view_of(),
+        mut net_ui,
     )
 
     Gfx.submit_frame(
@@ -451,6 +464,7 @@ priv fn step_studio_frame(
     apply_m3_ui(mut bufs, audio_ui, script_ui)
     apply_m4_ui(mut bufs, world_ui)
     apply_m5_ui(mut bufs, prof_ui, export_ui)
+    apply_m6_ui(mut bufs, net_ui)
     handle_io_action(io_action, mut scene, mut bufs.logs)
 }
 
@@ -602,7 +616,7 @@ priv fn populate_export_preview(
 priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let width: i32 = 1280i32
     let height: i32 = 720i32
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M5", width, height)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M6", width, height)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -628,7 +642,11 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.export_overlay {
+    bufs.hud_overlay_mode = if cfg.quick_guide {
+        6u8
+    } else if cfg.net_overlay {
+        5u8
+    } else if cfg.export_overlay {
         4u8
     } else if cfg.profiler_overlay {
         3u8
@@ -637,6 +655,7 @@ priv fn run_headless_screenshot(cfg: CliConfig, out_path: str) -> u8 needs { Gfx
     } else {
         0u8
     }
+    bufs.m6.net_ui.show_quick_guide = if cfg.quick_guide { 1u8 } else { 0u8 }
     apply_sequence_to_scene(mut scene, mut bufs)
     populate_physics_3d(scene, mut bufs)
     if cfg.export_overlay {
@@ -770,7 +789,7 @@ priv fn run_pick_test() -> u8 needs { Gfx, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M5", 1280i32, 720i32)
+    let rc = Gfx.init(c"BLOOD ENGINE STUDIO - M6", 1280i32, 720i32)
     if rc != 0i32 {
         std.sys.Stdio.eprintln("blood-editor: Gfx.init failed with code $rc")
         return 1u8
@@ -796,7 +815,11 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
     bufs.show_game_ui = if cfg.show_game_ui { 1u8 } else { 0u8 }
     bufs.render_path = cfg.render_path
     bufs.shading_mode = cfg.shading_mode
-    bufs.hud_overlay_mode = if cfg.export_overlay {
+    bufs.hud_overlay_mode = if cfg.quick_guide {
+        6u8
+    } else if cfg.net_overlay {
+        5u8
+    } else if cfg.export_overlay {
         4u8
     } else if cfg.profiler_overlay {
         3u8
@@ -805,6 +828,7 @@ priv fn run_interactive(cfg: CliConfig) -> u8 needs { Gfx, std.sys.Clock, std.sy
     } else {
         0u8
     }
+    bufs.m6.net_ui.show_quick_guide = if cfg.quick_guide { 1u8 } else { 0u8 }
     populate_physics_3d(scene, mut bufs)
     if cfg.export_overlay {
         let _ok = populate_export_preview(mut bufs, scene, "/tmp/blood_m5_export/preview")
@@ -1787,6 +1811,468 @@ priv fn run_plugin_test(so_path: str, abi_path: str) -> u8 needs { PluginSys, st
     0u8
 }
 
+priv fn slices_eq_u8(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_net_crypto_qa() -> bool {
+    // 1. FIPS 180-4 SHA-256 ("abc").
+    let abc = str_to_bytes("abc")
+    if blood_net_sec.sha256_hex(abc.view_of())
+        != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    {
+        return false
+    }
+
+    // 2. RFC 4231 HMAC-SHA256 Test Case 2 ("Jefe", "what do ya want for nothing?").
+    let hkey = str_to_bytes("Jefe")
+    let hmsg = str_to_bytes("what do ya want for nothing?")
+    let expected_hmac: [u8; 32] = [
+        0x5Bu8, 0xDCu8, 0xC1u8, 0x46u8, 0xBFu8, 0x60u8, 0x75u8, 0x4Eu8,
+        0x6Au8, 0x04u8, 0x24u8, 0x26u8, 0x08u8, 0x95u8, 0x75u8, 0xC7u8,
+        0x5Au8, 0x00u8, 0x3Fu8, 0x08u8, 0x9Du8, 0x27u8, 0x39u8, 0x83u8,
+        0x9Du8, 0xECu8, 0x58u8, 0xB9u8, 0x64u8, 0xECu8, 0x38u8, 0x43u8,
+    ]
+    let got_hmac = blood_net_sec.hmac_sha256(hkey.view_of(), hmsg.view_of())
+    if !blood_net_sec.ct_eq_32(got_hmac, expected_hmac) {
+        return false
+    }
+
+    // 3. RFC 8439 ChaCha20 Encrypt-then-MAC roundtrip + tamper reject.
+    let enc_key: [u8; 32] = [0x11u8; 32]
+    let mac_key: [u8; 32] = [0xA2u8; 32]
+    let nonce: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let aad = str_to_bytes("BNET-QA")
+    let pt = str_to_bytes("blood_m6_chacha20_etm_payload")
+    let (ct, tag) = blood_net_sec.seal_encrypt_then_mac(
+        enc_key, mac_key, nonce, aad.view_of(), pt.view_of(),
+    )
+    let ok_rt = match blood_net_sec.open_encrypt_then_mac(
+        enc_key, mac_key, nonce, aad.view_of(), ct.view_of(), tag,
+    ) {
+        .Some(dec) => slices_eq_u8(dec.view_of(), pt.view_of()),
+        .None => false,
+    }
+    if !ok_rt {
+        return false
+    }
+    let bad_tag = tag
+    bad_tag[0u64] = bad_tag[0u64] ^ 0x01u8
+    if blood_net_sec.open_encrypt_then_mac(
+        enc_key, mac_key, nonce, aad.view_of(), ct.view_of(), bad_tag,
+    ).is_some()
+    {
+        return false
+    }
+    let bad_ct: Vec<u8> = Vec.with_capacity(ct.len())
+    bad_ct.push_bytes(ct.view_of())
+    bad_ct[0u64] = bad_ct[0u64] ^ 0x80u8
+    if blood_net_sec.open_encrypt_then_mac(
+        enc_key, mac_key, nonce, aad.view_of(), bad_ct.view_of(), tag,
+    ).is_some()
+    {
+        return false
+    }
+
+    // 4. AuthToken issue, encode/decode roundtrip, valid verify, expired reject.
+    let secret = str_to_bytes("BLOOD-M6-ROOM-KEY")
+    let tok = blood_net_sec.issue_auth_token(1u32, 7u32, 100u64, 200u64, 1u8, secret.view_of())
+    let wire_tok = blood_net_sec.encode_auth_token(tok)
+    let dec_tok = match blood_net_sec.decode_auth_token(wire_tok) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    if !blood_net_sec.verify_auth_token(dec_tok, secret.view_of(), 7u32, 150u64) {
+        return false
+    }
+    if blood_net_sec.verify_auth_token(dec_tok, secret.view_of(), 7u32, 250u64) {
+        return false
+    }
+
+    // 5. 64-bit ReplayWindow duplicate and stale rejection.
+    let rw = blood_net_sec.ReplayWindow.new()
+    if !rw.check_and_accept(1u64) || rw.check_and_accept(1u64) {
+        return false
+    }
+    if !rw.check_and_accept(65u64) || rw.check_and_accept(1u64) {
+        return false
+    }
+    true
+}
+
+priv fn run_net_qa_sim() -> i32 needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } fails { std.sys.IoError } {
+    std.sim.Env.seed(42u64)
+    std.sim.Env.set_net_faults(std.sim.NetFaults {
+        short_io: false,
+        eagain_one_in: 0u64,
+        reset_one_in: 0u64,
+        base_delay_ns: 25_000_000u64,
+        max_jitter_ns: 10_000_000u64,
+        drop_one_in: 0u64,
+        connect_timeout_one_in: 0u64,
+    })
+
+    let stun_tx = blood_net.UdpTransport.bind_local(0u16)?
+    defer blood_net.UdpTransport.close(move stun_tx)
+    let relay_tx = blood_net.UdpTransport.bind_local(0u16)?
+    defer blood_net.UdpTransport.close(move relay_tx)
+    let client_tx = blood_net.UdpTransport.bind_local(0u16)?
+    defer blood_net.UdpTransport.close(move client_tx)
+    let server_tx = blood_net.UdpTransport.bind_local(0u16)?
+    defer blood_net.UdpTransport.close(move server_tx)
+
+    let stun_addr = std.sys.SocketAddr.localhost(stun_tx.local_port)
+    let relay_addr = std.sys.SocketAddr.localhost(relay_tx.local_port)
+    let client_addr = std.sys.SocketAddr.localhost(client_tx.local_port)
+    let server_addr = std.sys.SocketAddr.localhost(server_tx.local_port)
+
+    // RFC 5389 STUN XOR-MAPPED-ADDRESS roundtrip.
+    let punch = blood_net.NatPunchSession.new(.Some(relay_addr))
+    punch.start_stun()
+    let stun_srv = blood_net.StunServer.new()
+    let tx_id: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let stun_req = blood_net_sec.encode_stun_binding_request(tx_id)
+    let _st = client_tx.send_to(stun_addr, stun_req.view_of())?
+    std.sim.Env.advance_ns(50_000_000u64)
+    if !stun_srv.poll_once(stun_tx)? || stun_srv.requests_served != 1u64 {
+        return -1i32
+    }
+    std.sim.Env.advance_ns(50_000_000u64)
+    let rx_buf = std.bytes.Bytes.with_capacity(512u64)
+    if client_tx.try_recv_from(mut rx_buf, 512u64)?.is_none() {
+        return -1i32
+    }
+    match blood_net_sec.decode_stun_binding_response(rx_buf.view_of(), tx_id) {
+        .Some(mapped) => {
+            if mapped.ip != [127u8, 0u8, 0u8, 1u8] || mapped.port != client_tx.local_port {
+                return -1i32
+            }
+            punch.on_stun_response(mapped, server_addr)
+        },
+        .None => return -1i32,
+    }
+    punch.on_punch_reply()
+    if punch.state != .DirectConnected {
+        return -1i32
+    }
+
+    // Encrypted+LZ4+HMAC BNET transport under 25% loss + 25ms base delay + 10ms jitter.
+    std.sim.Env.set_net_faults(std.sim.NetFaults {
+        short_io: false,
+        eagain_one_in: 0u64,
+        reset_one_in: 0u64,
+        base_delay_ns: 25_000_000u64,
+        max_jitter_ns: 10_000_000u64,
+        drop_one_in: 4u64,
+        connect_timeout_one_in: 0u64,
+    })
+
+    let ek: [u8; 32] = [0x10u8; 32]
+    let mk: [u8; 32] = [0xA0u8; 32]
+    let client_ack = blood_net.AckTracker.new()
+    let server_ack = blood_net.AckTracker.new()
+    let replay = blood_net_sec.ReplayWindow.new()
+    let rtt = blood_net.RttEstimator.new()
+    let body = str_to_bytes("bnet_lz4_crc32_chacha20_hmac_bnet_lz4_crc32_chacha20_hmac_0123456789")
+
+    let delivered = 0u32
+    for seq in 1u32..9u32 {
+        let hdr = blood_net.bnet_header_default(
+            blood_net.BNET_CHAN_RELIABLE, 1u32, seq, client_ack.remote_seq, client_ack.ack_bits,
+        )
+        let wire = blood_net.encode_bnet_packet(hdr, body.view_of(), true, .Some(ek), .Some(mk))
+        let got = false
+        let attempt = 0u32
+        while !got && attempt < 24u32 {
+            let send_ns = std.sys.Clock.now()
+            let _sd = client_tx.send_to(server_addr, wire.view_of())?
+            std.sim.Env.advance_ns(50_000_000u64)
+            rx_buf.clear()
+            if server_tx.try_recv_from(mut rx_buf, 512u64)?.is_some() {
+                match blood_net.decode_bnet_packet(rx_buf.view_of(), .Some(ek), .Some(mk)) {
+                    .Some(pkt) => {
+                        if !slices_eq_u8(pkt.payload.view_of(), body.view_of()) {
+                            return -1i32
+                        }
+                        if replay.check_and_accept(pkt.header.seq.to_u64()) {
+                            let _oa = server_ack.observe_remote(pkt.header.seq)
+                            delivered = delivered + 1u32
+                        }
+                        let ahdr = blood_net.bnet_header_default(
+                            blood_net.BNET_CHAN_CONTROL, 2u32, seq, server_ack.remote_seq, server_ack.ack_bits,
+                        )
+                        let empty_ack: Vec<u8> = Vec.new()
+                        let ack_wire = blood_net.encode_bnet_packet(ahdr, empty_ack.view_of(), false, .Some(ek), .Some(mk))
+                        let _sa = server_tx.send_to(client_addr, ack_wire.view_of())?
+                        std.sim.Env.advance_ns(50_000_000u64)
+                        rx_buf.clear()
+                        if client_tx.try_recv_from(mut rx_buf, 512u64)?.is_some() {
+                            if blood_net.decode_bnet_packet(rx_buf.view_of(), .Some(ek), .Some(mk)) is .Some(apkt) {
+                                let _ca = client_ack.observe_remote(apkt.header.seq)
+                                let sample_ms = (std.sys.Clock.now() - send_ns).to_f32() / 1_000_000.0
+                                rtt.observe_sample(sample_ms, attempt > 0u32)
+                                got = true
+                            }
+                        } else {
+                            rtt.backoff_timeout()
+                        }
+                    },
+                    .None => return -1i32,
+                }
+            } else {
+                rtt.backoff_timeout()
+            }
+            attempt = attempt + 1u32
+        }
+        if !got {
+            return -1i32
+        }
+    }
+    if delivered != 8u32 || rtt.samples == 0u64 || rtt.srtt_ms < 25.0 {
+        return -1i32
+    }
+
+    // Partition -> authenticated UdpRelayServer fallback -> heal.
+    let ep_client = std.sim.Endpoint.loopback(client_tx.local_port)
+    let ep_server = std.sim.Endpoint.loopback(server_tx.local_port)
+    std.sim.Env.partition_both(ep_client, ep_server)
+    let probe_hdr = blood_net.bnet_header_default(blood_net.BNET_CHAN_UNRELIABLE, 1u32, 99u32, 0u32, 0u32)
+    let probe_wire = blood_net.encode_bnet_packet(probe_hdr, body.view_of(), false, .Some(ek), .Some(mk))
+    for _ in 0u32..3u32 {
+        let _sp = client_tx.send_to(server_addr, probe_wire.view_of())?
+        std.sim.Env.advance_ns(50_000_000u64)
+        rx_buf.clear()
+        if server_tx.try_recv_from(mut rx_buf, 512u64)?.is_some() {
+            return -1i32
+        }
+        punch.on_timeout(3u32)
+    }
+    if punch.state != .RelayFallback {
+        return -1i32
+    }
+
+    let relay = blood_net.UdpRelayServer.new()
+    let secret = str_to_bytes("BLOOD-M6-RELAY")
+    let tok1 = blood_net_sec.issue_auth_token(1u32, 7u32, 100u64, 200u64, 0u8, secret.view_of())
+    let tok2 = blood_net_sec.issue_auth_token(2u32, 7u32, 100u64, 200u64, 0u8, secret.view_of())
+    let bad_tok = tok1
+    bad_tok.mac[0u64] = bad_tok.mac[0u64] ^ 0xFFu8
+    if relay.register_peer(1u32, bad_tok, client_addr, secret.view_of(), 7u32, 150u64) {
+        return -1i32
+    }
+    if !relay.register_peer(1u32, tok1, client_addr, secret.view_of(), 7u32, 150u64)
+        || !relay.register_peer(2u32, tok2, server_addr, secret.view_of(), 7u32, 150u64)
+    {
+        return -1i32
+    }
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    let env_pkt = blood_net.encode_relay_envelope(2u32, 1u32, probe_wire.view_of())
+    let _se = client_tx.send_to(relay_addr, env_pkt.view_of())?
+    if !relay.poll_once(relay_tx)? || relay.forwarded_packets != 1u64 {
+        return -1i32
+    }
+    rx_buf.clear()
+    if server_tx.try_recv_from(mut rx_buf, 512u64)?.is_none() {
+        return -1i32
+    }
+    let rview = rx_buf.view_of()
+    match blood_net.decode_relay_envelope_header(rview) {
+        .Some(rh) => {
+            if rh.target_peer_id != 2u32 || rh.sender_peer_id != 1u32 {
+                return -1i32
+            }
+            if blood_net.decode_bnet_packet(
+                rview[blood_net.RELAY_HEADER_BYTES..rview.len()], .Some(ek), .Some(mk),
+            ).is_none()
+            {
+                return -1i32
+            }
+        },
+        .None => return -1i32,
+    }
+
+    std.sim.Env.heal_both(ep_client, ep_server)
+    let heal_hdr = blood_net.bnet_header_default(blood_net.BNET_CHAN_CONTROL, 1u32, 100u32, 0u32, 0u32)
+    let heal_wire = blood_net.encode_bnet_packet(heal_hdr, body.view_of(), false, .Some(ek), .Some(mk))
+    let _sh = client_tx.send_to(server_addr, heal_wire.view_of())?
+    rx_buf.clear()
+    if server_tx.try_recv_from(mut rx_buf, 512u64)?.is_none() {
+        return -1i32
+    }
+    if blood_net.decode_bnet_packet(rx_buf.view_of(), .Some(ek), .Some(mk)).is_none() {
+        return -1i32
+    }
+    punch.on_direct_healed()
+    if punch.state != .DirectConnected {
+        return -1i32
+    }
+    std.f32.round(rtt.srtt_ms).to_i32_sat()
+}
+
+priv fn verify_net_sim_qa() -> bool {
+    // Delta ReplicationServer spatial culling + SnapshotBuffer lerp/slerp + RpcRouter.
+    let srv = blood_net.ReplicationServer.new()
+    let e1 = blood_net.NetEntityState {
+        entity_id: 1u32,
+        owner_peer: 10u32,
+        pos: math.Vec3.new(1.0, 0.0, 2.0),
+        yaw: 0.5,
+        pitch: 0.1,
+        vel: math.Vec3.ZERO,
+        flags: 3u32,
+    }
+    let e2 = blood_net.NetEntityState {
+        entity_id: 2u32,
+        owner_peer: 20u32,
+        pos: math.Vec3.new(500.0, 0.0, 0.0),
+        yaw: 0.0,
+        pitch: 0.0,
+        vel: math.Vec3.ZERO,
+        flags: 0u32,
+    }
+    srv.upsert_entity(e1)
+    srv.upsert_entity(e2)
+    let first = srv.build_delta_for_peer(10u32, 1u32, math.Vec3.ZERO, 50.0, 0.01)
+    if first.culled_out != 1u32 || first.changed_count != 1u32 {
+        return false
+    }
+    let ack1: [blood_net.NetEntityState; 1] = [e1]
+    srv.ack_baseline(10u32, 1u32, ack1)
+    let moved = e1
+    moved.pos = math.Vec3.new(2.5, 0.0, 2.0)
+    srv.upsert_entity(moved)
+    let delta = srv.build_delta_for_peer(10u32, 2u32, math.Vec3.ZERO, 50.0, 0.01)
+    if delta.bytes.len() >= first.bytes.len() {
+        return false
+    }
+
+    let snap = blood_net.SnapshotBuffer.new()
+    let s0 = e1
+    s0.pos = math.Vec3.new(0.0, 2.0, 0.0)
+    s0.yaw = 3.0
+    let s1 = e1
+    s1.pos = math.Vec3.new(10.0, 6.0, 4.0)
+    s1.yaw = -3.0
+    let f0: [blood_net.NetEntityState; 1] = [s0]
+    let f1: [blood_net.NetEntityState; 1] = [s1]
+    snap.push_snapshot(1u32, 1.0, f0)
+    snap.push_snapshot(2u32, 2.0, f1)
+    let mid_ok = match snap.sample_interpolated(1.5, 1u32) {
+        .Some(m) => (m.pos.x - 5.0).abs() < 0.01 && (m.yaw.abs() - 3.1415927).abs() < 0.02,
+        .None => false,
+    }
+    let qmid = blood_net.slerp_yaw_quat(3.0, -3.0, 0.5)
+    if !mid_ok || !qmid.is_finite() {
+        return false
+    }
+
+    let router = blood_net.RpcRouter.new()
+    if !router.validate_and_route(10u32, 0u8, 10u32, .MoveRequest)
+        || router.validate_and_route(11u32, 0u8, 10u32, .MoveRequest)
+    {
+        return false
+    }
+
+    // Client prediction misprediction reconciliation + 120-frame LagCompensator rewind hit.
+    let client = blood_net.PredictedEntityController.new()
+    let dt = 1.0 / 60.0
+    for i in 1u32..6u32 {
+        client.predict_local(blood_net.PlayerInputCmd {
+            seq: i, dt, move_x: 1.0, move_z: 0.0, jump: i == 1u32,
+        })
+    }
+    let (_, sv1) = blood_net.step_player_kinematic(math.Vec3.ZERO, math.Vec3.ZERO, client.cmd_ring[1u64])
+    let (_, sv2) = blood_net.step_player_kinematic(client.pos_ring[1u64], sv1, client.cmd_ring[2u64])
+    let corr_p2 = math.Vec3.new(client.pos_ring[2u64].x + 2.0, client.pos_ring[2u64].y, client.pos_ring[2u64].z)
+    if !client.reconcile_server_state(2u32, corr_p2, sv2, 0.001) || client.mispredicts != 1u32 || client.total_replayed != 3u64 {
+        return false
+    }
+
+    let lc = blood_net.LagCompensator.new()
+    for i in 0u32..120u32 {
+        let pose: [blood_net.HitboxPose; 1] = [blood_net.HitboxPose {
+            entity_id: 77u32,
+            center: math.Vec3.new(i.to_f32() * 0.1, 1.0, 5.0),
+            radius: 0.4,
+        }]
+        lc.record_frame(i, i.to_f32() * dt, pose)
+    }
+    let hit = lc.rewind_ray_hit(30.0 * dt, math.Vec3.new(3.0, 1.0, 0.0), math.Vec3.new(0.0, 0.0, 1.0), 20.0)
+    let miss = lc.rewind_ray_hit(119.0 * dt, math.Vec3.new(3.0, 1.0, 0.0), math.Vec3.new(0.0, 0.0, 1.0), 20.0)
+    hit.hit && hit.entity_id == 77u32 && !miss.hit
+}
+
+priv fn verify_codev_qa() -> bool {
+    let doc_a = blood_codev.CoDevDoc.new(1u32)
+    let doc_b = blood_codev.CoDevDoc.new(2u32)
+    let op_a1 = doc_a.local_set(1u32, .PosX, 3.5)
+    let op_a2 = doc_a.local_set(1u32, .PosY, 1.2)
+    let op_b1 = doc_b.local_set(1u32, .PosX, 9.0)
+    let _r1 = doc_a.apply_op(op_b1)
+    let _r2 = doc_b.apply_op(op_a2)
+    let _r3 = doc_b.apply_op(op_a1)
+    let _dup = doc_b.apply_op(op_a1)
+    if doc_a.digest() != doc_b.digest() {
+        return false
+    }
+
+    let tbl = blood_codev.SoftLockTable.new()
+    if !tbl.acquire(5u32, 1u32, 10u64, 100u64)
+        || tbl.acquire(5u32, 2u32, 15u64, 100u64)
+        || !tbl.release(5u32, 1u32)
+        || !tbl.acquire(5u32, 2u32, 20u64, 100u64)
+    {
+        return false
+    }
+
+    let pie = blood_codev.MultiClientPie.new(3u32)
+    for _ in 0u32..10u32 {
+        pie.step(blood_scene.DEFAULT_FIXED_DT)
+    }
+    pie.client_count == 3u32 && pie.all_converged()
+}
+
+priv fn run_net_qa() -> u8 needs { std.sys.Stdio } {
+    if !verify_net_crypto_qa() {
+        std.sys.Stdio.eprintln("blood-editor: net QA crypto/auth/replay check failed")
+        return 1u8
+    }
+    let rtt_ms = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        provide { std.sim.NetEnv } {
+            try {
+                run_net_qa_sim()?
+            } catch {
+                std.sys.IoError { kind, path, .. } => {
+                    std.sys.Stdio.eprintln("blood-editor: net QA sim I/O error ($kind on $path)")
+                    return 1u8
+                },
+            }
+        }
+    }
+    if rtt_ms < 0i32 {
+        std.sys.Stdio.eprintln("blood-editor: net QA STUN/BNET/relay simulation failed")
+        return 1u8
+    }
+    if !verify_net_sim_qa() {
+        std.sys.Stdio.eprintln("blood-editor: net QA replication/prediction/lag-comp check failed")
+        return 1u8
+    }
+    if !verify_codev_qa() {
+        std.sys.Stdio.eprintln("blood-editor: net QA Co-Dev CRDT/soft-lock/Multi-PIE check failed")
+        return 1u8
+    }
+    write_stdout_line("NET_QA_OK sha256=ok hmac=ok chacha20=ok stun=ok relay=ok rtt_ms=$rtt_ms lag_hit=1 codev_converged=1 multi_pie=3")
+    0u8
+}
+
 priv fn cli_error(move msg: str) -> CliConfig {
     CliConfig {
         screenshot_path: .None,
@@ -1798,9 +2284,12 @@ priv fn cli_error(move msg: str) -> CliConfig {
         hud_overlay: false,
         profiler_overlay: false,
         export_overlay: false,
+        net_overlay: false,
+        quick_guide: false,
         show_navmesh: false,
         show_game_ui: false,
         world_qa: false,
+        net_qa: false,
         pak_export_qa_dir: .None,
         physics_steps: 0i32,
         audio_qa: false,
@@ -1824,9 +2313,12 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
         hud_overlay: false,
         profiler_overlay: false,
         export_overlay: false,
+        net_overlay: false,
+        quick_guide: false,
         show_navmesh: false,
         show_game_ui: false,
         world_qa: false,
+        net_qa: false,
         pak_export_qa_dir: .None,
         physics_steps: 0i32,
         audio_qa: false,
@@ -1892,12 +2384,18 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
             cfg.profiler_overlay = true
         } else if arg == "--export-overlay" {
             cfg.export_overlay = true
+        } else if arg == "--net-overlay" {
+            cfg.net_overlay = true
+        } else if arg == "--quick-guide" {
+            cfg.quick_guide = true
         } else if arg == "--navmesh" {
             cfg.show_navmesh = true
         } else if arg == "--game-ui" {
             cfg.show_game_ui = true
         } else if arg == "--world-qa" {
             cfg.world_qa = true
+        } else if arg == "--net-qa" {
+            cfg.net_qa = true
         } else if arg == "--pak-export-qa" {
             i = i + 1u64
             if i >= args.len() {
@@ -1984,7 +2482,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2u8
     }
     if cfg.show_help {
-        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
+        std.sys.Stdio.eprintln("usage: blood-editor [--headless-screenshot <out.png>] [--frames <N>] [--mode 3d|2d|world] [--render-path forward|deferred] [--shading lit|normals|wireframe|clusters] [--hud-overlay] [--profiler-overlay] [--export-overlay] [--net-overlay] [--quick-guide] [--navmesh] [--game-ui] [--physics-steps <N>] [--audio-qa] [--world-qa] [--net-qa] [--pak-export-qa <out_dir>] [--plugin-test <so> <abi.json>] [--pick-test] [--smoke-test]")
         return 0u8
     }
     if cfg.smoke_test {
@@ -1997,6 +2495,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     }
     if cfg.world_qa {
         return run_world_qa()
+    }
+    if cfg.net_qa {
+        return run_net_qa()
     }
     if cfg.pak_export_qa_dir is .Some(out_dir) {
         return run_pak_export_qa(out_dir)

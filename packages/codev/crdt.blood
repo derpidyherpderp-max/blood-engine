@@ -1,0 +1,295 @@
+/// Zero-capability Lamport LWW-Register CRDT for live concurrent scene co-development.
+namespace blood_codev
+
+priv const FNV_OFFSET_BASIS_64: u64 = 0xCBF2_9CE4_8422_2325u64
+priv const FNV_PRIME_64: u64 = 0x0000_0100_0000_01B3u64
+priv const CANON_NAN_BITS: u32 = 0x7FC0_0000u32
+priv const FIELD_COUNT: u64 = 9u64
+
+/// Monotonic Lamport logical clock for causal ordering across collaborating peers.
+@derive(Copy, Eq, Hash)
+pub struct LamportClock {
+    pub value: u64,
+}
+
+/// Constructs a zero-initialized `LamportClock`.
+pub fn LamportClock.new() -> LamportClock {
+    LamportClock { value: 0u64 }
+}
+
+/// Advances the clock for a local event and returns the new timestamp.
+pub fn LamportClock.tick(mut clk: LamportClock) -> u64 {
+    clk.value = clk.value + 1u64
+    clk.value
+}
+
+/// Merges an observed remote timestamp and advances past both local and remote values.
+pub fn LamportClock.observe(mut clk: LamportClock, remote: u64) -> u64 {
+    let base = if remote > clk.value { remote } else { clk.value }
+    clk.value = base + 1u64
+    clk.value
+}
+
+/// Total-order Last-Write-Wins stamp (`lamport` primary, `peer_id` tie-breaker).
+@derive(Copy, Eq, Hash)
+pub struct LwwStamp {
+    pub lamport: u64,
+    pub peer_id: u32,
+}
+
+/// Returns the identity zero stamp used by unwritten fields.
+pub fn LwwStamp.zero() -> LwwStamp {
+    LwwStamp { lamport: 0u64, peer_id: 0u32 }
+}
+
+/// Strict total order comparison on LWW stamps (`a > b`).
+pub fn stamp_gt(a: LwwStamp, b: LwwStamp) -> bool {
+    a.lamport > b.lamport || (a.lamport == b.lamport && a.peer_id > b.peer_id)
+}
+
+/// Replicated scalar entity property addressable by `CoDevOp`.
+@derive(Copy, Eq, Hash)
+pub enum CoDevField {
+    PosX,
+    PosY,
+    PosZ,
+    Yaw,
+    Scale,
+    ColorR,
+    ColorG,
+    ColorB,
+    Visible,
+}
+
+/// Maps each `CoDevField` variant to its fixed slot index (`0..=8`).
+pub fn CoDevField.index(f: CoDevField) -> u64 {
+    match f {
+        .PosX => 0u64,
+        .PosY => 1u64,
+        .PosZ => 2u64,
+        .Yaw => 3u64,
+        .Scale => 4u64,
+        .ColorR => 5u64,
+        .ColorG => 6u64,
+        .ColorB => 7u64,
+        .Visible => 8u64,
+    }
+}
+
+/// Idempotent replicated field mutation carrying its total-order LWW stamp.
+@derive(Copy)
+pub struct CoDevOp {
+    pub op_id: u64,
+    pub entity_id: u32,
+    pub field: CoDevField,
+    pub value: f32,
+    pub stamp: LwwStamp,
+}
+
+/// Per-entity state holding all 9 replicated field values and their winning stamps.
+@derive(Copy)
+pub struct CoDevEntityState {
+    pub entity_id: u32,
+    pub values: [f32; 9],
+    pub stamps: [LwwStamp; 9],
+}
+
+/// Constructs a zero-stamped entity state record for `entity_id`.
+pub fn CoDevEntityState.new(entity_id: u32) -> CoDevEntityState {
+    CoDevEntityState {
+        entity_id,
+        values: [0.0f32; 9],
+        stamps: [LwwStamp.zero(); 9],
+    }
+}
+
+/// Returns `true` when at least one field on `ent` carries a non-zero stamp.
+pub fn CoDevEntityState.has_any_write(ent: CoDevEntityState) -> bool {
+    let zero = LwwStamp.zero()
+    for i in 0u64..FIELD_COUNT {
+        if ent.stamps[i] != zero {
+            return true
+        }
+    }
+    false
+}
+
+/// Replicated collaborative scene document storing entity states sorted by `entity_id`.
+pub struct CoDevDoc {
+    pub local_peer_id: u32,
+    pub clock: LamportClock,
+    pub entities: Vec<CoDevEntityState>,
+    pub applied_ops: u64,
+    pub next_op_id: u64,
+}
+
+/// Constructs an empty document owned by `local_peer_id`.
+pub fn CoDevDoc.new(local_peer_id: u32) -> CoDevDoc {
+    CoDevDoc {
+        local_peer_id,
+        clock: LamportClock.new(),
+        entities: Vec.new(),
+        applied_ops: 0u64,
+        next_op_id: 1u64,
+    }
+}
+
+/// Constructs an empty document with pre-reserved entity capacity for zero-allocation warm updates.
+pub fn CoDevDoc.with_capacity(local_peer_id: u32, entity_cap: u64) -> CoDevDoc {
+    CoDevDoc {
+        local_peer_id,
+        clock: LamportClock.new(),
+        entities: Vec.with_capacity(entity_cap),
+        applied_ops: 0u64,
+        next_op_id: 1u64,
+    }
+}
+
+priv fn find_entity_slot(entities: [CoDevEntityState], entity_id: u32) -> (bool, u64) {
+    let lo = 0u64
+    let hi = entities.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mid_id = entities[mid].entity_id
+        if mid_id < entity_id {
+            lo = mid + 1u64
+        } else if mid_id > entity_id {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+priv fn ensure_entity_slot(mut doc: CoDevDoc, entity_id: u32) -> u64 {
+    let (found, idx) = find_entity_slot(doc.entities.view_of(), entity_id)
+    if found {
+        return idx
+    }
+    let old_len = doc.entities.len()
+    doc.entities.push(CoDevEntityState.new(entity_id))
+    let cur = old_len
+    while cur > idx {
+        doc.entities[cur] = doc.entities[cur - 1u64]
+        cur = cur - 1u64
+    }
+    doc.entities[idx] = CoDevEntityState.new(entity_id)
+    idx
+}
+
+priv fn apply_op_state(mut doc: CoDevDoc, op: CoDevOp) -> bool {
+    let slot = op.field.index()
+    let (found, idx) = find_entity_slot(doc.entities.view_of(), op.entity_id)
+    if !found {
+        if !stamp_gt(op.stamp, LwwStamp.zero()) {
+            return false
+        }
+        let inserted = ensure_entity_slot(mut doc, op.entity_id)
+        doc.entities[inserted].values[slot] = op.value
+        doc.entities[inserted].stamps[slot] = op.stamp
+        doc.applied_ops = doc.applied_ops + 1u64
+        return true
+    }
+    let cur_stamp = doc.entities[idx].stamps[slot]
+    if !stamp_gt(op.stamp, cur_stamp) {
+        return false
+    }
+    doc.entities[idx].values[slot] = op.value
+    doc.entities[idx].stamps[slot] = op.stamp
+    doc.applied_ops = doc.applied_ops + 1u64
+    true
+}
+
+/// Applies a local field mutation, ticks the Lamport clock, and returns the op to broadcast.
+pub fn CoDevDoc.local_set(mut doc: CoDevDoc, entity_id: u32, field: CoDevField, value: f32) -> CoDevOp {
+    let lamport = doc.clock.tick()
+    let seq = doc.next_op_id
+    doc.next_op_id = seq + 1u64
+    let op_id = (doc.local_peer_id.to_u64() << 32u64) | (seq & 0xFFFF_FFFFu64)
+    let op = CoDevOp {
+        op_id,
+        entity_id,
+        field,
+        value,
+        stamp: LwwStamp {
+            lamport,
+            peer_id: doc.local_peer_id,
+        },
+    }
+    let _changed = apply_op_state(mut doc, op)
+    op
+}
+
+/// Observes the op's Lamport timestamp and applies it iff `stamp_gt(op.stamp, cur_stamp)`.
+/// Duplicate and stale ops are strictly idempotent and return `false`.
+pub fn CoDevDoc.apply_op(mut doc: CoDevDoc, op: CoDevOp) -> bool {
+    let _clk = doc.clock.observe(op.stamp.lamport)
+    apply_op_state(mut doc, op)
+}
+
+/// Returns the current value for `(entity_id, field)`, or `0.0` when unset.
+pub fn CoDevDoc.get_field(doc: CoDevDoc, entity_id: u32, field: CoDevField) -> f32 {
+    let (found, idx) = find_entity_slot(doc.entities.view_of(), entity_id)
+    if !found {
+        return 0.0f32
+    }
+    doc.entities[idx].values[field.index()]
+}
+
+/// Returns the winning `LwwStamp` for `(entity_id, field)`, or `LwwStamp.zero()` when unset.
+pub fn CoDevDoc.get_stamp(doc: CoDevDoc, entity_id: u32, field: CoDevField) -> LwwStamp {
+    let (found, idx) = find_entity_slot(doc.entities.view_of(), entity_id)
+    if !found {
+        return LwwStamp.zero()
+    }
+    doc.entities[idx].stamps[field.index()]
+}
+
+priv fn fnv_mix_byte(h: u64, b: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ (b & 0xFFu64), FNV_PRIME_64)
+}
+
+priv fn fnv_mix_u32(h: u64, v: u32) -> u64 {
+    let x = v.to_u64()
+    let out = fnv_mix_byte(h, x)
+    out = fnv_mix_byte(out, x >> 8u64)
+    out = fnv_mix_byte(out, x >> 16u64)
+    fnv_mix_byte(out, x >> 24u64)
+}
+
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let out = fnv_mix_u32(h, (v & 0xFFFF_FFFFu64).to_u32())
+    fnv_mix_u32(out, (v >> 32u64).to_u32())
+}
+
+priv fn canonical_f32_bits(v: f32) -> u32 {
+    if !std.f32.is_finite(v) && v != v {
+        return CANON_NAN_BITS
+    }
+    let bits = std.f32.to_bits(v)
+    if bits == 0x8000_0000u32 {
+        0u32
+    } else {
+        bits
+    }
+}
+
+/// Computes a deterministic, delivery-order-independent FNV-1a 64-bit digest of all written entity state.
+/// Two converged `CoDevDoc` replicas always return the identical digest.
+pub fn CoDevDoc.digest(doc: CoDevDoc) -> u64 {
+    let h = FNV_OFFSET_BASIS_64
+    for i in 0u64..doc.entities.len() {
+        let ent = doc.entities[i]
+        if !ent.has_any_write() {
+            continue
+        }
+        h = fnv_mix_u32(h, ent.entity_id)
+        for f in 0u64..FIELD_COUNT {
+            h = fnv_mix_u32(h, canonical_f32_bits(ent.values[f]))
+            h = fnv_mix_u64(h, ent.stamps[f].lamport)
+            h = fnv_mix_u32(h, ent.stamps[f].peer_id)
+        }
+    }
+    h
+}

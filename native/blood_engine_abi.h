@@ -772,6 +772,110 @@ _Static_assert(offsetof(ExportPakState, mac_ir_ready) == 46, "ExportPakState.mac
 _Static_assert(offsetof(ExportPakState, linux_ready) == 47, "ExportPakState.linux_ready: offset");
 _Static_assert(offsetof(ExportPakState, last_bundle_name) == 48, "ExportPakState.last_bundle_name: offset");
 
+typedef struct CollaboratorBadge {
+    uint32_t peer_id;
+    uint32_t locked_entity_id;
+    float color_r;
+    float color_g;
+    float color_b;
+    uint8_t active;
+    uint8_t role;
+    uint8_t pad0;
+    uint8_t pad1;
+    uint8_t name[24];
+} CollaboratorBadge;
+_Static_assert(sizeof(CollaboratorBadge) == 48, "CollaboratorBadge: size");
+_Static_assert(_Alignof(CollaboratorBadge) == 4, "CollaboratorBadge: align");
+_Static_assert(offsetof(CollaboratorBadge, peer_id) == 0, "CollaboratorBadge.peer_id: offset");
+_Static_assert(offsetof(CollaboratorBadge, locked_entity_id) == 4, "CollaboratorBadge.locked_entity_id: offset");
+_Static_assert(offsetof(CollaboratorBadge, color_r) == 8, "CollaboratorBadge.color_r: offset");
+_Static_assert(offsetof(CollaboratorBadge, color_g) == 12, "CollaboratorBadge.color_g: offset");
+_Static_assert(offsetof(CollaboratorBadge, color_b) == 16, "CollaboratorBadge.color_b: offset");
+_Static_assert(offsetof(CollaboratorBadge, active) == 20, "CollaboratorBadge.active: offset");
+_Static_assert(offsetof(CollaboratorBadge, role) == 21, "CollaboratorBadge.role: offset");
+_Static_assert(offsetof(CollaboratorBadge, pad0) == 22, "CollaboratorBadge.pad0: offset");
+_Static_assert(offsetof(CollaboratorBadge, pad1) == 23, "CollaboratorBadge.pad1: offset");
+_Static_assert(offsetof(CollaboratorBadge, name) == 24, "CollaboratorBadge.name: offset");
+
+typedef struct NetCoDevState {
+    uint64_t bnet_packets_sent;
+    uint64_t bnet_packets_recv;
+    uint64_t lamport_clock;
+    float rtt_ms;
+    float rto_ms;
+    float packet_loss_pct;
+    float lag_comp_rewind_ms;
+    uint32_t peer_count;
+    uint32_t delta_bytes_last;
+    uint32_t prediction_mispredicts;
+    uint32_t lag_comp_frames;
+    uint32_t stun_mapped_port;
+    uint32_t active_soft_locks;
+    uint32_t pin_count;
+    uint32_t chat_count;
+    uint32_t multi_pie_clients;
+    uint8_t relay_active;
+    uint8_t wan_crypto_ok;
+    uint8_t replay_window_ok;
+    uint8_t codev_proved;
+    uint8_t show_frustums;
+    uint8_t show_pins;
+    uint8_t show_quick_guide;
+    uint8_t multi_pie_active;
+    uint8_t act_simulate_wan;
+    uint8_t act_spawn_pin;
+    uint8_t act_toggle_multi_pie;
+    uint8_t act_send_chat;
+    uint8_t last_chat_msg[48];
+    uint8_t nat_mode;
+    uint8_t pad0;
+    uint8_t pad1;
+    uint8_t pad2;
+    uint8_t pad3;
+    uint8_t pad4;
+    uint8_t pad5;
+    uint8_t pad6;
+} NetCoDevState;
+_Static_assert(sizeof(NetCoDevState) == 144, "NetCoDevState: size");
+_Static_assert(_Alignof(NetCoDevState) == 8, "NetCoDevState: align");
+_Static_assert(offsetof(NetCoDevState, bnet_packets_sent) == 0, "NetCoDevState.bnet_packets_sent: offset");
+_Static_assert(offsetof(NetCoDevState, bnet_packets_recv) == 8, "NetCoDevState.bnet_packets_recv: offset");
+_Static_assert(offsetof(NetCoDevState, lamport_clock) == 16, "NetCoDevState.lamport_clock: offset");
+_Static_assert(offsetof(NetCoDevState, rtt_ms) == 24, "NetCoDevState.rtt_ms: offset");
+_Static_assert(offsetof(NetCoDevState, rto_ms) == 28, "NetCoDevState.rto_ms: offset");
+_Static_assert(offsetof(NetCoDevState, packet_loss_pct) == 32, "NetCoDevState.packet_loss_pct: offset");
+_Static_assert(offsetof(NetCoDevState, lag_comp_rewind_ms) == 36, "NetCoDevState.lag_comp_rewind_ms: offset");
+_Static_assert(offsetof(NetCoDevState, peer_count) == 40, "NetCoDevState.peer_count: offset");
+_Static_assert(offsetof(NetCoDevState, delta_bytes_last) == 44, "NetCoDevState.delta_bytes_last: offset");
+_Static_assert(offsetof(NetCoDevState, prediction_mispredicts) == 48, "NetCoDevState.prediction_mispredicts: offset");
+_Static_assert(offsetof(NetCoDevState, lag_comp_frames) == 52, "NetCoDevState.lag_comp_frames: offset");
+_Static_assert(offsetof(NetCoDevState, stun_mapped_port) == 56, "NetCoDevState.stun_mapped_port: offset");
+_Static_assert(offsetof(NetCoDevState, active_soft_locks) == 60, "NetCoDevState.active_soft_locks: offset");
+_Static_assert(offsetof(NetCoDevState, pin_count) == 64, "NetCoDevState.pin_count: offset");
+_Static_assert(offsetof(NetCoDevState, chat_count) == 68, "NetCoDevState.chat_count: offset");
+_Static_assert(offsetof(NetCoDevState, multi_pie_clients) == 72, "NetCoDevState.multi_pie_clients: offset");
+_Static_assert(offsetof(NetCoDevState, relay_active) == 76, "NetCoDevState.relay_active: offset");
+_Static_assert(offsetof(NetCoDevState, wan_crypto_ok) == 77, "NetCoDevState.wan_crypto_ok: offset");
+_Static_assert(offsetof(NetCoDevState, replay_window_ok) == 78, "NetCoDevState.replay_window_ok: offset");
+_Static_assert(offsetof(NetCoDevState, codev_proved) == 79, "NetCoDevState.codev_proved: offset");
+_Static_assert(offsetof(NetCoDevState, show_frustums) == 80, "NetCoDevState.show_frustums: offset");
+_Static_assert(offsetof(NetCoDevState, show_pins) == 81, "NetCoDevState.show_pins: offset");
+_Static_assert(offsetof(NetCoDevState, show_quick_guide) == 82, "NetCoDevState.show_quick_guide: offset");
+_Static_assert(offsetof(NetCoDevState, multi_pie_active) == 83, "NetCoDevState.multi_pie_active: offset");
+_Static_assert(offsetof(NetCoDevState, act_simulate_wan) == 84, "NetCoDevState.act_simulate_wan: offset");
+_Static_assert(offsetof(NetCoDevState, act_spawn_pin) == 85, "NetCoDevState.act_spawn_pin: offset");
+_Static_assert(offsetof(NetCoDevState, act_toggle_multi_pie) == 86, "NetCoDevState.act_toggle_multi_pie: offset");
+_Static_assert(offsetof(NetCoDevState, act_send_chat) == 87, "NetCoDevState.act_send_chat: offset");
+_Static_assert(offsetof(NetCoDevState, last_chat_msg) == 88, "NetCoDevState.last_chat_msg: offset");
+_Static_assert(offsetof(NetCoDevState, nat_mode) == 136, "NetCoDevState.nat_mode: offset");
+_Static_assert(offsetof(NetCoDevState, pad0) == 137, "NetCoDevState.pad0: offset");
+_Static_assert(offsetof(NetCoDevState, pad1) == 138, "NetCoDevState.pad1: offset");
+_Static_assert(offsetof(NetCoDevState, pad2) == 139, "NetCoDevState.pad2: offset");
+_Static_assert(offsetof(NetCoDevState, pad3) == 140, "NetCoDevState.pad3: offset");
+_Static_assert(offsetof(NetCoDevState, pad4) == 141, "NetCoDevState.pad4: offset");
+_Static_assert(offsetof(NetCoDevState, pad5) == 142, "NetCoDevState.pad5: offset");
+_Static_assert(offsetof(NetCoDevState, pad6) == 143, "NetCoDevState.pad6: offset");
+
 // Native backend entry points implemented by d3d12_backend.cpp and linux_backend.cpp.
 #ifdef __cplusplus
 extern "C" {
@@ -796,6 +900,7 @@ int32_t plugin_snapshot_load(int32_t handle, const uint8_t* in_buf, size_t in_le
 void plugin_unload(int32_t handle);
 void gfx_submit_world_overlays(const ParticleInstance* particles, size_t particle_count, const DebugLine3D* lines, size_t line_count, const UiQuad2D* ui_quads, size_t ui_quad_count, WorldStudioState* world_ui);
 void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count, ProfilerState* prof_ui, ExportPakState* export_ui);
+void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count, NetCoDevState* net_ui);
 
 #ifdef __cplusplus
 }

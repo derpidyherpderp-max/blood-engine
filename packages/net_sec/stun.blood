@@ -1,0 +1,166 @@
+/// Pure-Blood RFC 5389 STUN Binding Request/Response codec with IPv4 `XOR-MAPPED-ADDRESS` (`caps: []`, zero FFI).
+namespace blood_net_sec
+
+/// RFC 5389 fixed STUN magic cookie (`0x2112A442`).
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442u32
+
+/// RFC 5389 STUN Binding Request message type (`0x0001`).
+pub const STUN_BINDING_REQUEST: u16 = 0x0001u16
+
+/// RFC 5389 STUN Binding Success Response message type (`0x0101`).
+pub const STUN_BINDING_SUCCESS: u16 = 0x0101u16
+
+/// RFC 5389 `XOR-MAPPED-ADDRESS` attribute type (`0x0020`).
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020u16
+
+/// Fixed STUN message header length in bytes.
+priv const STUN_HEADER_BYTES: u64 = 20u64
+
+/// Fixed encoded length of a minimal IPv4 Binding Success Response.
+priv const STUN_RESPONSE_BYTES: u64 = 32u64
+
+/// RFC 5389 address family tag for IPv4.
+priv const STUN_FAMILY_IPV4: u8 = 0x01u8
+
+/// Public mapped IPv4 endpoint returned by a STUN Binding Success Response.
+@derive(Copy, Eq)
+pub struct StunMappedAddr {
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+/// Appends a big-endian `u16` to `out`.
+priv fn push_u16_be(mut out: Vec<u8>, val: u16) {
+    out.push(((val >> 8u16) & 0xFFu16).to_u8())
+    out.push((val & 0xFFu16).to_u8())
+}
+
+/// Appends a big-endian `u32` to `out`.
+priv fn push_u32_be(mut out: Vec<u8>, val: u32) {
+    out.push(((val >> 24u32) & 0xFFu32).to_u8())
+    out.push(((val >> 16u32) & 0xFFu32).to_u8())
+    out.push(((val >> 8u32) & 0xFFu32).to_u8())
+    out.push((val & 0xFFu32).to_u8())
+}
+
+/// Encodes an exact 20-byte RFC 5389 STUN Binding Request carrying `tx_id`.
+pub fn encode_stun_binding_request(tx_id: [u8; 12]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(STUN_HEADER_BYTES)
+    push_u16_be(mut out, STUN_BINDING_REQUEST)
+    push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, STUN_MAGIC_COOKIE)
+    for i in 0..12u64 {
+        out.push(tx_id[i])
+    }
+    out
+}
+
+/// Decodes an RFC 5389 STUN Binding Request, validating type, aligned length, and magic cookie.
+pub fn decode_stun_binding_request(pkt: [u8]) -> Option<[u8; 12]> {
+    if pkt.len() < STUN_HEADER_BYTES {
+        return .None
+    }
+    let msg_type = read_u16_be_slice(pkt, 0u64)
+    let msg_len = read_u16_be_slice(pkt, 2u64).to_u64()
+    let cookie = read_u32_be_slice(pkt, 4u64)
+    if msg_type != STUN_BINDING_REQUEST {
+        return .None
+    }
+    if (msg_len & 3u64) != 0u64 || STUN_HEADER_BYTES + msg_len != pkt.len() {
+        return .None
+    }
+    if cookie != STUN_MAGIC_COOKIE {
+        return .None
+    }
+    let tx_id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        tx_id[i] = pkt[8u64 + i]
+    }
+    .Some(tx_id)
+}
+
+/// Encodes an exact 32-byte RFC 5389 STUN Binding Success Response with an IPv4 `XOR-MAPPED-ADDRESS`.
+pub fn encode_stun_binding_response(tx_id: [u8; 12], mapped: StunMappedAddr) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(STUN_RESPONSE_BYTES)
+    push_u16_be(mut out, STUN_BINDING_SUCCESS)
+    push_u16_be(mut out, 12u16)
+    push_u32_be(mut out, STUN_MAGIC_COOKIE)
+    for i in 0..12u64 {
+        out.push(tx_id[i])
+    }
+    // Attribute header: XOR-MAPPED-ADDRESS (0x0020), value length 8 bytes.
+    push_u16_be(mut out, STUN_ATTR_XOR_MAPPED_ADDRESS)
+    push_u16_be(mut out, 8u16)
+    // Attribute value: reserved (0x00), IPv4 family (0x01), XOR'd port and IPv4 address.
+    out.push(0x00u8)
+    out.push(STUN_FAMILY_IPV4)
+    push_u16_be(mut out, mapped.port ^ 0x2112u16)
+    out.push(mapped.ip[0u64] ^ 0x21u8)
+    out.push(mapped.ip[1u64] ^ 0x12u8)
+    out.push(mapped.ip[2u64] ^ 0xA4u8)
+    out.push(mapped.ip[3u64] ^ 0x42u8)
+    out
+}
+
+/// Decodes an RFC 5389 STUN Binding Success Response and extracts its IPv4 `XOR-MAPPED-ADDRESS`.
+pub fn decode_stun_binding_response(
+    pkt: [u8],
+    expected_tx_id: [u8; 12],
+) -> Option<StunMappedAddr> {
+    if pkt.len() < STUN_HEADER_BYTES {
+        return .None
+    }
+    let msg_type = read_u16_be_slice(pkt, 0u64)
+    let msg_len = read_u16_be_slice(pkt, 2u64).to_u64()
+    let cookie = read_u32_be_slice(pkt, 4u64)
+    if msg_type != STUN_BINDING_SUCCESS {
+        return .None
+    }
+    if (msg_len & 3u64) != 0u64 || STUN_HEADER_BYTES + msg_len != pkt.len() {
+        return .None
+    }
+    if cookie != STUN_MAGIC_COOKIE {
+        return .None
+    }
+    for i in 0..12u64 {
+        if pkt[8u64 + i] != expected_tx_id[i] {
+            return .None
+        }
+    }
+
+    let end = STUN_HEADER_BYTES + msg_len
+    let off = STUN_HEADER_BYTES
+    while off + 4u64 <= end {
+        let attr_type = read_u16_be_slice(pkt, off)
+        let attr_len = read_u16_be_slice(pkt, off + 2u64).to_u64()
+        let val_off = off + 4u64
+        let rem = attr_len & 3u64
+        let padded_len = if rem == 0u64 {
+            attr_len
+        } else {
+            attr_len + (4u64 - rem)
+        }
+        if val_off + attr_len > end || val_off + padded_len > end {
+            return .None
+        }
+        if attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS {
+            if attr_len != 8u64 || pkt[val_off + 1u64] != STUN_FAMILY_IPV4 {
+                return .None
+            }
+            let xport = read_u16_be_slice(pkt, val_off + 2u64)
+            let ip: [u8; 4] = [
+                pkt[val_off + 4u64] ^ 0x21u8,
+                pkt[val_off + 5u64] ^ 0x12u8,
+                pkt[val_off + 6u64] ^ 0xA4u8,
+                pkt[val_off + 7u64] ^ 0x42u8,
+            ]
+            return .Some(StunMappedAddr {
+                ip,
+                port: xport ^ 0x2112u16,
+            })
+        }
+        off = val_off + padded_len
+    }
+
+    .None
+}

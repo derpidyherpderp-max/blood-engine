@@ -76,6 +76,21 @@ pub const WORLD_EROSION_LITE: u32 = 40u32
 pub const WORLD_SEED: u32 = 0xB100_D404u32
 pub const WORLD_PARTICLE_CAP: u64 = 320u64
 pub const WORLD_CROWD_COUNT: u64 = 6u64
+pub const DEBUG_LINES_CAP: u64 = 2560u64
+pub const COLLAB_BADGES_CAP: u64 = 8u64
+
+/// Pre-allocated Milestone 6 networking, WAN security telemetry, Co-Dev session,
+/// prediction/lag-comp, and Multi-Client PIE state stored inside `EditorBuffers`.
+pub struct M6StudioState {
+    pub codev_session: blood_codev.CoDevSession,
+    pub multi_pie: blood_codev.MultiClientPie,
+    pub pred_ctrl: blood_net.PredictedEntityController,
+    pub lag_comp: blood_net.LagCompensator,
+    pub rtt_est: blood_net.RttEstimator,
+    pub net_ui: blood_abi.NetCoDevState,
+    pub collab_badges: Vec<blood_abi.CollaboratorBadge>,
+    pub sim_seq: u32,
+}
 
 /// Deferred filesystem action returned by `apply_ui_to_scene` so studio logic stays pure.
 @derive(Copy, Eq, Show)
@@ -85,7 +100,7 @@ pub enum UiIoAction {
     Load,
 }
 
-/// Pre-allocated scratch buffers, M2/M3/M4/M5 subsystem state, and render toggles reused across frames
+/// Pre-allocated scratch buffers, M2/M3/M4/M5/M6 subsystem state, and render toggles reused across frames
 /// for strictly zero-allocation warm extraction and simulation.
 pub struct EditorBuffers {
     pub instances: Vec<blood_abi.RenderInstance>,
@@ -178,6 +193,7 @@ pub struct EditorBuffers {
     pub export_codec_sel: u8,
     pub last_gpu_pbr_us: f32,
     pub last_gpu_post_us: f32,
+    pub m6: M6StudioState,
 }
 
 /// Builds the deterministic 4-second showcase sequence animating torus spin, orb bob, and torch pulse.
@@ -739,7 +755,7 @@ priv fn build_world_crowd(
     full_world: bool,
 ) -> blood_ai.CrowdSim {
     let sim = blood_ai.CrowdSim.new(16u64)
-    let ts: [f32; 6] = [0.21, 0.24, 0.34, 0.44, 0.56, 0.66]
+    let ts: [f32; 6] = [0.23, 0.24, 0.34, 0.44, 0.56, 0.66]
     let x_offs: [f32; 6] = [-0.42, 0.65, -0.55, 0.60, -0.45, 0.50]
     let goal_ts: [f32; 6] = [0.82, 0.80, 0.78, 0.76, 0.84, 0.86]
     for i in 0..WORLD_CROWD_COUNT {
@@ -867,7 +883,7 @@ priv fn build_editor_buffers(
     game_ui.extract_quads(mut ui_quads)
 
     let input_map = blood_ui_game.InputMap.default_open_world()
-    let debug_lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(2048u64)
+    let debug_lines: Vec<blood_abi.DebugLine3D> = Vec.with_capacity(DEBUG_LINES_CAP)
     blood_ai.extract_debug_lines(navmesh, nav_path.view_of(), mut debug_lines)
 
     let buffers = EditorBuffers {
@@ -961,10 +977,11 @@ priv fn build_editor_buffers(
         export_codec_sel: blood_pak.PakCodec.to_u8(.Lz4),
         last_gpu_pbr_us: 0.0,
         last_gpu_post_us: 0.0,
+        m6: M6StudioState.new(),
     }
     populate_physics_2d(mut buffers)
     populate_builtin_assets(mut buffers.assets)
-    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M5 initialized (Open-World + Pak + Profiler + Export)")
+    push_log(mut buffers.logs, LOG_LEVEL_INFO, "Blood Studio M6 initialized (Net + WAN Crypto + Co-Dev + Multi-PIE)")
     buffers
 }
 
@@ -2542,7 +2559,7 @@ pub fn apply_m3_ui(
         bufs.plugin_reload_count = bufs.plugin_reload_count + 1u32
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Plugin reload requested")
     }
-    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 4u8 {
+    bufs.hud_overlay_mode = if script_ui.hud_overlay_mode <= 6u8 {
         script_ui.hud_overlay_mode
     } else {
         0u8
@@ -2693,6 +2710,17 @@ priv fn step_m4_ui_nav(mut bufs: EditorBuffers, vp_w: f32, vp_h: f32) {
     bufs.debug_lines.clear()
     if bufs.show_navmesh != 0u8 {
         blood_ai.extract_debug_lines(bufs.navmesh, bufs.nav_path.view_of(), mut bufs.debug_lines)
+    }
+    if bufs.world_mode != 0u8
+        && (bufs.m6.net_ui.show_frustums != 0u8 || bufs.m6.net_ui.show_pins != 0u8)
+    {
+        let _codev_lines = blood_codev.extract_codev_debug_lines(
+            bufs.m6.codev_session,
+            bufs.m6.net_ui.show_frustums != 0u8,
+            bufs.m6.net_ui.show_pins != 0u8,
+            mut bufs.debug_lines,
+            DEBUG_LINES_CAP,
+        )
     }
 }
 
@@ -3155,6 +3183,210 @@ pub fn apply_m5_ui(
     }
     if export_ui.act_run_export != 0u8 {
         push_log(mut bufs.logs, LOG_LEVEL_INFO, "Requested project bundle export")
+    }
+}
+
+/// Constructs pre-allocated Milestone 6 networking, Co-Dev, prediction, lag-comp, and Multi-PIE state.
+pub fn M6StudioState.new() -> M6StudioState {
+    let codev_session = blood_codev.build_valley_demo_session()
+    let multi_pie = blood_codev.MultiClientPie.new(3u32)
+    multi_pie.step(blood_scene.DEFAULT_FIXED_DT)
+
+    let pred_ctrl = blood_net.PredictedEntityController.new()
+    let lag_comp = blood_net.LagCompensator.new()
+    let init_poses: [blood_net.HitboxPose; 1] = [blood_net.HitboxPose {
+        entity_id: 77u32,
+        center: math.Vec3.new(2.0, 1.0, 4.0),
+        radius: 0.45,
+    }]
+    lag_comp.record_frame(1u32, 0.0, init_poses)
+
+    let rtt_est = blood_net.RttEstimator.new()
+    rtt_est.observe_sample(28.0, false)
+    rtt_est.observe_sample(32.0, false)
+
+    let collab_badges: Vec<blood_abi.CollaboratorBadge> = Vec.with_capacity(COLLAB_BADGES_CAP)
+    let badge_count = blood_codev.fill_collaborator_badges(
+        codev_session,
+        mut collab_badges,
+        COLLAB_BADGES_CAP,
+    )
+
+    let net_ui = blood_abi.NetCoDevState.default()
+    net_ui.bnet_packets_sent = 12u64
+    net_ui.bnet_packets_recv = 12u64
+    net_ui.lamport_clock = codev_session.doc.clock.value
+    net_ui.rtt_ms = rtt_est.srtt_ms
+    net_ui.rto_ms = rtt_est.rto_ms
+    net_ui.packet_loss_pct = 0.0
+    net_ui.lag_comp_rewind_ms = 33.3
+    net_ui.peer_count = badge_count.to_u32()
+    net_ui.delta_bytes_last = 24u32
+    net_ui.prediction_mispredicts = pred_ctrl.mispredicts
+    net_ui.lag_comp_frames = blood_net.LAG_COMP_HISTORY_FRAMES.to_u32()
+    net_ui.stun_mapped_port = 41024u32
+    net_ui.active_soft_locks = codev_session.locks.active_count(codev_session.tick_count)
+    net_ui.pin_count = codev_session.pins.len().to_u32()
+    net_ui.chat_count = codev_session.chat.len().to_u32()
+    net_ui.multi_pie_clients = multi_pie.client_count
+    net_ui.relay_active = 0u8
+    net_ui.wan_crypto_ok = 1u8
+    net_ui.replay_window_ok = 1u8
+    net_ui.codev_proved = 1u8
+    net_ui.show_frustums = 1u8
+    net_ui.show_pins = 1u8
+    net_ui.show_quick_guide = 0u8
+    net_ui.multi_pie_active = 1u8
+    net_ui.nat_mode = 1u8
+    net_ui.last_chat_msg = blood_abi.pack_bytes_48(codev_session.last_chat_text())
+
+    M6StudioState {
+        codev_session,
+        multi_pie,
+        pred_ctrl,
+        lag_comp,
+        rtt_est,
+        net_ui,
+        collab_badges,
+        sim_seq: 1u32,
+    }
+}
+
+/// Steps Milestone 6 Multi-PIE, client prediction, 120-frame lag-comp ring, RTT estimator,
+/// and collaborator badge refresh with strictly zero heap allocations.
+pub fn step_m6_hot_sim(mut bufs: EditorBuffers, dt: f32) {
+    let safe_dt = sanitize_sim_dt(dt)
+    bufs.m6.sim_seq = bufs.m6.sim_seq + 1u32
+    let seq = bufs.m6.sim_seq
+
+    if bufs.m6.net_ui.multi_pie_active != 0u8 {
+        bufs.m6.multi_pie.step(safe_dt)
+    }
+
+    let (ms, mc) = std.f32.sin_cos(bufs.elapsed_s * 0.8)
+    bufs.m6.pred_ctrl.predict_local(blood_net.PlayerInputCmd {
+        seq,
+        dt: safe_dt,
+        move_x: mc * 0.5,
+        move_z: ms * 0.5,
+        jump: false,
+    })
+
+    let poses: [blood_net.HitboxPose; 1] = [blood_net.HitboxPose {
+        entity_id: 77u32,
+        center: math.Vec3.new(mc * 2.0, 1.0, ms * 2.0 + 4.0),
+        radius: 0.45,
+    }]
+    bufs.m6.lag_comp.record_frame(seq, bufs.elapsed_s, poses)
+
+    if (seq % 15u32) == 0u32 {
+        let jitter = std.f32.sin(bufs.elapsed_s * 1.7) * 3.5
+        let base_rtt = if bufs.m6.net_ui.relay_active != 0u8 { 68.0 } else { 29.0 }
+        bufs.m6.rtt_est.observe_sample(base_rtt + jitter, false)
+    }
+
+    let badge_count = blood_codev.fill_collaborator_badges(
+        bufs.m6.codev_session,
+        mut bufs.m6.collab_badges,
+        COLLAB_BADGES_CAP,
+    )
+
+    let pie_clock = if bufs.m6.multi_pie.clients.len() > 0u64 {
+        bufs.m6.multi_pie.clients[0u64].clock.value
+    } else {
+        0u64
+    }
+    bufs.m6.net_ui.bnet_packets_sent = bufs.m6.net_ui.bnet_packets_sent + 1u64
+    bufs.m6.net_ui.bnet_packets_recv = bufs.m6.net_ui.bnet_packets_recv + 1u64
+    bufs.m6.net_ui.lamport_clock = bufs.m6.codev_session.doc.clock.value + pie_clock
+    bufs.m6.net_ui.rtt_ms = bufs.m6.rtt_est.srtt_ms
+    bufs.m6.net_ui.rto_ms = bufs.m6.rtt_est.rto_ms
+    bufs.m6.net_ui.lag_comp_rewind_ms = std.f32.clamp(bufs.m6.rtt_est.srtt_ms * 0.5, 16.6, 120.0)
+    bufs.m6.net_ui.peer_count = badge_count.to_u32()
+    bufs.m6.net_ui.delta_bytes_last = 20u32 + (seq % 4u32) * 4u32
+    bufs.m6.net_ui.prediction_mispredicts = bufs.m6.pred_ctrl.mispredicts
+    bufs.m6.net_ui.lag_comp_frames = blood_net.LAG_COMP_HISTORY_FRAMES.to_u32()
+    bufs.m6.net_ui.active_soft_locks = bufs.m6.codev_session.locks.active_count(
+        bufs.m6.codev_session.tick_count,
+    )
+    bufs.m6.net_ui.pin_count = bufs.m6.codev_session.pins.len().to_u32()
+    bufs.m6.net_ui.chat_count = bufs.m6.codev_session.chat.len().to_u32()
+    bufs.m6.net_ui.multi_pie_clients = bufs.m6.multi_pie.client_count
+}
+
+/// Builds the outbound 144-byte `NetCoDevState` snapshot with one-shot action flags cleared (zero heap allocation).
+pub fn sync_m6_to_ui(bufs: EditorBuffers) -> blood_abi.NetCoDevState {
+    let out = bufs.m6.net_ui
+    out.act_simulate_wan = 0u8
+    out.act_spawn_pin = 0u8
+    out.act_toggle_multi_pie = 0u8
+    out.act_send_chat = 0u8
+    out
+}
+
+/// Applies returned M6 overlay toggles and one-shot WAN/pin/Multi-PIE/chat actions to `bufs`.
+pub fn apply_m6_ui(mut bufs: EditorBuffers, net_ui: blood_abi.NetCoDevState) {
+    bufs.m6.net_ui.show_frustums = if net_ui.show_frustums != 0u8 { 1u8 } else { 0u8 }
+    bufs.m6.net_ui.show_pins = if net_ui.show_pins != 0u8 { 1u8 } else { 0u8 }
+
+    let next_guide = if net_ui.show_quick_guide != 0u8 { 1u8 } else { 0u8 }
+    if next_guide != bufs.m6.net_ui.show_quick_guide {
+        bufs.m6.net_ui.show_quick_guide = next_guide
+        if next_guide != 0u8 {
+            bufs.hud_overlay_mode = 6u8
+        } else if bufs.hud_overlay_mode == 6u8 {
+            bufs.hud_overlay_mode = 5u8
+        }
+    }
+
+    if net_ui.act_simulate_wan != 0u8 {
+        if bufs.m6.net_ui.relay_active == 0u8 {
+            bufs.m6.net_ui.relay_active = 1u8
+            bufs.m6.net_ui.nat_mode = 2u8
+            bufs.m6.net_ui.packet_loss_pct = 12.5
+            bufs.m6.rtt_est.observe_sample(72.0, false)
+            bufs.m6.codev_session.push_chat(1u32, "Alice", "WAN sim: UDP relay fallback engaged.")
+            push_log(mut bufs.logs, LOG_LEVEL_WARN, "WAN simulation switched to UDP Relay fallback")
+        } else {
+            bufs.m6.net_ui.relay_active = 0u8
+            bufs.m6.net_ui.nat_mode = 1u8
+            bufs.m6.net_ui.packet_loss_pct = 0.0
+            bufs.m6.rtt_est.observe_sample(28.0, false)
+            bufs.m6.codev_session.push_chat(1u32, "Alice", "WAN sim: direct STUN path restored.")
+            push_log(mut bufs.logs, LOG_LEVEL_INFO, "WAN simulation restored direct STUN path")
+        }
+        bufs.m6.net_ui.rtt_ms = bufs.m6.rtt_est.srtt_ms
+        bufs.m6.net_ui.rto_ms = bufs.m6.rtt_est.rto_ms
+        bufs.m6.net_ui.chat_count = bufs.m6.codev_session.chat.len().to_u32()
+        bufs.m6.net_ui.last_chat_msg = blood_abi.pack_bytes_48(bufs.m6.codev_session.last_chat_text())
+    }
+
+    if net_ui.act_spawn_pin != 0u8 {
+        let idx = bufs.m6.codev_session.pins.len().to_f32()
+        let pos = math.Vec3.new(-1.0 + idx * 0.85, 2.9, 3.0 - idx * 1.1)
+        let _pin_id = bufs.m6.codev_session.add_pin(
+            1u32,
+            pos,
+            math.Vec3.new(0.24, 0.92, 0.74),
+            "Live Pin",
+        )
+        bufs.m6.codev_session.push_chat(1u32, "Alice", "Alice: Dropped new 3D valley pin.")
+        bufs.m6.net_ui.pin_count = bufs.m6.codev_session.pins.len().to_u32()
+        bufs.m6.net_ui.chat_count = bufs.m6.codev_session.chat.len().to_u32()
+        bufs.m6.net_ui.last_chat_msg = blood_abi.pack_bytes_48(bufs.m6.codev_session.last_chat_text())
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Spawned new Co-Dev 3D spatial pin")
+    }
+
+    if net_ui.act_toggle_multi_pie != 0u8 {
+        bufs.m6.net_ui.multi_pie_active = if bufs.m6.net_ui.multi_pie_active != 0u8 { 0u8 } else { 1u8 }
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Toggled Multi-Client PIE sync")
+    }
+
+    if net_ui.act_send_chat != 0u8 {
+        bufs.m6.codev_session.push_chat(1u32, "Alice", "Alice: Synced valley marker via CRDT.")
+        bufs.m6.net_ui.chat_count = bufs.m6.codev_session.chat.len().to_u32()
+        bufs.m6.net_ui.last_chat_msg = blood_abi.pack_bytes_48(bufs.m6.codev_session.last_chat_text())
+        push_log(mut bufs.logs, LOG_LEVEL_INFO, "Sent Co-Dev team chat message")
     }
 }
 

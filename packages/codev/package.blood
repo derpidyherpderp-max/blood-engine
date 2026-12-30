@@ -1,0 +1,15 @@
+/// Pure-Blood live concurrent Co-Dev CRDT (Lamport LWW ops, soft locks, collaborator frustums/pins, team chat, Multi-Client PIE) formally model-checked via pkg/verify (Milestone 6).
+Package {
+    name: "blood_codev"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "blood_abi" }
+        Dep { name: "blood_ecs" }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

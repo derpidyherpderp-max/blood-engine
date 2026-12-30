@@ -1,0 +1,551 @@
+/// Live Co-Dev session state, collaborator frustums, 3D spatial pins, team chat,
+/// zero-allocation ABI overlay extractors, and Multi-Client PIE orchestrator.
+namespace blood_codev
+
+priv const DEFAULT_ASPECT: f32 = 16.0 / 9.0
+priv const DEG_TO_RAD: f32 = std.f32.PI / 180.0
+priv const FRUSTUM_LINE_FLAGS: u32 = 2u32
+priv const PIN_LINE_FLAGS: u32 = 3u32
+priv const DEFAULT_LOCK_TTL_TICKS: u64 = 600u64
+priv const DEFAULT_PIE_DT: f32 = 1.0 / 60.0
+
+/// Remote studio collaborator presence record and viewport frustum definition.
+pub struct CollaboratorPeer {
+    pub peer_id: u32,
+    pub name: str,
+    pub role: u8,
+    pub color: math.Vec3,
+    pub cam_pos: math.Vec3,
+    pub cam_target: math.Vec3,
+    pub fov_deg: f32,
+    pub near_d: f32,
+    pub far_d: f32,
+    pub locked_entity_id: u32,
+}
+
+/// 3D spatial annotation beacon placed by a collaborator inside the scene.
+pub struct CoDevPin {
+    pub pin_id: u32,
+    pub author_peer_id: u32,
+    pub pos: math.Vec3,
+    pub color: math.Vec3,
+    pub label: str,
+}
+
+/// Ordered team chat message recorded inside a `CoDevSession`.
+pub struct CoDevChatMsg {
+    pub seq: u64,
+    pub peer_id: u32,
+    pub author: str,
+    pub text: str,
+}
+
+/// Aggregated state for a live collaborative editing session.
+pub struct CoDevSession {
+    pub doc: CoDevDoc,
+    pub locks: SoftLockTable,
+    pub peers: Vec<CollaboratorPeer>,
+    pub pins: Vec<CoDevPin>,
+    pub chat: Vec<CoDevChatMsg>,
+    pub tick_count: u64,
+    pub next_pin_id: u32,
+    pub next_chat_seq: u64,
+}
+
+/// Builds the open-world valley showcase Co-Dev session with 3 peers, 3 spatial pins,
+/// initial soft locks, and concise team chat framed inside the valley camera view
+/// (`cam_pos = (5.5, 9.8, 21.0)`, `yaw = -0.2226`, `pitch = -0.2795`).
+pub fn build_valley_demo_session() -> CoDevSession {
+    let doc = CoDevDoc.with_capacity(1u32, 8u64)
+    let _o1 = doc.local_set(1u32, .PosX, -1.8)
+    let _o2 = doc.local_set(1u32, .PosY, 0.65)
+    let _o3 = doc.local_set(1u32, .PosZ, 11.2)
+    let _o4 = doc.local_set(2u32, .PosX, -2.8)
+    let _o5 = doc.local_set(2u32, .PosY, 1.15)
+    let _o6 = doc.local_set(2u32, .PosZ, -11.0)
+    let _o7 = doc.local_set(3u32, .PosX, 1.8)
+    let _o8 = doc.local_set(3u32, .PosY, 0.72)
+    let _o9 = doc.local_set(3u32, .PosZ, -1.8)
+
+    let locks = SoftLockTable.new()
+    let _l1 = locks.acquire(1u32, 1u32, 1u64, DEFAULT_LOCK_TTL_TICKS)
+    let _l2 = locks.acquire(2u32, 2u32, 1u64, DEFAULT_LOCK_TTL_TICKS)
+
+    let peers: Vec<CollaboratorPeer> = Vec.with_capacity(4u64)
+    peers.push(CollaboratorPeer {
+        peer_id: 1u32,
+        name: "Alice",
+        role: 1u8,
+        color: math.Vec3.new(0.22, 0.78, 0.98),
+        cam_pos: math.Vec3.new(-6.5, 5.8, 8.5),
+        cam_target: math.Vec3.new(-2.2, 1.8, -6.5),
+        fov_deg: 46.0,
+        near_d: 0.7,
+        far_d: 5.5,
+        locked_entity_id: 1u32,
+    })
+    peers.push(CollaboratorPeer {
+        peer_id: 2u32,
+        name: "Devon",
+        role: 2u8,
+        color: math.Vec3.new(0.98, 0.74, 0.28),
+        cam_pos: math.Vec3.new(7.8, 5.4, 1.5),
+        cam_target: math.Vec3.new(2.4, 1.4, -1.2),
+        fov_deg: 44.0,
+        near_d: 0.6,
+        far_d: 4.8,
+        locked_entity_id: 2u32,
+    })
+    peers.push(CollaboratorPeer {
+        peer_id: 3u32,
+        name: "Maya",
+        role: 2u8,
+        color: math.Vec3.new(0.96, 0.42, 0.68),
+        cam_pos: math.Vec3.new(3.2, 6.4, -7.5),
+        cam_target: math.Vec3.new(-2.2, 1.6, -10.8),
+        fov_deg: 48.0,
+        near_d: 0.7,
+        far_d: 5.2,
+        locked_entity_id: 0u32,
+    })
+
+    let pins: Vec<CoDevPin> = Vec.with_capacity(8u64)
+    pins.push(CoDevPin {
+        pin_id: 1u32,
+        author_peer_id: 1u32,
+        pos: math.Vec3.new(-1.4, 2.8, 9.5),
+        color: math.Vec3.new(0.22, 0.78, 0.98),
+        label: "Road Entrance",
+    })
+    pins.push(CoDevPin {
+        pin_id: 2u32,
+        author_peer_id: 2u32,
+        pos: math.Vec3.new(-2.8, 3.6, -11.0),
+        color: math.Vec3.new(0.98, 0.74, 0.28),
+        label: "Cave Arch",
+    })
+    pins.push(CoDevPin {
+        pin_id: 3u32,
+        author_peer_id: 3u32,
+        pos: math.Vec3.new(1.8, 2.7, -1.8),
+        color: math.Vec3.new(0.96, 0.42, 0.68),
+        label: "Patrol Lookout",
+    })
+
+    let chat: Vec<CoDevChatMsg> = Vec.with_capacity(16u64)
+    chat.push(CoDevChatMsg {
+        seq: 1u64,
+        peer_id: 1u32,
+        author: "Alice",
+        text: "Locked road entrance props for lighting pass.",
+    })
+    chat.push(CoDevChatMsg {
+        seq: 2u64,
+        peer_id: 2u32,
+        author: "Devon",
+        text: "Cave arch carved; adjusting campfire ember arc.",
+    })
+    chat.push(CoDevChatMsg {
+        seq: 3u64,
+        peer_id: 3u32,
+        author: "Maya",
+        text: "Maya: Navmesh & arch pins synced to CRDT.",
+    })
+
+    CoDevSession {
+        doc,
+        locks,
+        peers,
+        pins,
+        chat,
+        tick_count: 1u64,
+        next_pin_id: 4u32,
+        next_chat_seq: 4u64,
+    }
+}
+
+/// Appends a new 3D spatial annotation pin and returns its assigned `pin_id`.
+pub fn CoDevSession.add_pin(
+    mut session: CoDevSession,
+    author_peer_id: u32,
+    pos: math.Vec3,
+    color: math.Vec3,
+    label: str,
+) -> u32 {
+    let id = session.next_pin_id
+    session.next_pin_id = id + 1u32
+    session.pins.push(CoDevPin {
+        pin_id: id,
+        author_peer_id,
+        pos,
+        color,
+        label: label.clone(),
+    })
+    id
+}
+
+/// Appends an ordered team chat message to the session log.
+pub fn CoDevSession.push_chat(mut session: CoDevSession, peer_id: u32, author: str, text: str) {
+    let seq = session.next_chat_seq
+    session.next_chat_seq = seq + 1u64
+    session.chat.push(CoDevChatMsg {
+        seq,
+        peer_id,
+        author: author.clone(),
+        text: text.clone(),
+    })
+}
+
+/// Returns the text of the most recent team chat message, or `""` when empty.
+pub fn CoDevSession.last_chat_text(session: CoDevSession) -> str {
+    let n = session.chat.len()
+    if n == 0u64 {
+        return ""
+    }
+    session.chat[n - 1u64].text.clone()
+}
+
+priv fn push_line_capped(
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+    a: math.Vec3,
+    b: math.Vec3,
+    width: f32,
+    flags: u32,
+    color: math.Vec3,
+    alpha: f32,
+) -> u64 {
+    if out_lines.len() >= max_lines {
+        return 0u64
+    }
+    out_lines.push(blood_abi.DebugLine3D {
+        x0: a.x,
+        y0: a.y,
+        z0: a.z,
+        width,
+        x1: b.x,
+        y1: b.y,
+        z1: b.z,
+        flags,
+        r: color.x,
+        g: color.y,
+        b: color.z,
+        a: alpha,
+    })
+    1u64
+}
+
+priv fn emit_peer_frustum(
+    peer: CollaboratorPeer,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let emitted = 0u64
+    let raw_fwd = peer.cam_target.sub(peer.cam_pos)
+    let fwd = if raw_fwd.length_sq() > 1.0e-6 {
+        raw_fwd.normalize_or_zero()
+    } else {
+        math.Vec3.new(0.0, 0.0, -1.0)
+    }
+    let up_ref = if std.f32.abs(fwd.dot(math.Vec3.Y)) > 0.98 {
+        math.Vec3.X
+    } else {
+        math.Vec3.Y
+    }
+    let right = fwd.cross(up_ref).normalize_or_zero()
+    let up = right.cross(fwd).normalize_or_zero()
+
+    let safe_fov = std.f32.clamp(peer.fov_deg, 10.0, 120.0)
+    let (sh, ch) = std.f32.sin_cos(safe_fov * 0.5 * DEG_TO_RAD)
+    let half_tan = if std.f32.abs(ch) > 1.0e-4 { sh / ch } else { 0.45 }
+    let near_d = if peer.near_d > 0.05 { peer.near_d } else { 0.5 }
+    let far_d = if peer.far_d > near_d + 0.1 { peer.far_d } else { near_d + 3.0 }
+
+    let nh = near_d * half_tan
+    let nw = nh * DEFAULT_ASPECT
+    let fh = far_d * half_tan
+    let fw = fh * DEFAULT_ASPECT
+
+    let nc = peer.cam_pos.add(fwd.scale(near_d))
+    let fc = peer.cam_pos.add(fwd.scale(far_d))
+
+    let n0 = nc.sub(right.scale(nw)).add(up.scale(nh))
+    let n1 = nc.add(right.scale(nw)).add(up.scale(nh))
+    let n2 = nc.add(right.scale(nw)).sub(up.scale(nh))
+    let n3 = nc.sub(right.scale(nw)).sub(up.scale(nh))
+
+    let f0 = fc.sub(right.scale(fw)).add(up.scale(fh))
+    let f1 = fc.add(right.scale(fw)).add(up.scale(fh))
+    let f2 = fc.add(right.scale(fw)).sub(up.scale(fh))
+    let f3 = fc.sub(right.scale(fw)).sub(up.scale(fh))
+
+    // 4 near ring edges.
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n0, n1, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n1, n2, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n2, n3, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n3, n0, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+
+    // 4 far ring edges.
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, f0, f1, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, f1, f2, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, f2, f3, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, f3, f0, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.88)
+
+    // 4 connecting edges from near plane to far plane.
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n0, f0, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.82)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n1, f1, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.82)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n2, f2, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.82)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n3, f3, 1.6, FRUSTUM_LINE_FLAGS, peer.color, 0.82)
+
+    // 3-axis camera eye cross marker.
+    let cross_r = 0.28
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        peer.cam_pos.sub(right.scale(cross_r)),
+        peer.cam_pos.add(right.scale(cross_r)),
+        2.0,
+        FRUSTUM_LINE_FLAGS,
+        peer.color,
+        0.95,
+    )
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        peer.cam_pos.sub(up.scale(cross_r)),
+        peer.cam_pos.add(up.scale(cross_r)),
+        2.0,
+        FRUSTUM_LINE_FLAGS,
+        peer.color,
+        0.95,
+    )
+    emitted = emitted + push_line_capped(
+        mut out_lines,
+        max_lines,
+        peer.cam_pos.sub(fwd.scale(cross_r)),
+        peer.cam_pos.add(fwd.scale(cross_r)),
+        2.0,
+        FRUSTUM_LINE_FLAGS,
+        peer.color,
+        0.95,
+    )
+    emitted
+}
+
+priv fn emit_pin_beacon(
+    pin: CoDevPin,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let emitted = 0u64
+    let r = 0.32
+    let h = 0.45
+    let p = pin.pos
+    let top = math.Vec3.new(p.x, p.y + h, p.z)
+    let bot = math.Vec3.new(p.x, p.y - h, p.z)
+    let e = math.Vec3.new(p.x + r, p.y, p.z)
+    let n = math.Vec3.new(p.x, p.y, p.z - r)
+    let w = math.Vec3.new(p.x - r, p.y, p.z)
+    let s = math.Vec3.new(p.x, p.y, p.z + r)
+
+    // Upper octahedron pyramid.
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, top, e, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, top, n, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, top, w, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, top, s, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+
+    // Lower octahedron pyramid.
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, bot, e, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, bot, n, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, bot, w, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, bot, s, 2.2, PIN_LINE_FLAGS, pin.color, 0.95)
+
+    // Equator diamond ring.
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, e, n, 2.0, PIN_LINE_FLAGS, pin.color, 0.92)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, n, w, 2.0, PIN_LINE_FLAGS, pin.color, 0.92)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, w, s, 2.0, PIN_LINE_FLAGS, pin.color, 0.92)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, s, e, 2.0, PIN_LINE_FLAGS, pin.color, 0.92)
+
+    // Ground drop-stem connecting the diamond beacon down to valley terrain height.
+    let stem_y = if bot.y > 0.35 { 0.35 } else { bot.y - 1.2 }
+    let ground = math.Vec3.new(p.x, stem_y, p.z)
+    emitted = emitted + push_line_capped(mut out_lines, max_lines, bot, ground, 1.8, PIN_LINE_FLAGS, pin.color, 0.85)
+    emitted
+}
+
+/// Appends collaborator wireframe frustums (12 edges + 3-axis eye cross) and 3D spatial pin
+/// beacons (octahedron diamond + ground drop-stem) into pre-reserved `out_lines` up to `max_lines`
+/// total elements without allocating on the heap. Returns the count of newly emitted lines.
+pub fn extract_codev_debug_lines(
+    session: CoDevSession,
+    show_frustums: bool,
+    show_pins: bool,
+    mut out_lines: Vec<blood_abi.DebugLine3D>,
+    max_lines: u64,
+) -> u64 {
+    let emitted = 0u64
+    if show_frustums {
+        for i in 0u64..session.peers.len() {
+            if out_lines.len() >= max_lines {
+                return emitted
+            }
+            emitted = emitted + emit_peer_frustum(session.peers[i], mut out_lines, max_lines)
+        }
+    }
+    if show_pins {
+        for i in 0u64..session.pins.len() {
+            if out_lines.len() >= max_lines {
+                return emitted
+            }
+            emitted = emitted + emit_pin_beacon(session.pins[i], mut out_lines, max_lines)
+        }
+    }
+    emitted
+}
+
+/// Clears `out_badges` and writes up to `max_badges` active collaborator ABI badges into
+/// pre-reserved storage without heap allocation. Returns the number of badges written.
+pub fn fill_collaborator_badges(
+    session: CoDevSession,
+    mut out_badges: Vec<blood_abi.CollaboratorBadge>,
+    max_badges: u64,
+) -> u64 {
+    out_badges.clear()
+    let limit = if session.peers.len() < max_badges {
+        session.peers.len()
+    } else {
+        max_badges
+    }
+    for i in 0u64..limit {
+        let p = session.peers[i]
+        out_badges.push(blood_abi.CollaboratorBadge {
+            peer_id: p.peer_id,
+            locked_entity_id: p.locked_entity_id,
+            color_r: p.color.x,
+            color_g: p.color.y,
+            color_b: p.color.z,
+            active: 1u8,
+            role: p.role,
+            pad0: 0u8,
+            pad1: 0u8,
+            name: blood_abi.pack_bytes_24(p.name),
+        })
+    }
+    out_badges.len()
+}
+
+/// Simulated multi-client Play-In-Editor orchestrator replicating LWW CRDT ops across `2..=4` peers.
+pub struct MultiClientPie {
+    pub client_count: u32,
+    pub clients: Vec<CoDevDoc>,
+    pub scratch_ops: Vec<CoDevOp>,
+    pub sim_time: f32,
+    pub synced_ops: u64,
+    pub max_divergence: f32,
+}
+
+/// Creates a `MultiClientPie` instance with `client_count` clamped to `2..=4`.
+pub fn MultiClientPie.new(client_count: u32) -> MultiClientPie {
+    let clamped = if client_count < 2u32 {
+        2u32
+    } else if client_count > 4u32 {
+        4u32
+    } else {
+        client_count
+    }
+    let n = clamped.to_u64()
+    let clients: Vec<CoDevDoc> = Vec.with_capacity(n)
+    for i in 0u32..clamped {
+        clients.push(CoDevDoc.with_capacity(i + 1u32, 8u64))
+    }
+    let scratch_ops: Vec<CoDevOp> = Vec.with_capacity(n * 4u64)
+    MultiClientPie {
+        client_count: clamped,
+        clients,
+        scratch_ops,
+        sim_time: 0.0f32,
+        synced_ops: 0u64,
+        max_divergence: 0.0f32,
+    }
+}
+
+priv fn update_max_diff(cur: f32, a: f32, b: f32) -> f32 {
+    let d = std.f32.abs(a - b)
+    if d > cur { d } else { cur }
+}
+
+/// Advances all simulated client orbits, emits CRDT field ops, replicates across all peers,
+/// and updates `max_divergence` without allocating on warm steps.
+pub fn MultiClientPie.step(mut pie: MultiClientPie, dt: f32) {
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0 && dt <= 0.25 {
+        dt
+    } else {
+        DEFAULT_PIE_DT
+    }
+    pie.sim_time = pie.sim_time + safe_dt
+    pie.scratch_ops.clear()
+
+    let n = pie.client_count.to_u64()
+    for i in 0u64..n {
+        let cf = i.to_f32()
+        let angle = pie.sim_time * (0.7 + cf * 0.2) + cf * 1.5707963
+        let (s, cs) = std.f32.sin_cos(angle)
+        let rad = 3.0 + cf * 1.2
+        let eid = (i + 1u64).to_u32()
+
+        let op_x = pie.clients[i].local_set(eid, .PosX, cs * rad)
+        let op_y = pie.clients[i].local_set(eid, .PosY, 1.0 + 0.25 * s)
+        let op_z = pie.clients[i].local_set(eid, .PosZ, s * rad)
+        let op_yaw = pie.clients[i].local_set(eid, .Yaw, angle)
+
+        pie.scratch_ops.push(op_x)
+        pie.scratch_ops.push(op_y)
+        pie.scratch_ops.push(op_z)
+        pie.scratch_ops.push(op_yaw)
+    }
+
+    let op_count = pie.scratch_ops.len()
+    for o in 0u64..op_count {
+        let op = pie.scratch_ops[o]
+        let src_peer = op.stamp.peer_id
+        for dst in 0u64..n {
+            if pie.clients[dst].local_peer_id != src_peer {
+                let applied = pie.clients[dst].apply_op(op)
+                if applied {
+                    pie.synced_ops = pie.synced_ops + 1u64
+                }
+            }
+        }
+    }
+
+    let max_div = 0.0f32
+    for eid_idx in 0u64..n {
+        let eid = (eid_idx + 1u64).to_u32()
+        let x0 = pie.clients[0u64].get_field(eid, .PosX)
+        let y0 = pie.clients[0u64].get_field(eid, .PosY)
+        let z0 = pie.clients[0u64].get_field(eid, .PosZ)
+        let w0 = pie.clients[0u64].get_field(eid, .Yaw)
+        for c in 1u64..n {
+            max_div = update_max_diff(max_div, x0, pie.clients[c].get_field(eid, .PosX))
+            max_div = update_max_diff(max_div, y0, pie.clients[c].get_field(eid, .PosY))
+            max_div = update_max_diff(max_div, z0, pie.clients[c].get_field(eid, .PosZ))
+            max_div = update_max_diff(max_div, w0, pie.clients[c].get_field(eid, .Yaw))
+        }
+    }
+    pie.max_divergence = max_div
+}
+
+/// Returns `true` when every simulated client replica shares an identical CRDT digest.
+pub fn MultiClientPie.all_converged(pie: MultiClientPie) -> bool {
+    let n = pie.clients.len()
+    if n == 0u64 {
+        return false
+    }
+    let ref_digest = pie.clients[0u64].digest()
+    for i in 1u64..n {
+        if pie.clients[i].digest() != ref_digest {
+            return false
+        }
+    }
+    true
+}

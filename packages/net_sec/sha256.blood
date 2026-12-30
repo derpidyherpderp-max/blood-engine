@@ -1,0 +1,392 @@
+/// Pure-Blood FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, and constant-time 32-byte equality (`caps: []`, zero FFI).
+namespace blood_net_sec
+
+/// Initial SHA-256 hash state words (FIPS 180-4 Section 5.3.3).
+priv const SHA256_H0: [u32; 8] = [
+    0x6A09_E667u32, 0xBB67_AE85u32, 0x3C6E_F372u32, 0xA54F_F53Au32,
+    0x510E_527Fu32, 0x9B05_688Cu32, 0x1F83_D9ABu32, 0x5BE0_CD19u32,
+]
+
+/// SHA-256 round constants (FIPS 180-4 Section 4.2.2).
+priv const SHA256_K: [u32; 64] = [
+    0x428A_2F98u32, 0x7137_4491u32, 0xB5C0_FBCFu32, 0xE9B5_DBA5u32,
+    0x3956_C25Bu32, 0x59F1_11F1u32, 0x923F_82A4u32, 0xAB1C_5ED5u32,
+    0xD807_AA98u32, 0x1283_5B01u32, 0x2431_85BEu32, 0x550C_7DC3u32,
+    0x72BE_5D74u32, 0x80DE_B1FEu32, 0x9BDC_06A7u32, 0xC19B_F174u32,
+    0xE49B_69C1u32, 0xEFBE_4786u32, 0x0FC1_9DC6u32, 0x240C_A1CCu32,
+    0x2DE9_2C6Fu32, 0x4A74_84AAu32, 0x5CB0_A9DCu32, 0x76F9_88DAu32,
+    0x983E_5152u32, 0xA831_C66Du32, 0xB003_27C8u32, 0xBF59_7FC7u32,
+    0xC6E0_0BF3u32, 0xD5A7_9147u32, 0x06CA_6351u32, 0x1429_2967u32,
+    0x27B7_0A85u32, 0x2E1B_2138u32, 0x4D2C_6DFCu32, 0x5338_0D13u32,
+    0x650A_7354u32, 0x766A_0ABBu32, 0x81C2_C92Eu32, 0x9272_2C85u32,
+    0xA2BF_E8A1u32, 0xA81A_664Bu32, 0xC24B_8B70u32, 0xC76C_51A3u32,
+    0xD192_E819u32, 0xD699_0624u32, 0xF40E_3585u32, 0x106A_A070u32,
+    0x19A4_C116u32, 0x1E37_6C08u32, 0x2748_774Cu32, 0x34B0_BCB5u32,
+    0x391C_0CB3u32, 0x4ED8_AA4Au32, 0x5B9C_CA4Fu32, 0x682E_6FF3u32,
+    0x748F_82EEu32, 0x78A5_636Fu32, 0x84C8_7814u32, 0x8CC7_0208u32,
+    0x90BE_FFFAu32, 0xA450_6CEBu32, 0xBEF9_A3F7u32, 0xC671_78F2u32,
+]
+
+/// Lowercase ASCII hexadecimal lookup digits.
+priv const HEX_LOWER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Reads a big-endian `u32` from a 64-byte block at `off`.
+priv fn read_u32_be_64(block: [u8; 64], off: u64) -> u32 {
+    (block[off].to_u32() << 24u32)
+        | (block[off + 1u64].to_u32() << 16u32)
+        | (block[off + 2u64].to_u32() << 8u32)
+        | block[off + 3u64].to_u32()
+}
+
+/// Reads a big-endian `u32` from a byte slice at `off`.
+priv fn read_u32_be_slice(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+/// Reads a big-endian `u16` from a byte slice at `off`.
+priv fn read_u16_be_slice(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+/// Reads a little-endian `u32` from a fixed 32-byte array at `off`.
+priv fn read_u32_le_32(data: [u8; 32], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+/// Reads a little-endian `u32` from a fixed 12-byte array at `off`.
+priv fn read_u32_le_12(data: [u8; 12], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+/// Reads a little-endian `u32` from a byte slice at `off`.
+priv fn read_u32_le_slice(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+/// Reads a little-endian `u64` from a byte slice at `off`.
+priv fn read_u64_le_slice(data: [u8], off: u64) -> u64 {
+    read_u32_le_slice(data, off).to_u64() | (read_u32_le_slice(data, off + 4u64).to_u64() << 32u64)
+}
+
+/// Compresses one 64-byte block into the SHA-256 chaining state (FIPS 180-4 Section 6.2.2).
+@overflow(wrap)
+priv fn sha256_compress(mut h: [u32; 8], block: [u8; 64]) -> [u32; 8] {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16u64 {
+        w[i] = read_u32_be_64(block, i * 4u64)
+    }
+    for i in 16..64u64 {
+        let w15 = w[i - 15u64]
+        let w2 = w[i - 2u64]
+        let s0 = std.u32.rotate_right(w15, 7u32)
+            ^ std.u32.rotate_right(w15, 18u32)
+            ^ (w15 >> 3u32)
+        let s1 = std.u32.rotate_right(w2, 17u32)
+            ^ std.u32.rotate_right(w2, 19u32)
+            ^ (w2 >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+
+    let a = h[0u64]
+    let b = h[1u64]
+    let c = h[2u64]
+    let d = h[3u64]
+    let e = h[4u64]
+    let f = h[5u64]
+    let g = h[6u64]
+    let hh = h[7u64]
+
+    for i in 0..64u64 {
+        let big_s1 = std.u32.rotate_right(e, 6u32)
+            ^ std.u32.rotate_right(e, 11u32)
+            ^ std.u32.rotate_right(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
+        let temp1 = hh + big_s1 + ch + SHA256_K[i] + w[i]
+        let big_s0 = std.u32.rotate_right(a, 2u32)
+            ^ std.u32.rotate_right(a, 13u32)
+            ^ std.u32.rotate_right(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = big_s0 + maj
+
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+    h[4u64] = h[4u64] + e
+    h[5u64] = h[5u64] + f
+    h[6u64] = h[6u64] + g
+    h[7u64] = h[7u64] + hh
+    h
+}
+
+/// Zero-allocation stack-resident streaming SHA-256 hasher state.
+priv struct Sha256State {
+    priv h: [u32; 8],
+    priv buf: [u8; 64],
+    priv buf_len: u64,
+    priv total_len: u64,
+}
+
+/// Initializes a new streaming SHA-256 state.
+priv fn Sha256State.new() -> Sha256State {
+    Sha256State {
+        h: SHA256_H0,
+        buf: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+/// Feeds an arbitrary byte slice into the SHA-256 state without heap allocation.
+priv fn Sha256State.update(mut st: Sha256State, data: [u8]) {
+    let n = data.len()
+    st.total_len += n
+    let off = 0u64
+
+    if st.buf_len > 0u64 {
+        let space = 64u64 - st.buf_len
+        let take = if n < space { n } else { space }
+        for i in 0..take {
+            st.buf[st.buf_len + i] = data[i]
+        }
+        st.buf_len += take
+        off += take
+        if st.buf_len == 64u64 {
+            st.h = sha256_compress(mut st.h, st.buf)
+            st.buf_len = 0u64
+        }
+    }
+
+    while off + 64u64 <= n {
+        let blk: [u8; 64] = [0u8; 64]
+        for i in 0..64u64 {
+            blk[i] = data[off + i]
+        }
+        st.h = sha256_compress(mut st.h, blk)
+        off += 64u64
+    }
+
+    let rem = n - off
+    if rem > 0u64 {
+        for i in 0..rem {
+            st.buf[i] = data[off + i]
+        }
+        st.buf_len = rem
+    }
+}
+
+/// Feeds a single 64-byte block into the SHA-256 state.
+priv fn Sha256State.update_block64(mut st: Sha256State, block: [u8; 64]) {
+    st.total_len += 64u64
+    if st.buf_len == 0u64 {
+        st.h = sha256_compress(mut st.h, block)
+        return
+    }
+    for i in 0..64u64 {
+        st.buf[st.buf_len] = block[i]
+        st.buf_len += 1u64
+        if st.buf_len == 64u64 {
+            st.h = sha256_compress(mut st.h, st.buf)
+            st.buf_len = 0u64
+        }
+    }
+}
+
+/// Feeds a single byte into the SHA-256 state.
+priv fn Sha256State.update_byte(mut st: Sha256State, b: u8) {
+    st.total_len += 1u64
+    st.buf[st.buf_len] = b
+    st.buf_len += 1u64
+    if st.buf_len == 64u64 {
+        st.h = sha256_compress(mut st.h, st.buf)
+        st.buf_len = 0u64
+    }
+}
+
+/// Feeds a 32-bit unsigned integer encoded little-endian into the SHA-256 state.
+priv fn Sha256State.update_u32_le(mut st: Sha256State, val: u32) {
+    st.update_byte((val & 0xFFu32).to_u8())
+    st.update_byte(((val >> 8u32) & 0xFFu32).to_u8())
+    st.update_byte(((val >> 16u32) & 0xFFu32).to_u8())
+    st.update_byte(((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Feeds a fixed 12-byte array into the SHA-256 state.
+priv fn Sha256State.update_12(mut st: Sha256State, data: [u8; 12]) {
+    for i in 0..12u64 {
+        st.update_byte(data[i])
+    }
+}
+
+/// Feeds a fixed 32-byte array into the SHA-256 state.
+priv fn Sha256State.update_32(mut st: Sha256State, data: [u8; 32]) {
+    for i in 0..32u64 {
+        st.update_byte(data[i])
+    }
+}
+
+/// Applies FIPS 180-4 padding and returns the finalized 32-byte digest.
+priv fn Sha256State.finalize(mut st: Sha256State) -> [u8; 32] {
+    let bit_len = st.total_len << 3u64
+    let pad_buf: [u8; 64] = st.buf
+    let idx = st.buf_len
+    for i in idx..64u64 {
+        pad_buf[i] = 0u8
+    }
+    pad_buf[idx] = 0x80u8
+    let h = st.h
+    if idx >= 56u64 {
+        h = sha256_compress(mut h, pad_buf)
+        pad_buf = [0u8; 64]
+    }
+    pad_buf[56u64] = ((bit_len >> 56u64) & 0xFFu64).to_u8()
+    pad_buf[57u64] = ((bit_len >> 48u64) & 0xFFu64).to_u8()
+    pad_buf[58u64] = ((bit_len >> 40u64) & 0xFFu64).to_u8()
+    pad_buf[59u64] = ((bit_len >> 32u64) & 0xFFu64).to_u8()
+    pad_buf[60u64] = ((bit_len >> 24u64) & 0xFFu64).to_u8()
+    pad_buf[61u64] = ((bit_len >> 16u64) & 0xFFu64).to_u8()
+    pad_buf[62u64] = ((bit_len >> 8u64) & 0xFFu64).to_u8()
+    pad_buf[63u64] = (bit_len & 0xFFu64).to_u8()
+    h = sha256_compress(mut h, pad_buf)
+
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let word = h[i]
+        let base = i * 4u64
+        out[base] = ((word >> 24u32) & 0xFFu32).to_u8()
+        out[base + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[base + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[base + 3u64] = (word & 0xFFu32).to_u8()
+    }
+    out
+}
+
+/// Zero-allocation stack-resident streaming HMAC-SHA256 state (RFC 2104 / RFC 4231).
+priv struct HmacSha256State {
+    priv inner: Sha256State,
+    priv opad: [u8; 64],
+}
+
+/// Initializes a streaming HMAC-SHA256 state from an arbitrary-length key.
+priv fn HmacSha256State.new(key: [u8]) -> HmacSha256State {
+    let k_block: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let hashed = sha256(key)
+        for i in 0..32u64 {
+            k_block[i] = hashed[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            k_block[i] = key[i]
+        }
+    }
+    let ipad: [u8; 64] = [0u8; 64]
+    let opad: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        ipad[i] = k_block[i] ^ 0x36u8
+        opad[i] = k_block[i] ^ 0x5Cu8
+    }
+    let inner = Sha256State.new()
+    inner.update_block64(ipad)
+    HmacSha256State { inner, opad }
+}
+
+/// Feeds a byte slice into the streaming HMAC-SHA256 inner hash.
+priv fn HmacSha256State.update(mut mac: HmacSha256State, data: [u8]) {
+    mac.inner.update(data)
+}
+
+/// Feeds a fixed 12-byte array into the streaming HMAC-SHA256 inner hash.
+priv fn HmacSha256State.update_12(mut mac: HmacSha256State, data: [u8; 12]) {
+    mac.inner.update_12(data)
+}
+
+/// Feeds a little-endian `u32` into the streaming HMAC-SHA256 inner hash.
+priv fn HmacSha256State.update_u32_le(mut mac: HmacSha256State, val: u32) {
+    mac.inner.update_u32_le(val)
+}
+
+/// Finalizes the streaming HMAC-SHA256 and returns the 32-byte tag.
+priv fn HmacSha256State.finalize(mut mac: HmacSha256State) -> [u8; 32] {
+    let inner_digest = mac.inner.finalize()
+    let outer = Sha256State.new()
+    outer.update_block64(mac.opad)
+    outer.update_32(inner_digest)
+    outer.finalize()
+}
+
+/// Computes the FIPS 180-4 SHA-256 digest of `msg`.
+pub fn sha256(msg: [u8]) -> [u8; 32] {
+    let st = Sha256State.new()
+    st.update(msg)
+    st.finalize()
+}
+
+/// Computes the lowercase hexadecimal FIPS 180-4 SHA-256 digest string of `msg`.
+pub fn sha256_hex(msg: [u8]) -> str {
+    let digest = sha256(msg)
+    let out = std.text.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()] & 127u8)
+        out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()] & 127u8)
+    }
+    out
+}
+
+/// Computes the Encrypt-then-MAC HMAC-SHA256 tag over `nonce || u32_le(aad.len()) || aad || u32_le(ct.len()) || ct`.
+priv fn hmac_sha256_etm_tag(
+    mac_key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    ciphertext: [u8],
+) -> [u8; 32] {
+    let mac = HmacSha256State.new(mac_key)
+    mac.update_12(nonce)
+    mac.update_u32_le(aad.len().to_u32())
+    mac.update(aad)
+    mac.update_u32_le(ciphertext.len().to_u32())
+    mac.update(ciphertext)
+    mac.finalize()
+}
+
+/// Computes the RFC 4231 HMAC-SHA256 authentication code of `msg` under `key`.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let mac = HmacSha256State.new(key)
+    mac.update(msg)
+    mac.finalize()
+}
+
+/// Compares two 32-byte digests in constant time without early exit.
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0u8
+    for i in 0..32u64 {
+        diff = diff | (a[i] ^ b[i])
+    }
+    std.u32.black_box(diff.to_u32()) == 0u32
+}

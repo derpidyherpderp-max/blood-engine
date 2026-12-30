@@ -1,0 +1,11 @@
+/// Audited pure-Blood RFC-test-vector WAN security primitives (FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, RFC 8439 ChaCha20, AuthToken, 64-bit ReplayWindow, RFC 5389 STUN) (Milestone 6).
+Package {
+    name: "blood_net_sec"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

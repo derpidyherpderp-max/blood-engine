@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 20 M5 structs).
+// Complementary ABI sanity checks referencing blood_engine_abi.h directly (all 22 M6 structs).
 static_assert(sizeof(MeshVertex) == 32 && alignof(MeshVertex) == 4, "MeshVertex ABI mismatch");
 static_assert(sizeof(RenderInstance) == 112 && alignof(RenderInstance) == 4, "RenderInstance ABI mismatch");
 static_assert(sizeof(CameraFrame) == 160 && alignof(CameraFrame) == 4, "CameraFrame ABI mismatch");
@@ -34,6 +34,24 @@ static_assert(sizeof(UiQuad2D) == 64 && alignof(UiQuad2D) == 4, "UiQuad2D ABI mi
 static_assert(sizeof(WorldStudioState) == 80 && alignof(WorldStudioState) == 4, "WorldStudioState ABI mismatch");
 static_assert(sizeof(ProfilerState) == 160 && alignof(ProfilerState) == 8, "ProfilerState ABI mismatch");
 static_assert(sizeof(ExportPakState) == 96 && alignof(ExportPakState) == 8, "ExportPakState ABI mismatch");
+static_assert(sizeof(CollaboratorBadge) == 48 && alignof(CollaboratorBadge) == 4, "CollaboratorBadge ABI mismatch");
+static_assert(offsetof(CollaboratorBadge, peer_id) == 0, "CollaboratorBadge.peer_id offset mismatch");
+static_assert(offsetof(CollaboratorBadge, locked_entity_id) == 4, "CollaboratorBadge.locked_entity_id offset mismatch");
+static_assert(offsetof(CollaboratorBadge, color_r) == 8, "CollaboratorBadge.color_r offset mismatch");
+static_assert(offsetof(CollaboratorBadge, color_g) == 12, "CollaboratorBadge.color_g offset mismatch");
+static_assert(offsetof(CollaboratorBadge, color_b) == 16, "CollaboratorBadge.color_b offset mismatch");
+static_assert(offsetof(CollaboratorBadge, active) == 20, "CollaboratorBadge.active offset mismatch");
+static_assert(offsetof(CollaboratorBadge, role) == 21, "CollaboratorBadge.role offset mismatch");
+static_assert(offsetof(CollaboratorBadge, name) == 24, "CollaboratorBadge.name offset mismatch");
+static_assert(sizeof(NetCoDevState) == 144 && alignof(NetCoDevState) == 8, "NetCoDevState ABI mismatch");
+static_assert(offsetof(NetCoDevState, bnet_packets_sent) == 0, "NetCoDevState.bnet_packets_sent offset mismatch");
+static_assert(offsetof(NetCoDevState, bnet_packets_recv) == 8, "NetCoDevState.bnet_packets_recv offset mismatch");
+static_assert(offsetof(NetCoDevState, lamport_clock) == 16, "NetCoDevState.lamport_clock offset mismatch");
+static_assert(offsetof(NetCoDevState, rtt_ms) == 24, "NetCoDevState.rtt_ms offset mismatch");
+static_assert(offsetof(NetCoDevState, peer_count) == 40, "NetCoDevState.peer_count offset mismatch");
+static_assert(offsetof(NetCoDevState, relay_active) == 76, "NetCoDevState.relay_active offset mismatch");
+static_assert(offsetof(NetCoDevState, last_chat_msg) == 88, "NetCoDevState.last_chat_msg offset mismatch");
+static_assert(offsetof(NetCoDevState, nat_mode) == 136, "NetCoDevState.nat_mode offset mismatch");
 
 namespace {
 
@@ -217,6 +235,11 @@ bool g_has_prof_ui = false;
 bool g_has_export_ui = false;
 float g_last_gpu_pbr_us = 0.0f;
 float g_last_gpu_post_us = 0.0f;
+
+constexpr size_t kMaxCollabBadges = 16u;
+std::vector<CollaboratorBadge> g_collab_badges;
+NetCoDevState g_net_ui = {};
+bool g_has_net_ui = false;
 
 float SrgbToLinear(float c) {
     const float x = Clamp01(c);
@@ -1768,7 +1791,7 @@ void DrawStudioChrome3D(uint32_t entity_count, uint32_t light_count, uint32_t dr
     else if (shading_mode == 3u) shade_label = "CLUST";
 
     char left_buf[96];
-    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.5 | M5 | %s | %s", path_label, shade_label);
+    std::snprintf(left_buf, sizeof(left_buf), "BLOOD STUDIO V0.6 | M6 | %s | %s", path_label, shade_label);
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               214u, 56u, 82u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y, left_buf, scale, 224u, 232u, 245u);
@@ -1834,7 +1857,7 @@ void DrawStudioChrome2D(uint32_t sprite_count, uint32_t light2d_count,
     BlendRect(text_pad_x, top_text_y, text_pad_x + (scale == 2 ? 6 : 3), top_text_y + 7 * scale,
               56u, 189u, 248u, 1.0f);
     DrawText(text_pad_x + (scale == 2 ? 14 : 7), top_text_y,
-             "BLOOD STUDIO V0.5 | M5 | 2D MODE", scale, 224u, 232u, 245u);
+             "BLOOD STUDIO V0.6 | M6 | 2D MODE", scale, 224u, 232u, 245u);
 
     char right_buf[48];
     std::snprintf(right_buf, sizeof(right_buf), "%llu ALLOC/F",
@@ -2366,12 +2389,16 @@ void DrawM5ProfilerOverlay(const ProfilerState& p, const std::vector<float>& his
             slot_count = 8u;
         }
 
-        float max_ms = 20.0f;
+        float peak_ms = 0.0f;
         for (size_t i = 0u; i < n_samples; ++i) {
-            if (std::isfinite(samples[i]) && samples[i] > max_ms) {
-                max_ms = samples[i];
+            if (std::isfinite(samples[i]) && samples[i] > peak_ms) {
+                peak_ms = samples[i];
             }
         }
+        const bool zoomed_sub4 = (peak_ms < 4.0f);
+        const float max_ms = zoomed_sub4
+            ? std::max(peak_ms * 1.35f, 1.0f)
+            : std::max(20.0f, peak_ms);
 
         const int32_t plot_w = chart_w - 2;
         const int32_t plot_h = chart_h - 4;
@@ -2400,17 +2427,30 @@ void DrawM5ProfilerOverlay(const ProfilerState& p, const std::vector<float>& his
             BlendRect(bx0, plot_bot - bar_h, bx1, plot_bot, br, bg, bb, 0.90f);
         }
 
-        // Horizontal cyan 16.67 MS 60 FPS target line.
-        const float target_frac = std::clamp(16.67f / max_ms, 0.0f, 1.0f);
-        const int32_t ty = chart_y + chart_h - 2 - static_cast<int32_t>(target_frac * static_cast<float>(plot_h));
-        for (int32_t dx = 1; dx < chart_w - 1; dx += 6) {
-            const int32_t seg_end = std::min(chart_x + chart_w - 1, chart_x + dx + 4);
-            BlendRect(chart_x + dx, ty, seg_end, ty + 1, 56u, 189u, 248u, 0.95f);
+        if (zoomed_sub4) {
+            char scale_buf[40];
+            std::snprintf(scale_buf, sizeof(scale_buf), "%.1fMS PEAK | 16.67 BUDGET",
+                          static_cast<double>(max_ms));
+            const int32_t sl_w = static_cast<int32_t>(std::strlen(scale_buf)) * 6;
+            const int32_t sl_x = chart_x + chart_w - sl_w - 4;
+            const int32_t sl_y = chart_y + 3;
+            if (sl_x > chart_x + 2) {
+                BlendRect(sl_x - 2, sl_y - 1, chart_x + chart_w - 2, sl_y + 8, 8u, 12u, 20u, 0.85f);
+                DrawText(sl_x, sl_y, scale_buf, 1, 116u, 242u, 184u);
+            }
+        } else {
+            // Horizontal cyan 16.67 MS 60 FPS target line.
+            const float target_frac = std::clamp(16.67f / max_ms, 0.0f, 1.0f);
+            const int32_t ty = chart_y + chart_h - 2 - static_cast<int32_t>(target_frac * static_cast<float>(plot_h));
+            for (int32_t dx = 1; dx < chart_w - 1; dx += 6) {
+                const int32_t seg_end = std::min(chart_x + chart_w - 1, chart_x + dx + 4);
+                BlendRect(chart_x + dx, ty, seg_end, ty + 1, 56u, 189u, 248u, 0.95f);
+            }
+            const int32_t lbl_y = (ty - 9 >= chart_y + 2) ? (ty - 9) : (ty + 2);
+            const int32_t lbl_x = chart_x + chart_w - 53;
+            BlendRect(lbl_x - 2, lbl_y - 1, chart_x + chart_w - 2, lbl_y + 8, 8u, 12u, 20u, 0.85f);
+            DrawText(lbl_x, lbl_y, "16.67 MS", 1, 96u, 214u, 248u);
         }
-        const int32_t lbl_y = (ty - 9 >= chart_y + 2) ? (ty - 9) : (ty + 2);
-        const int32_t lbl_x = chart_x + chart_w - 53;
-        BlendRect(lbl_x - 2, lbl_y - 1, chart_x + chart_w - 2, lbl_y + 8, 8u, 12u, 20u, 0.85f);
-        DrawText(lbl_x, lbl_y, "16.67 MS", 1, 96u, 214u, 248u);
 
         cy += chart_h + 8;
         draw_divider();
@@ -2456,7 +2496,7 @@ void DrawM5ProfilerOverlay(const ProfilerState& p, const std::vector<float>& his
                       kSpanCol[i][0], kSpanCol[i][1], kSpanCol[i][2], 0.92f);
         }
 
-        if (us >= 100000.0f) {
+        if (us >= 10000.0f) {
             std::snprintf(buf, sizeof(buf), "%5.1fMS", static_cast<double>(us * 0.001f));
         } else {
             std::snprintf(buf, sizeof(buf), "%5.0fUS", static_cast<double>(us));
@@ -2667,6 +2707,379 @@ void DrawM5ExportPakOverlay(const ExportPakState& e) {
     }
 }
 
+void DrawM6NetCoDevOverlay(const NetCoDevState& n, const std::vector<CollaboratorBadge>& badges) {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    const int32_t x1 = g_width - 12;
+    const int32_t x0 = std::max(12, g_width - 396);
+    const int32_t card_w = x1 - x0;
+    const int32_t y0 = top_h + 10;
+    const int32_t y1_limit = g_height - bot_h - 10;
+    const int32_t desired_h = 318;
+    const int32_t y1 = std::min(y0 + desired_h, y1_limit);
+    if (y1 - y0 < 150 || card_w < 240) return;
+
+    // Dark-slate translucent card background + crisp 1px border.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.90f);
+    DrawRectBorder(x0, y0, x1, y1, 66u, 88u, 124u, 0.95f);
+
+    // Header band with CRDT PROVED badge.
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 25, 22u, 31u, 48u, 0.96f);
+    BlendRect(x0 + 1, y0 + 1, x0 + 5, y0 + 25, 56u, 189u, 248u, 1.0f);
+    DrawText(x0 + 12, y0 + 9, "M6 NET & CO-DEV LAB", 1, 232u, 238u, 250u);
+
+    const bool proved = (n.codev_proved != 0u);
+    const char* badge_lbl = proved ? "CRDT PROVED" : "SYNCING";
+    const int32_t badge_w = static_cast<int32_t>(std::strlen(badge_lbl)) * 6 + 12;
+    const int32_t badge_x1 = x1 - 8;
+    const int32_t badge_x0 = badge_x1 - badge_w;
+    if (badge_x0 > x0 + 132) {
+        BlendRect(badge_x0, y0 + 6, badge_x1, y0 + 19,
+                  proved ? 18u : 68u, proved ? 60u : 46u, proved ? 44u : 16u, 0.95f);
+        DrawRectBorder(badge_x0, y0 + 6, badge_x1, y0 + 19,
+                       proved ? 64u : 248u, proved ? 214u : 186u, proved ? 146u : 78u, 0.95f);
+        DrawText(badge_x0 + 6, y0 + 9, badge_lbl, 1,
+                 proved ? 116u : 255u, proved ? 242u : 210u, proved ? 184u : 112u);
+    }
+    BlendRect(x0 + 1, y0 + 25, x1 - 1, y0 + 26, 54u, 72u, 102u, 0.90f);
+
+    const int32_t lx = x0 + 12;
+    const int32_t rx = x1 - 12;
+    const int32_t inner_w = rx - lx;
+    const int32_t max_chars = std::max(16, inner_w / 6);
+    int32_t cy = y0 + 34;
+    char buf[128];
+
+    auto draw_divider = [&]() {
+        if (cy + 4 < y1) {
+            BlendRect(lx, cy, rx, cy + 1, 46u, 60u, 84u, 0.85f);
+            cy += 8;
+        }
+    };
+
+    auto draw_pill = [&](const char* lbl, int32_t py, bool good, bool cyan_accent) {
+        const int32_t pw = static_cast<int32_t>(std::strlen(lbl)) * 6 + 10;
+        const int32_t px0 = rx - pw;
+        if (px0 <= lx + 120) return;
+        const uint8_t br = good ? (cyan_accent ? 16u : 18u) : 68u;
+        const uint8_t bg = good ? (cyan_accent ? 54u : 58u) : 46u;
+        const uint8_t bb = good ? (cyan_accent ? 68u : 42u) : 16u;
+        const uint8_t er = good ? (cyan_accent ? 56u : 64u) : 248u;
+        const uint8_t eg = good ? (cyan_accent ? 189u : 214u) : 186u;
+        const uint8_t eb = good ? (cyan_accent ? 248u : 146u) : 78u;
+        const uint8_t tr = good ? (cyan_accent ? 124u : 116u) : 255u;
+        const uint8_t tg = good ? (cyan_accent ? 228u : 242u) : 210u;
+        const uint8_t tb = good ? (cyan_accent ? 255u : 184u) : 112u;
+        BlendRect(px0, py - 2, rx, py + 9, br, bg, bb, 0.95f);
+        DrawRectBorder(px0, py - 2, rx, py + 9, er, eg, eb, 0.92f);
+        DrawText(px0 + 5, py, lbl, 1, tr, tg, tb);
+    };
+
+    // Section 1: BNET TRANSPORT
+    if (cy + 52 < y1) {
+        DrawText(lx, cy, "BNET TRANSPORT", 1, 96u, 214u, 248u);
+        cy += 12;
+
+        const float rtt = std::isfinite(n.rtt_ms) ? std::max(0.0f, n.rtt_ms) : 0.0f;
+        const float rto = std::isfinite(n.rto_ms) ? std::max(0.0f, n.rto_ms) : 0.0f;
+        const float loss = std::isfinite(n.packet_loss_pct) ? std::clamp(n.packet_loss_pct, 0.0f, 100.0f) : 0.0f;
+        std::snprintf(buf, sizeof(buf), "RTT:%5.1fMS  RTO:%5.1fMS  LOSS:%4.1f%%",
+                      static_cast<double>(rtt), static_cast<double>(rto), static_cast<double>(loss));
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 13;
+
+        std::snprintf(buf, sizeof(buf), "TX:%llu  RX:%llu  DELTA:%uB",
+                      static_cast<unsigned long long>(n.bnet_packets_sent),
+                      static_cast<unsigned long long>(n.bnet_packets_recv),
+                      n.delta_bytes_last);
+        if (static_cast<int32_t>(std::strlen(buf)) > max_chars) {
+            buf[max_chars] = '\0';
+        }
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+        cy += 13;
+
+        const bool is_relay = (n.relay_active != 0u);
+        const char* nat_lbl = is_relay ? "RELAY" : "STUN";
+        std::snprintf(buf, sizeof(buf), "NAT: %s  PORT:%u", nat_lbl, n.stun_mapped_port);
+        DrawText(lx, cy, buf, 1, 168u, 182u, 206u);
+        draw_pill(is_relay ? "RELAY ON" : "STUN OK", cy, !is_relay, true);
+        cy += 13;
+        draw_divider();
+    }
+
+    // Section 2: WAN SECURITY
+    if (cy + 30 < y1) {
+        DrawText(lx, cy, "WAN SECURITY", 1, 196u, 152u, 248u);
+        cy += 12;
+
+        const bool crypto_ok = (n.wan_crypto_ok != 0u);
+        const bool replay_ok = (n.replay_window_ok != 0u);
+        DrawText(lx, cy, crypto_ok ? "SHA256+HMAC+CHACHA20: OK" : "SHA256+HMAC+CHACHA20: WARN", 1,
+                 crypto_ok ? 64u : 248u, crypto_ok ? 214u : 186u, crypto_ok ? 146u : 78u);
+        draw_pill(replay_ok ? "REPLAY-64: OK" : "REPLAY-64: ERR", cy, replay_ok, false);
+        cy += 14;
+        draw_divider();
+    }
+
+    // Section 3: PREDICT & LAG COMP
+    if (cy + 40 < y1) {
+        DrawText(lx, cy, "PREDICT & LAG COMP", 1, 86u, 224u, 196u);
+        cy += 12;
+
+        const float rewind_ms = std::isfinite(n.lag_comp_rewind_ms) ? std::max(0.0f, n.lag_comp_rewind_ms) : 0.0f;
+        std::snprintf(buf, sizeof(buf), "MISPREDICT:%-4u  REWIND:%4.1fMS  %uF RING",
+                      n.prediction_mispredicts, static_cast<double>(rewind_ms), n.lag_comp_frames);
+        if (static_cast<int32_t>(std::strlen(buf)) > max_chars) {
+            buf[max_chars] = '\0';
+        }
+        DrawText(lx, cy, buf, 1, 196u, 208u, 228u);
+        cy += 13;
+
+        std::snprintf(buf, sizeof(buf), "MULTI-PIE: %u CLIENTS", n.multi_pie_clients);
+        DrawText(lx, cy, buf, 1, 178u, 196u, 222u);
+        const bool mpie_on = (n.multi_pie_active != 0u);
+        draw_pill(mpie_on ? "ON" : "OFF", cy, mpie_on, true);
+        cy += 13;
+        draw_divider();
+    }
+
+    // Section 4: CO-DEV COLLABORATORS
+    if (cy + 36 < y1) {
+        DrawText(lx, cy, "CO-DEV COLLABORATORS", 1, 248u, 186u, 78u);
+        std::snprintf(buf, sizeof(buf), "PEERS:%u", n.peer_count);
+        const int32_t pw = static_cast<int32_t>(std::strlen(buf)) * 6;
+        if (rx - pw > lx + 132) {
+            DrawText(rx - pw, cy, buf, 1, 178u, 196u, 222u);
+        }
+        cy += 12;
+
+        std::snprintf(buf, sizeof(buf), "LAMPORT:%llu  LOCKS:%u  3D PINS:%u",
+                      static_cast<unsigned long long>(n.lamport_clock),
+                      n.active_soft_locks,
+                      n.pin_count);
+        if (static_cast<int32_t>(std::strlen(buf)) > max_chars) {
+            buf[max_chars] = '\0';
+        }
+        DrawText(lx, cy, buf, 1, 168u, 182u, 206u);
+        cy += 13;
+
+        int32_t shown = 0;
+        const int32_t max_peer_rows = 4;
+        const int32_t chat_reserve = 38;
+        for (size_t i = 0u; i < badges.size() && shown < max_peer_rows && cy + 14 + chat_reserve < y1; ++i) {
+            const CollaboratorBadge& b = badges[i];
+            if (b.active == 0u) continue;
+            const uint8_t pr = FloatToU8(std::isfinite(b.color_r) ? Clamp01(b.color_r) : 0.4f);
+            const uint8_t pg = FloatToU8(std::isfinite(b.color_g) ? Clamp01(b.color_g) : 0.8f);
+            const uint8_t pb = FloatToU8(std::isfinite(b.color_b) ? Clamp01(b.color_b) : 1.0f);
+            BlendRect(lx, cy, lx + 8, cy + 8, pr, pg, pb, 1.0f);
+            DrawRectBorder(lx, cy, lx + 8, cy + 8, 224u, 232u, 245u, 0.70f);
+
+            char peer_name[25];
+            CopyBoundedLabel(peer_name, sizeof(peer_name), b.name, sizeof(b.name));
+            if (peer_name[0] == '\0') {
+                std::snprintf(peer_name, sizeof(peer_name), "PEER_%u", b.peer_id);
+            }
+            if (std::strlen(peer_name) > 20u) {
+                peer_name[20] = '\0';
+            }
+            DrawText(lx + 13, cy + 1, peer_name, 1, 224u, 232u, 245u);
+
+            const bool locked = (b.locked_entity_id != 0u && b.locked_entity_id != kNoEntityId);
+            if (locked) {
+                std::snprintf(buf, sizeof(buf), "LOCK:#%u", b.locked_entity_id);
+            } else {
+                std::snprintf(buf, sizeof(buf), "FREE");
+            }
+            const int32_t lw = static_cast<int32_t>(std::strlen(buf)) * 6;
+            DrawText(rx - lw, cy + 1, buf, 1,
+                     locked ? 248u : 132u, locked ? 186u : 148u, locked ? 78u : 172u);
+            cy += 13;
+            shown++;
+        }
+        if (shown == 0 && cy + 14 + chat_reserve < y1) {
+            DrawText(lx, cy + 1, "(NO ACTIVE COLLABORATORS)", 1, 132u, 148u, 172u);
+            cy += 13;
+        }
+        cy += 2;
+        draw_divider();
+    }
+
+    // Section 5: TEAM CHAT
+    if (cy + 24 < y1) {
+        DrawText(lx, cy, "TEAM CHAT", 1, 248u, 146u, 178u);
+        std::snprintf(buf, sizeof(buf), "MSGS:%u", n.chat_count);
+        const int32_t mw = static_cast<int32_t>(std::strlen(buf)) * 6;
+        if (rx - mw > lx + 80) {
+            DrawText(rx - mw, cy, buf, 1, 168u, 182u, 206u);
+        }
+        cy += 12;
+
+        char chat_buf[49];
+        CopyBoundedLabel(chat_buf, sizeof(chat_buf), n.last_chat_msg, sizeof(n.last_chat_msg));
+        if (chat_buf[0] == '\0') {
+            std::snprintf(chat_buf, sizeof(chat_buf), "(NO MESSAGES)");
+        }
+        if (static_cast<int32_t>(std::strlen(chat_buf)) > max_chars) {
+            chat_buf[max_chars] = '\0';
+        }
+        BlendRect(lx - 2, cy - 2, rx + 2, cy + 10, 8u, 12u, 20u, 0.85f);
+        DrawRectBorder(lx - 2, cy - 2, rx + 2, cy + 10, 48u, 64u, 90u, 0.85f);
+        DrawText(lx + 2, cy + 1, chat_buf, 1, 224u, 232u, 245u);
+    }
+}
+
+void DrawM6QuickGuideOverlay() {
+    if (g_width < 420 || g_height < 260) return;
+
+    const int32_t scale = (g_width >= 960 && g_height >= 480) ? 2 : 1;
+    const int32_t top_h = (scale == 2) ? 28 : 16;
+    const int32_t bot_h = (scale == 2) ? 24 : 15;
+
+    // Subtle translucent backdrop inside the studio viewport chrome.
+    BlendRect(0, top_h + 1, g_width, g_height - bot_h - 1, 6u, 10u, 16u, 0.56f);
+
+    const int32_t avail_w = g_width - 24;
+    const int32_t avail_h = g_height - top_h - bot_h - 20;
+    const int32_t card_w = std::min<int32_t>(760, avail_w);
+    const int32_t card_h = std::min<int32_t>(440, avail_h);
+    if (card_w < 380 || card_h < 220) return;
+
+    const int32_t x0 = (g_width - card_w) / 2;
+    const int32_t y0 = top_h + 10 + (avail_h - card_h) / 2;
+    const int32_t x1 = x0 + card_w;
+    const int32_t y1 = y0 + card_h;
+
+    // Modal card background + outer border + cyan top accent stripe.
+    BlendRect(x0, y0, x1, y1, 13u, 18u, 28u, 0.95f);
+    DrawRectBorder(x0, y0, x1, y1, 68u, 94u, 132u, 0.98f);
+    BlendRect(x0 + 1, y0 + 1, x1 - 1, y0 + 4, 56u, 189u, 248u, 1.0f);
+
+    // Header band.
+    BlendRect(x0 + 1, y0 + 4, x1 - 1, y0 + 31, 22u, 31u, 48u, 0.98f);
+    BlendRect(x0 + 1, y0 + 31, x1 - 1, y0 + 32, 54u, 72u, 102u, 0.95f);
+    DrawText(x0 + 16, y0 + 14, "F1 QUICK START GUIDE - BLOOD ENGINE STUDIO", 1, 232u, 238u, 250u);
+
+    const char* ver_lbl = "V0.0.26 | ESC/F1 CLOSE";
+    const int32_t vb_w = static_cast<int32_t>(std::strlen(ver_lbl)) * 6 + 14;
+    const int32_t vb_x1 = x1 - 12;
+    const int32_t vb_x0 = vb_x1 - vb_w;
+    if (vb_x0 > x0 + 276) {
+        BlendRect(vb_x0, y0 + 10, vb_x1, y0 + 25, 16u, 54u, 68u, 0.95f);
+        DrawRectBorder(vb_x0, y0 + 10, vb_x1, y0 + 25, 56u, 189u, 248u, 0.95f);
+        DrawText(vb_x0 + 7, y0 + 14, ver_lbl, 1, 124u, 228u, 255u);
+    }
+
+    struct GuideCard {
+        const char* title;
+        const char* line1;
+        const char* line2;
+        const char* line3;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+    };
+
+    static const GuideCard kCols[2][3] = {
+        {
+            {
+                "VIEWPORT & GIZMOS",
+                "- RMB+WASD FLY CAMERA",
+                "- Q/W/E/R TRANSFORM GIZMOS",
+                "- F FOCUS   LMB ENTITY PICK",
+                56u, 189u, 248u,
+            },
+            {
+                "PLAY-IN-EDITOR & PHYSICS",
+                "- CTRL+P PIE   MULTI-PIE",
+                "- 0-ALLOC SOA + SIMD CORE",
+                "- BVH / GJK-EPA / PGS SOLVER",
+                64u, 214u, 146u,
+            },
+            {
+                "WORLD, AI & RETAINED UI",
+                "- 1-4 TERRAIN SCULPT BRUSHES",
+                "- NAVMESH A* + FUNNEL PATH",
+                "- FSM PROVED (VERIFY)",
+                86u, 224u, 196u,
+            },
+        },
+        {
+            {
+                "AUDIO DSP & SCRIPTING",
+                "- 4-BUS DSP RACK + LUFS",
+                "- BLUEPRINTS BYTECODE VM",
+                "- LUA 5.1 + HOT DYLIB",
+                248u, 186u, 78u,
+            },
+            {
+                "PROFILER & .BPAK EXPORT",
+                "- 120F CPU/GPU FLAMEGRAPH",
+                "- 0 ALLOC/F PROOF HUD",
+                "- WIN / LIN / MAC / WASM32",
+                196u, 152u, 248u,
+            },
+            {
+                "MULTIPLAYER & LIVE CO-DEV",
+                "- BNET + CHACHA20 / HMAC",
+                "- STUN + NAT + RELAY",
+                "- LWW CRDT + SOFT LOCKS",
+                248u, 146u, 178u,
+            },
+        },
+    };
+
+    const int32_t pad_x = 16;
+    const int32_t col_gap = 14;
+    const int32_t row_gap = 12;
+    const int32_t footer_h = 28;
+    const int32_t gy0 = y0 + 44;
+    const int32_t gy1 = y1 - footer_h - 10;
+    const int32_t col_w = (card_w - pad_x * 2 - col_gap) / 2;
+    const int32_t sub_h = (gy1 - gy0 - row_gap * 2) / 3;
+
+    if (col_w >= 160 && sub_h >= 62) {
+        for (int col = 0; col < 2; ++col) {
+            const int32_t cx0 = x0 + pad_x + col * (col_w + col_gap);
+            const int32_t cx1 = cx0 + col_w;
+            for (int row = 0; row < 3; ++row) {
+                const GuideCard& c = kCols[col][row];
+                const int32_t ry0 = gy0 + row * (sub_h + row_gap);
+                const int32_t ry1 = ry0 + sub_h;
+
+                BlendRect(cx0, ry0, cx1, ry1, 18u, 25u, 38u, 0.96f);
+                DrawRectBorder(cx0, ry0, cx1, ry1, 48u, 66u, 96u, 0.94f);
+                BlendRect(cx0 + 1, ry0 + 1, cx0 + 4, ry1 - 1, c.r, c.g, c.b, 1.0f);
+                BlendRect(cx0 + 4, ry0 + 1, cx1 - 1, ry0 + 23, 24u, 34u, 52u, 0.96f);
+                BlendRect(cx0 + 4, ry0 + 23, cx1 - 1, ry0 + 24, 44u, 60u, 86u, 0.90f);
+                DrawText(cx0 + 12, ry0 + 8, c.title, 1, c.r, c.g, c.b);
+
+                const int32_t body_h = ry1 - (ry0 + 24);
+                const int32_t step_y = std::max(13, std::min(22, (body_h - 14) / 3));
+                const int32_t start_y = ry0 + 24 + std::max(6, (body_h - (step_y * 2 + 7)) / 2);
+                DrawText(cx0 + 12, start_y, c.line1, 1, 214u, 224u, 240u);
+                DrawText(cx0 + 12, start_y + step_y, c.line2, 1, 192u, 206u, 226u);
+                DrawText(cx0 + 12, start_y + step_y * 2, c.line3, 1, 174u, 190u, 214u);
+            }
+        }
+    }
+
+    // Footer bar listing CLI flags.
+    const int32_t fy0 = y1 - footer_h;
+    BlendRect(x0 + 1, fy0, x1 - 1, y1 - 1, 18u, 25u, 38u, 0.98f);
+    BlendRect(x0 + 1, fy0, x1 - 1, fy0 + 1, 54u, 72u, 102u, 0.95f);
+    const char* footer_full = "CLI: --NET-OVERLAY --QUICK-GUIDE --PROFILER-OVERLAY --EXPORT-OVERLAY --WORLD-QA --NET-QA";
+    const char* footer_short = "--NET-OVERLAY --QUICK-GUIDE --PROFILER-OVERLAY --WORLD-QA --NET-QA";
+    const int32_t full_w = static_cast<int32_t>(std::strlen(footer_full)) * 6;
+    const char* footer_txt = (full_w + 24 <= card_w) ? footer_full : footer_short;
+    const int32_t ft_w = static_cast<int32_t>(std::strlen(footer_txt)) * 6;
+    DrawText(x0 + std::max(10, (card_w - ft_w) / 2), fy0 + 11, footer_txt, 1, 148u, 184u, 218u);
+}
+
 // Deterministic 48 kHz stereo PCM capture ring buffer (131072 floats = 65536 stereo frames).
 constexpr size_t kAudioRingSamples = 131072u;
 std::mutex g_audio_mutex;
@@ -2758,6 +3171,10 @@ int32_t gfx_init(const char* title, int32_t width, int32_t height) {
     g_export_ui = ExportPakState{};
     g_has_prof_ui = false;
     g_has_export_ui = false;
+    g_collab_badges.reserve(kMaxCollabBadges);
+    g_collab_badges.clear();
+    g_net_ui = NetCoDevState{};
+    g_has_net_ui = false;
     g_last_gpu_pbr_us = 0.0f;
     g_last_gpu_post_us = 0.0f;
 
@@ -2931,6 +3348,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
             DrawM5ProfilerOverlay(g_prof_ui, g_frame_history_ms);
         } else if (hud_overlay_mode == 4u && g_has_export_ui) {
             DrawM5ExportPakOverlay(g_export_ui);
+        } else if (hud_overlay_mode == 5u && g_has_net_ui) {
+            DrawM6NetCoDevOverlay(g_net_ui, g_collab_badges);
+        } else if (hud_overlay_mode == 6u) {
+            DrawM6QuickGuideOverlay();
         }
         return;
     }
@@ -3089,6 +3510,10 @@ void gfx_submit_frame(const CameraFrame* cam, const PostProcessConfig* post,
         DrawM5ProfilerOverlay(g_prof_ui, g_frame_history_ms);
     } else if (hud_overlay_mode == 4u && g_has_export_ui) {
         DrawM5ExportPakOverlay(g_export_ui);
+    } else if (hud_overlay_mode == 5u && g_has_net_ui) {
+        DrawM6NetCoDevOverlay(g_net_ui, g_collab_badges);
+    } else if (hud_overlay_mode == 6u) {
+        DrawM6QuickGuideOverlay();
     }
 }
 
@@ -3158,6 +3583,27 @@ void gfx_submit_m5_state(const float* frame_history_ms, size_t history_count,
     }
 }
 
+void gfx_submit_m6_state(const CollaboratorBadge* peers, size_t peer_count,
+                         NetCoDevState* net_ui) {
+    g_collab_badges.clear();
+    if (peers && peer_count > 0u) {
+        const size_t n = std::min<size_t>(peer_count, kMaxCollabBadges);
+        g_collab_badges.assign(peers, peers + n);
+    }
+
+    if (net_ui) {
+        net_ui->act_simulate_wan = 0u;
+        net_ui->act_spawn_pin = 0u;
+        net_ui->act_toggle_multi_pie = 0u;
+        net_ui->act_send_chat = 0u;
+        g_net_ui = *net_ui;
+        g_has_net_ui = true;
+    } else {
+        g_net_ui = NetCoDevState{};
+        g_has_net_ui = false;
+    }
+}
+
 uint32_t gfx_pick_entity(int32_t mouse_x, int32_t mouse_y) {
     if (mouse_x < 0 || mouse_x >= g_width || mouse_y < 0 || mouse_y >= g_height) {
         return kNoEntityId;
@@ -3203,6 +3649,9 @@ void gfx_shutdown(void) {
     g_export_ui = ExportPakState{};
     g_has_prof_ui = false;
     g_has_export_ui = false;
+    std::vector<CollaboratorBadge>().swap(g_collab_badges);
+    g_net_ui = NetCoDevState{};
+    g_has_net_ui = false;
     g_last_gpu_pbr_us = 0.0f;
     g_last_gpu_post_us = 0.0f;
     g_meshes.clear();

@@ -1,0 +1,157 @@
+/// Pure-Blood RFC 8439 ChaCha20 cipher and strict Encrypt-then-MAC AEAD construction (`caps: []`, zero FFI).
+namespace blood_net_sec
+
+/// RFC 8439 ChaCha20 quarter round operating on indices `a`, `b`, `c`, `d` of `state`.
+@overflow(wrap)
+pub fn chacha20_quarter_round(
+    mut state: [u32; 16],
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) -> [u32; 16] {
+    state[a] = state[a] + state[b]
+    state[d] = std.u32.rotate_left(state[d] ^ state[a], 16u32)
+
+    state[c] = state[c] + state[d]
+    state[b] = std.u32.rotate_left(state[b] ^ state[c], 12u32)
+
+    state[a] = state[a] + state[b]
+    state[d] = std.u32.rotate_left(state[d] ^ state[a], 8u32)
+
+    state[c] = state[c] + state[d]
+    state[b] = std.u32.rotate_left(state[b] ^ state[c], 7u32)
+
+    state
+}
+
+/// Generates one 64-byte RFC 8439 ChaCha20 keystream block for `(key, counter, nonce)`.
+@overflow(wrap)
+pub fn chacha20_block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
+    let init: [u32; 16] = [
+        0x6170_7865u32,
+        0x3320_646Eu32,
+        0x7962_2D32u32,
+        0x6B20_6574u32,
+        read_u32_le_32(key, 0u64),
+        read_u32_le_32(key, 4u64),
+        read_u32_le_32(key, 8u64),
+        read_u32_le_32(key, 12u64),
+        read_u32_le_32(key, 16u64),
+        read_u32_le_32(key, 20u64),
+        read_u32_le_32(key, 24u64),
+        read_u32_le_32(key, 28u64),
+        counter,
+        read_u32_le_12(nonce, 0u64),
+        read_u32_le_12(nonce, 4u64),
+        read_u32_le_12(nonce, 8u64),
+    ]
+
+    let work: [u32; 16] = init
+    for _ in 0..10u64 {
+        work = chacha20_quarter_round(mut work, 0u64, 4u64, 8u64, 12u64)
+        work = chacha20_quarter_round(mut work, 1u64, 5u64, 9u64, 13u64)
+        work = chacha20_quarter_round(mut work, 2u64, 6u64, 10u64, 14u64)
+        work = chacha20_quarter_round(mut work, 3u64, 7u64, 11u64, 15u64)
+        work = chacha20_quarter_round(mut work, 0u64, 5u64, 10u64, 15u64)
+        work = chacha20_quarter_round(mut work, 1u64, 6u64, 11u64, 12u64)
+        work = chacha20_quarter_round(mut work, 2u64, 7u64, 8u64, 13u64)
+        work = chacha20_quarter_round(mut work, 3u64, 4u64, 9u64, 14u64)
+    }
+
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..16u64 {
+        let word = work[i] + init[i]
+        let base = i * 4u64
+        out[base] = (word & 0xFFu32).to_u8()
+        out[base + 1u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[base + 2u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[base + 3u64] = ((word >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+/// XORs `data` in place with the RFC 8439 ChaCha20 keystream starting at `counter`.
+@overflow(wrap)
+pub fn chacha20_xor_in_place(
+    key: [u8; 32],
+    counter: u32,
+    nonce: [u8; 12],
+    mut data: Vec<u8>,
+) {
+    let n = data.len()
+    let off = 0u64
+    let blk_ctr = counter
+    while off < n {
+        let ks = chacha20_block(key, blk_ctr, nonce)
+        let rem = n - off
+        let chunk = if rem < 64u64 { rem } else { 64u64 }
+        for j in 0..chunk {
+            data[off + j] = data[off + j] ^ ks[j]
+        }
+        off += chunk
+        blk_ctr += 1u32
+    }
+}
+
+/// Zero-allocation ChaCha20 XOR transform over a single fixed 64-byte buffer.
+pub fn chacha20_xor_fixed64(
+    key: [u8; 32],
+    counter: u32,
+    nonce: [u8; 12],
+    mut data: [u8; 64],
+) -> [u8; 64] {
+    let ks = chacha20_block(key, counter, nonce)
+    for j in 0..64u64 {
+        data[j] = data[j] ^ ks[j]
+    }
+    data
+}
+
+/// Computes the Encrypt-then-MAC HMAC-SHA256 tag over `nonce || u32_le(aad.len()) || aad || u32_le(ct.len()) || ct`.
+priv fn compute_etm_tag(
+    mac_key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    ciphertext: [u8],
+) -> [u8; 32] {
+    hmac_sha256_etm_tag(mac_key, nonce, aad, ciphertext)
+}
+
+/// Encrypts `plaintext` with ChaCha20 starting at counter 1 and authenticates `(nonce, aad, ciphertext)` via HMAC-SHA256.
+pub fn seal_encrypt_then_mac(
+    enc_key: [u8; 32],
+    mac_key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plaintext: [u8],
+) -> (Vec<u8>, [u8; 32]) {
+    let ct: Vec<u8> = Vec.with_capacity_u8(plaintext.len())
+    for b in plaintext {
+        ct.push(b)
+    }
+    chacha20_xor_in_place(enc_key, 1u32, nonce, mut ct)
+    let tag = compute_etm_tag(mac_key, nonce, aad, ct.view_of())
+    (move ct, tag)
+}
+
+/// Verifies the HMAC-SHA256 tag in constant time before decrypting `ciphertext`, returning `.None` on mismatch.
+pub fn open_encrypt_then_mac(
+    enc_key: [u8; 32],
+    mac_key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    ciphertext: [u8],
+    tag: [u8; 32],
+) -> Option<Vec<u8>> {
+    let expected = compute_etm_tag(mac_key, nonce, aad, ciphertext)
+    if !ct_eq_32(expected, tag) {
+        return .None
+    }
+    let pt: Vec<u8> = Vec.with_capacity_u8(ciphertext.len())
+    for b in ciphertext {
+        pt.push(b)
+    }
+    chacha20_xor_in_place(enc_key, 1u32, nonce, mut pt)
+    .Some(move pt)
+}

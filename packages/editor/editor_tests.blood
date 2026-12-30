@@ -776,3 +776,135 @@ test "M5 zero-allocation instrumented hot frame proof: profiler spans + M4 sim +
     assert bufs.profiler.history_ms_view().len() == 5u64
     assert bufs.instances.len() > 20u64
 }
+
+test "M6 EditorBuffers initializes Co-Dev session, collaborator badges, debug lines, and NetCoDevState" {
+    assert std.mem.size_of<blood_abi.CollaboratorBadge>() == 48u64
+    assert std.mem.size_of<blood_abi.NetCoDevState>() == 144u64
+
+    let bufs = EditorBuffers.with_audio_config(false)
+    assert bufs.m6.collab_badges.len() == 3u64
+    assert bufs.m6.net_ui.peer_count == 3u32
+    assert bufs.m6.net_ui.active_soft_locks == 2u32
+    assert bufs.m6.net_ui.pin_count == 3u32
+    assert bufs.m6.net_ui.chat_count == 3u32
+    assert bufs.m6.net_ui.multi_pie_clients == 3u32
+    assert bufs.m6.net_ui.lag_comp_frames == 120u32
+    assert bufs.m6.net_ui.wan_crypto_ok == 1u8
+    assert bufs.m6.net_ui.replay_window_ok == 1u8
+    assert bufs.m6.net_ui.codev_proved == 1u8
+    assert bufs.m6.net_ui.show_frustums == 1u8
+    assert bufs.m6.net_ui.show_pins == 1u8
+    assert count_cstr_bytes(bufs.m6.net_ui.last_chat_msg) > 0u64
+    assert bufs.m6.net_ui.last_chat_msg[47] == 0u8
+
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 0u8
+    step_m4_ui_nav(mut bufs, 1280.0, 720.0)
+    // 3 collaborator frustums (15 lines each) + 3 spatial pin beacons (13 lines each) = 84 lines.
+    assert bufs.debug_lines.len() == 84u64
+}
+
+test "M6 sync_m6_to_ui, apply_m6_ui, and hud_overlay_mode 5/6 round-trip actions and toggles" {
+    let bufs = EditorBuffers.with_audio_config(false)
+    let a_ui = sync_audio_to_ui(bufs)
+    let s_ui = sync_script_to_ui(bufs)
+    s_ui.hud_overlay_mode = 5u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 5u8
+    s_ui.hud_overlay_mode = 6u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 6u8
+    s_ui.hud_overlay_mode = 7u8
+    apply_m3_ui(mut bufs, a_ui, s_ui)
+    assert bufs.hud_overlay_mode == 0u8
+
+    let n_ui = sync_m6_to_ui(bufs)
+    assert n_ui.relay_active == 0u8
+    assert n_ui.act_simulate_wan == 0u8
+    n_ui.act_simulate_wan = 1u8
+    n_ui.act_spawn_pin = 1u8
+    n_ui.act_send_chat = 1u8
+    n_ui.show_quick_guide = 1u8
+    apply_m6_ui(mut bufs, n_ui)
+    assert bufs.m6.net_ui.relay_active == 1u8
+    assert bufs.m6.net_ui.nat_mode == 2u8
+    assert bufs.m6.net_ui.pin_count == 4u32
+    assert bufs.m6.net_ui.chat_count == 6u32
+    assert bufs.hud_overlay_mode == 6u8
+
+    let n_ui2 = sync_m6_to_ui(bufs)
+    n_ui2.act_simulate_wan = 1u8
+    n_ui2.act_toggle_multi_pie = 1u8
+    n_ui2.show_quick_guide = 0u8
+    apply_m6_ui(mut bufs, n_ui2)
+    assert bufs.m6.net_ui.relay_active == 0u8
+    assert bufs.m6.net_ui.nat_mode == 1u8
+    assert bufs.m6.net_ui.multi_pie_active == 0u8
+    assert bufs.hud_overlay_mode == 5u8
+}
+
+test "parse_cli_args supports M6 --net-overlay, --quick-guide, and --net-qa flags" {
+    let args_net: Vec<str> = [
+        "--headless-screenshot", "/tmp/blood_m6_net_lab.png",
+        "--mode", "world",
+        "--render-path", "deferred",
+        "--shading", "lit",
+        "--net-overlay",
+        "--frames", "12",
+    ]
+    let ncfg = parse_cli_args(args_net)
+    assert ncfg.error_msg.is_none()
+    assert ncfg.net_overlay
+    assert !ncfg.quick_guide
+    assert !ncfg.net_qa
+    assert ncfg.world_mode == 1u8
+    assert ncfg.frames == 12i32
+
+    let args_guide: Vec<str> = [
+        "--headless-screenshot", "/tmp/blood_m6_quick_guide.png",
+        "--mode", "world",
+        "--quick-guide",
+        "--frames", "4",
+    ]
+    let gcfg = parse_cli_args(args_guide)
+    assert gcfg.error_msg.is_none()
+    assert gcfg.quick_guide
+    assert !gcfg.net_overlay
+    assert gcfg.frames == 4i32
+
+    let args_qa: Vec<str> = ["--net-qa"]
+    let qcfg = parse_cli_args(args_qa)
+    assert qcfg.error_msg.is_none()
+    assert qcfg.net_qa
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_m6_frame(mut bufs: EditorBuffers, input: blood_abi.InputSnapshot) {
+    for _ in 0..5u64 {
+        step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, input, 1280.0, 720.0)
+        step_m6_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT)
+        let _cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+        let _nui = sync_m6_to_ui(bufs)
+    }
+}
+
+test "M6 zero-allocation hot frame proof: M4 world + Co-Dev debug lines + Multi-PIE + prediction + lag-comp + badges" {
+    let bufs = EditorBuffers.with_audio_config(false)
+    bufs.world_mode = 1u8
+    bufs.show_navmesh = 1u8
+    bufs.show_game_ui = 1u8
+    let inp = default_input()
+
+    // Warm once before asserting strictly zero heap allocations across 5 consecutive M6 frames.
+    step_m4_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT, inp, 1280.0, 720.0)
+    step_m6_hot_sim(mut bufs, blood_scene.DEFAULT_FIXED_DT)
+    let _warm_cam = build_open_world_frame(mut bufs, 16.0 / 9.0, blood_scene.DEFAULT_FIXED_DT)
+
+    run_hot_m6_frame(mut bufs, inp)
+    assert bufs.m6.collab_badges.len() == 3u64
+    assert bufs.m6.multi_pie.all_converged()
+    assert bufs.m6.sim_seq >= 7u32
+    assert bufs.debug_lines.len() >= 84u64
+    assert bufs.instances.len() > 20u64
+}
+

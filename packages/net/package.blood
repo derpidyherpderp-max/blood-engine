@@ -1,0 +1,17 @@
+/// Deterministic BNET multiplayer transport, delta replication, prediction/reconciliation, 120-frame lag compensation, STUN NAT traversal, and UDP relay (Milestone 6).
+Package {
+    name: "blood_net"
+    version: "0.1.0"
+    src: "."
+    caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "blood_net_sec" }
+        Dep { name: "blood_abi" }
+        Dep { name: "blood_ecs" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
